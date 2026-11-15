@@ -1,4 +1,20 @@
-# sing-box 配置下发服务
+# marko-interconnect-dispatcher
+
+## 應用分流與桌面客戶端
+
+項目已更名為 **marko-interconnect-dispatcher**。詳細接口和設定見
+[應用路由／客戶端說明](docs/application-routing.md) 與
+[配置示例](docs/application-routing.example.json)。
+
+- 每設備按 Android 包名、Linux／Windows 程序名或完整路徑選路。
+- 具名多跳代理鏈、強制規則優先級、對應 DNS 路徑。
+- 新增認證 API：`/api/policy`、`/api/policy/resolve`、`/api/client-bundle`。
+- Rust 客戶端提供 init／sync／run／status／explain，先驗證再原子更新。
+- `cli.py` 菜單新增 **Build Linux and Windows Rust clients**，支持交叉編譯。
+- 「強制」範圍是已進入 sing-box 的流量；**本版本沒有安裝宿主級 kill switch**。
+  核心退出、系統代發 DNS、繞過流量接管仍需平台隔離，不宣稱已完成 WFP／nftables。
+- 原 API、私有配置與 `SINGBOX_*` 變量繼續兼容；升級保留現有部署目錄及 Compose 項目身份。
+
 
 [English](README.md) | 中文
 
@@ -25,7 +41,7 @@
 | `blacklist` | 命中中国 GeoIP/Geosite 的目标直连，其余走默认 `proxy` selector |
 | `whitelist` | 命中国外 GeoIP/Geosite 的目标走默认 `proxy` selector，未知目标直连 |
 
-三种模式都由自定义强制直连规则优先于新加坡规则。`full` 包含 TUN 和该设备独立的 WireGuard 连接；`proxyonly` 只提供本地混合代理，不含 TUN/WireGuard，适合尚未分配 WireGuard peer 的设备。
+应用约束优先；其后，三种模式都由自定义目的地直连规则优先于新加坡规则。`full` 包含 TUN 和该设备独立的 WireGuard 连接；`proxyonly` 只提供本地混合代理，不含 TUN/WireGuard，适合尚未分配 WireGuard peer 的设备。
 
 例如，`global` + `full` 的远程配置地址是：
 
@@ -39,7 +55,7 @@ https://<你的配置域名>/api/config-global-full?key=<该设备的API_KEY>
 
 服务面向 Linux/amd64 和 Docker Compose。代理功能需要可访问的 HTTPS 订阅；只有选 SG 的客户端才要求可用的新加坡节点，自建香港 Hysteria2 可用 own_hy2=null 关闭。另需现成的 HTTPS 反向代理。设置期间保留客户端已有的可用配置。
 
-1. 运行 `python3 cli.py` 打开交互菜单。菜单依赖列在 `requirements-menu.txt`，应装入虚拟环境；下面的直接动作只依赖 Python 标准库。
+1. 运行 `python3 cli.py` 打开交互菜单。菜单依赖列在 `requirements-menu.txt`，应装入虚拟环境；下面的直接命令和菜单均使用 requirements-menu.txt 中的 CLI 依赖。
 2. 选择 **Initialize private settings template**（或 `python3 cli.py init`），编辑被 Git 忽略的 `private-config/settings.json`：填写订阅、各客户端的 API key、公网 HTTPS 基础地址和服务引用。模板默认 own_hy2=null 且没有 WireGuard；需要 overlay 服务的客户端各自添加独立 WireGuard 身份，并在服务端分配 peer。字段结构见[模板](templates/private-config/settings.json)。
 3. 选择 **Render private runtime settings**（或 `python3 cli.py render`），再选择 **Build service image**、**Start service**（或依次运行 `python3 cli.py build`、`python3 cli.py up`）。render 只校验和生成私有运行配置，不启动容器。
 4. 查看 `/healthz` 是否为 `ready: true`，不能只看 HTTP 200。在客户端**新增**远程配置 URL 并刷新。服务仅监听 `127.0.0.1:8787`，须由已有 HTTPS 反代转发 `/api/`。若反代带路径前缀，`public_base_url` 须填写客户端实际访问的完整基础地址，供 `whitelist` 下载配套规则文件。

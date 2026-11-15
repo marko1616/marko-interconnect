@@ -1,4 +1,21 @@
-# sing-box config service
+# marko-interconnect-dispatcher
+
+## Application routing and desktop clients
+
+Project name: **marko-interconnect-dispatcher** (formerly singbox-config-service).
+See [application policy, API and client guide](docs/application-routing.md) and
+[example settings](docs/application-routing.example.json).
+
+- Per-device Android package names / Linux and Windows process names or full paths.
+- Named multi-hop proxy chains, forced-policy precedence and matching DNS routes.
+- Authenticated `/api/policy`, `/api/policy/resolve`, `/api/client-bundle`.
+- Rust desktop client: init, sync, run, status and explain; validated atomic updates.
+- CLI menu **Build Linux and Windows Rust clients**, or `build-clients` subcommand.
+- Scope is traffic captured by sing-box. **No OS-level kill switch is installed.**
+  Core exit, unattributed OS DNS and applications bypassing capture need host isolation.
+- Existing API paths, private settings and `SINGBOX_*` environment variables stay compatible.
+  Keep the existing deployment directory / Compose project identity during this upgrade.
+
 
 English | [中文](README_zh.md)
 
@@ -25,7 +42,7 @@ Choose a routing mode and a profile type when adding a remote profile in sing-bo
 | `blacklist` | Chinese GeoIP/Geosite matches direct; other traffic via the default `proxy` selector |
 | `whitelist` | Matched foreign GeoIP/Geosite destinations via the default `proxy` selector; unknown destinations direct |
 
-Explicit direct rules take precedence over Singapore rules in every mode. The `full` type includes TUN and a device-specific WireGuard connection. The `proxyonly` type provides a local mixed proxy without TUN or WireGuard, useful for devices without a WireGuard peer.
+After application constraints, explicit destination direct rules take precedence over Singapore rules in every mode. The `full` type includes TUN and a device-specific WireGuard connection. The `proxyonly` type provides a local mixed proxy without TUN or WireGuard, useful for devices without a WireGuard peer.
 
 For example, a `full` global profile uses:
 
@@ -39,7 +56,7 @@ Replace `global` with `blacklist` or `whitelist`, or `full` with `proxyonly`. If
 
 The service targets Linux/amd64 with Docker Compose. Proxy capabilities need reachable HTTPS node subscriptions; Singapore nodes are required only for clients selecting SG. Own Hong Kong Hysteria2 is optional (own_hy2=null). An existing HTTPS reverse proxy is required. Keep a working client profile while setting this up.
 
-1. Open the interactive menu with `python3 cli.py`. Its dependencies are listed in `requirements-menu.txt` and belong in a virtual environment. Alternatively, the direct actions below use only Python's standard library.
+1. Open the interactive menu with `python3 cli.py`. Its dependencies are listed in `requirements-menu.txt` and belong in a virtual environment. Both direct commands and the menu use the pinned CLI dependencies.
 2. Choose **Initialize private settings template** (or `python3 cli.py init`). Edit the ignored `private-config/settings.json`: fill subscriptions, client API keys, the public HTTPS base URL and selected service names. The template has own_hy2=null and no WireGuard; clients selecting overlay need a separate WireGuard identity and server peer. See [the template](templates/private-config/settings.json) for the field layout.
 3. Choose **Render private runtime settings** (or `python3 cli.py render`), then **Build service image** and **Start service** (or `python3 cli.py build` and `python3 cli.py up`). Rendering validates the private settings; it does not start the container.
 4. Check `/healthz` for `ready: true`, not merely HTTP 200. Add a **new** remote profile URL in the client and refresh it. The service listens on `127.0.0.1:8787`; your existing HTTPS reverse proxy must forward `/api/` to it. If the proxy uses a path prefix, set `public_base_url` to that exact public base so `whitelist` can retrieve its companion rule set.

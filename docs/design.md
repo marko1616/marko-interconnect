@@ -56,3 +56,10 @@ Concrete configuration and routing order: [subscriptions.md](subscriptions.md). 
 Legacy unversioned HK snapshots are left on disk but not restored into proxy-layout variants. First upgrade must complete a fresh publication; only version-3 snapshots use this revision's restart recovery path. Source catalogs have their own version=1 and owner/0600 validation. Native check is not a substitute for this compatibility gate.
 
 Composition and lifecycle contract: [composition.md](composition.md). Reuse native sing-box selectors, route rules and DNS servers; no additional plugin or runtime is installed. Official semantics consulted on 2026-11-07: [route actions](https://sing-box.sagernet.org/configuration/route/rule_action/), [DNS](https://sing-box.sagernet.org/configuration/dns/), [TUN](https://sing-box.sagernet.org/configuration/inbound/tun/). Runtime tests use pinned core 1.14.2.
+
+## Dispatcher application layer (2026-11-15)
+
+Project name is marko-interconnect-dispatcher. Application routing reuses pinned
+sing-box process/package matchers and detour outbounds. The new Rust endpoint is
+a small configuration reconciler/supervisor, not a replacement proxy engine or
+OS firewall. See application-routing.md for semantics and non-goals.

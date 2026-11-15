@@ -80,3 +80,16 @@ API client separation and deselected capability 503, plus real-core traffic for 
 A 200 health response is not proof of freshness: inspect ready, stale, latest sources and last_success separately.
 Private source caches are deliberate state, not diagnostic dump files, and must stay out of Git/archives.
 No Docker/TUN/WG/live TAG or user-side business success is claimed from these local tests.
+
+## 2026-11-15 dispatcher increment
+
+Application-route/API regression and real loopback two-hop process routing are in
+`tests/test_application_policy.py`. It exercises entry outage and recovery, with
+no host networking mutations. Cross-build and scoped Docker privilege regressions
+are in `tests/test_client_build.py`. Rust tests cover atomic selection, file locks,
+key handling, device/platform/hash checks, rejected core configurations, API
+status/redirect handling and HTTPS settings validation.
+
+Desktop routing is not host firewall enforcement. Native Windows execution, TUN,
+Android package attribution, actual provider chains and live deployment remain
+unverified. The delivery manifest records final counts and build results.
