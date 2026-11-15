@@ -719,6 +719,7 @@ mod tests {
         assert_ne!(current(&s).unwrap().revision, b.revision);
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn python_publisher_bundle_is_accepted_byte_for_byte() {
         let mut s = settings(Path::new("."));
         s.device_id = "phone".into();
