@@ -7,7 +7,6 @@ Nothing here rewrites host configuration; the deploy actions only drive the
 single service declared in compose.yml.
 """
 
-import argparse
 import copy
 import json
 import os
@@ -15,6 +14,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+
+from client_build import build_clients
 
 from service import Invalid, atomic_write, encode, load_settings, device_settings
 
@@ -96,7 +97,7 @@ ERROR_HELP = {
     "invalid_top_k": "top_k must be an integer between 1 and 50",
     "directory_ownership": "private directories must be owned by you and must not be symlinks",
     "render_required": "run 'render' first: runtime/settings.json and .env are missing",
-    "compose_unavailable": "docker compose (or docker-compose) is not installed",
+    "compose_unavailable": "the maintained docker compose plugin is not installed",
     "docker_daemon_unreachable": "the Docker daemon is not reachable with or without sudo",
     "log_level": "SINGBOX_LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR",
     "bootstrap_doh": "SINGBOX_BOOTSTRAP_DOH must be an https:// URL",
@@ -176,65 +177,91 @@ def _child_environment():
     return env
 
 
-def _daemon_probe(elevated):
-    """Probe with 'docker info'; compose has no 'info' subcommand."""
-    if not shutil.which("docker"):
-        return None
-    base = ["docker", "info", "--format", "{{.ServerVersion}}"]
-    return (["sudo"] + base) if elevated else base
-
-
-def _daemon_reachable(argv):
-    if argv is None:
-        return False
-    try:
-        return subprocess.run(argv, capture_output=True, text=True,
-                              env=_child_environment()).returncode == 0
-    except OSError:
-        return False
-
-
 def _sudo_ready():
-    """Validate sudo with inherited stdio so a password prompt stays visible."""
-    try:
-        if subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True).returncode == 0:
-            return True
-        print("Docker needs elevated privileges; enter your sudo password if asked.", file=sys.stderr)
-        sys.stderr.flush()
-        return subprocess.run(["sudo", "-v"]).returncode == 0
-    except OSError:
-        return False
+    """Only sudo itself owns the terminal password prompt."""
+    if not shutil.which('sudo'):
+        raise Invalid('sudo_missing')
+    if not sys.stdin.isatty():
+        result = subprocess.run(['sudo', '-n', 'true'], capture_output=True)
+        if result.returncode:
+            raise Invalid('sudo_terminal_required')
+        return True
+    if subprocess.run(['sudo', '-v']).returncode:
+        raise Invalid('sudo_authentication_failed')
+    return True
+
+
+def _docker_target():
+    """Resolve once before elevation; never switch to root's default daemon."""
+    context = None
+    if os.environ.get('DOCKER_CONTEXT') or not os.environ.get('DOCKER_HOST'):
+        context = os.environ.get('DOCKER_CONTEXT')
+        if not context:
+            result = subprocess.run(['docker', 'context', 'show'], capture_output=True, text=True)
+            if result.returncode:
+                raise Invalid('docker_context_unavailable')
+            context = result.stdout.strip()
+        result = subprocess.run(['docker', 'context', 'inspect', context], capture_output=True, text=True)
+        try:
+            host = json.loads(result.stdout)[0]['Endpoints']['docker']['Host']
+        except (ValueError, KeyError, IndexError):
+            raise Invalid('docker_context_unavailable') from None
+    else:
+        host = os.environ['DOCKER_HOST']
+    if not isinstance(host, str) or not host:
+        raise Invalid('docker_context_unavailable')
+    config = str(Path(os.environ.get('DOCKER_CONFIG', str(Path.home() / '.docker'))).resolve())
+    return ['docker', '--config', config] + (['--context', context] if context else ['--host', host]), host
 
 
 def compose_prefix(root=ROOT):
-    """Return (argv prefix, elevated). Plain first so docker-group users are not prompted."""
-    candidates = [c for c in (["docker", "compose"], ["docker-compose"]) if shutil.which(c[0])]
-    if not candidates:
-        raise Invalid("compose_unavailable")
-    if _daemon_reachable(_daemon_probe(elevated=False)):
-        return candidates[0] + ["-f", str(root / "compose.yml")], False
-    if not _sudo_ready():
-        raise Invalid("docker_daemon_unreachable")
-    if not _daemon_reachable(_daemon_probe(elevated=True)):
-        raise Invalid("docker_daemon_unreachable")
-    keys = sorted({**proxy_environment(), **log_level_environment()})
-    sudo = ["sudo", "--preserve-env=" + ",".join(keys)] if keys else ["sudo"]
-    return sudo + candidates[0] + ["-f", str(root / "compose.yml")], True
+    if not shutil.which('docker'):
+        raise Invalid('compose_unavailable')
+    docker, host = _docker_target()
+    env = _child_environment()
+    probe = subprocess.run(docker + ['info', '--format', '{{.ServerVersion}}'],
+                           capture_output=True, text=True, env=env)
+    elevated = False
+    if probe.returncode:
+        # Stopped daemons, remote authentication and TLS errors must not trigger sudo.
+        local_permission = host.startswith('unix://') and 'permission denied' in probe.stderr.lower()
+        if not local_permission:
+            raise Invalid('docker_daemon_unreachable')
+        _sudo_ready()
+        keys = sorted(set(proxy_environment()) | set(log_level_environment()) |
+                      {k for k in ('DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'SINGBOX_BOOTSTRAP_DOH') if k in env})
+        sudo = ['sudo', '--preserve-env=' + ','.join(keys)] if keys else ['sudo']
+        docker = sudo + docker
+        probe = subprocess.run(docker + ['info', '--format', '{{.ServerVersion}}'],
+                               capture_output=True, text=True, env=env)
+        if probe.returncode:
+            raise Invalid('docker_daemon_unreachable')
+        elevated = True
+    if subprocess.run(docker + ['compose', 'version'], capture_output=True, env=env).returncode:
+        raise Invalid('compose_unavailable')
+    if subprocess.run(docker + ['compose', 'exec', '-T', '--help'], capture_output=True, env=env).returncode:
+        raise Invalid('compose_exec_probe_failed')
+    print('Docker mode: ' + ('sudo (same daemon)' if elevated else 'current user'), file=sys.stderr)
+    return docker + ['compose', '--project-directory', str(root), '-f', str(root / 'compose.yml')], elevated
 
 
 def deploy(action, root=ROOT, run=subprocess.run):
-    """Drive the single compose service. Inherited stdio keeps logs visible."""
     if action not in DEPLOY_ACTIONS:
-        raise Invalid("unknown_action")
-    if not (root / "runtime/settings.json").is_file() or not (root / ".env").is_file():
-        raise Invalid("render_required")
+        raise Invalid('unknown_action')
     env = _child_environment()
+    if action in ('up', 'build'):
+        if not (root / 'runtime/settings.json').is_file() or not (root / '.env').is_file():
+            raise Invalid('render_required')
+        load_settings(root / 'runtime/settings.json')
     prefix, _ = compose_prefix(root)
-    extra = {"build": ["build"], "up": ["up", "--detach"], "down": ["down"],
-             "logs": ["logs", "--tail", "100"],
-             "logs-follow": ["logs", "--follow", "--tail", "100"], "status": ["ps"],
-             "diagnose": ["exec", "config", "python3", "/app/service.py", "diagnose"]}[action]
-    return run(prefix + extra, env=env)
+    if action in ('up', 'build'):
+        result = run(prefix + ['config', '--quiet'], env=env, cwd=root, capture_output=True)
+        if result.returncode:
+            raise Invalid('compose_configuration_invalid')
+    extra = {'build': ['build'], 'up': ['up', '--detach'], 'down': ['down'],
+             'logs': ['logs', '--tail', '100'], 'logs-follow': ['logs', '--follow', '--tail', '100'],
+             'status': ['ps'], 'diagnose': ['exec', '-T', 'config', 'python3', '/app/service.py', 'diagnose']}[action]
+    return run(prefix + extra, env=env, cwd=root)
 
 
 MENU = [
@@ -250,6 +277,8 @@ MENU = [
     ("Show service status", "status", "Show Compose service status?"),
     ("Show last refresh error detail", "diagnose",
      "Print the container's recorded tool-failure detail? It can contain node names and endpoints."),
+    ("Build Linux and Windows Rust clients", "build-clients",
+     "Build client binaries locally? This does not start or deploy any service."),
     ("Exit", None, None),
 ]
 
@@ -260,11 +289,11 @@ def menu():
         from rich.console import Console
     except ImportError:
         print("The menu needs the optional dependencies in requirements-menu.txt "
-              "(install them in a virtual environment). Direct actions need only the standard library.")
+              "(install them in a virtual environment). Install requirements-menu.txt in a virtual environment.")
         return 1
     console = Console()
     while True:
-        console.print("[bold]sing-box config service - local operations[/bold]")
+        console.print("[bold]marko-interconnect-dispatcher - local operations[/bold]")
         labels = [entry[0] for entry in MENU]
         label = questionary.select("Select an action", choices=labels).ask()
         if not label or label == "Exit":
@@ -275,6 +304,15 @@ def menu():
         try:
             if action in ("init", "render"):
                 console.print(str(initialize() if action == "init" else render()))
+            elif action == 'build-clients':
+                platform = questionary.select("Target platform", choices=['all', 'linux', 'windows', 'native', 'Back']).ask()
+                if not platform or platform == 'Back':
+                    continue
+                backend = questionary.select("Build backend", choices=['cargo', 'zig', 'cross', 'Back']).ask()
+                if not backend or backend == 'Back':
+                    continue
+                install = backend != 'cross' and questionary.confirm("Install missing Rust target standard libraries with rustup?", default=True).ask()
+                console.print(build_clients(ROOT, platform, backend, bool(install)))
             else:
                 deploy(action)  # Compose and the service print through inherited stdio.
         except FileExistsError:
@@ -285,21 +323,16 @@ def menu():
             console.print("[red]failed: operation_failed - check local files, JSON syntax and permissions[/red]")
 
 
-def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", nargs="?", default="menu",
-                        choices=["init", "render", "menu"] + list(DEPLOY_ACTIONS))
-    action = parser.parse_args().action
-    if action == "menu":
-        return menu()
+def execute_action(action):
     try:
+        if action == "menu":
+            return menu()
         if action == "init":
             print(initialize())
         elif action == "render":
             print(render())
         else:
-            deploy(action)
+            return deploy(action).returncode
     except Invalid as exc:
         print("failed: " + explain(str(exc)), file=sys.stderr)
         return 1
@@ -307,8 +340,49 @@ def main():
         print("failed: private settings already exist; left untouched", file=sys.stderr)
         return 1
     except Exception:
-        print("failed: operation_failed - check local files, JSON syntax and permissions", file=sys.stderr)
+        print("failed: operation_failed - check local files, tools and permissions", file=sys.stderr)
         return 1
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    try:
+        import typer
+        from rich.console import Console
+    except ImportError:
+        print("CLI dependencies are missing; use requirements-menu.txt in a virtual environment.", file=sys.stderr)
+        return 1
+    app = typer.Typer(help="marko-interconnect-dispatcher service and Rust client builds.",
+                      no_args_is_help=False, invoke_without_command=True)
+
+    @app.callback()
+    def entry(ctx: typer.Context):
+        if ctx.invoked_subcommand is None:
+            raise typer.Exit(menu())
+
+    def command_for(action):
+        def command():
+            raise typer.Exit(execute_action(action))
+        return command
+
+    for action in ('init', 'render', 'menu', *DEPLOY_ACTIONS):
+        app.command(name=action)(command_for(action))
+
+    @app.command('build-clients')
+    def clients(platform: str = typer.Option('all', '--platform'),
+                backend: str = typer.Option('cargo', '--backend'),
+                install_targets: bool = typer.Option(False, '--install-targets')):
+        """Build Linux/Windows/native clients without private service settings."""
+        try:
+            Console().print(build_clients(ROOT, platform, backend, install_targets))
+        except Invalid as exc:
+            Console(stderr=True).print('Build failed: ' + str(exc), markup=False)
+            raise typer.Exit(1)
+        except (OSError, subprocess.CalledProcessError):
+            Console(stderr=True).print('Build failed: inspect Cargo/linker output; no artifact was published.')
+            raise typer.Exit(1)
+    app()
     return 0
 
 

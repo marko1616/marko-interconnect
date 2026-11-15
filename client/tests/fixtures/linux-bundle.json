@@ -1,0 +1,337 @@
+{
+  "version": 1,
+  "device_id": "phone",
+  "policy": {
+    "version": 1,
+    "platform": "linux",
+    "enforcement_scope": "sing-box-routing",
+    "host_kill_switch": false,
+    "match_semantics": "exact; forced rules first; then first match; values are OR",
+    "application_rules": [
+      {
+        "id": "browser",
+        "process_name": [
+          "curl"
+        ],
+        "route": "chain:private",
+        "force_proxy_chain": true
+      }
+    ],
+    "proxy_chains": {
+      "private": {
+        "hop_count": 2
+      }
+    }
+  },
+  "profile": {
+    "log": {
+      "level": "warn"
+    },
+    "dns": {
+      "servers": [
+        {
+          "type": "https",
+          "tag": "bootstrap",
+          "server": "223.5.5.5",
+          "path": "/dns-query",
+          "detour": "direct"
+        },
+        {
+          "type": "https",
+          "tag": "dns-proxy",
+          "server": "1.1.1.1",
+          "path": "/dns-query",
+          "detour": "proxy"
+        },
+        {
+          "type": "https",
+          "tag": "dns-sg",
+          "server": "1.1.1.1",
+          "path": "/dns-query",
+          "detour": "sg"
+        },
+        {
+          "type": "https",
+          "tag": "dispatcher-hop-dns-private-1",
+          "server": "1.1.1.1",
+          "path": "/dns-query",
+          "detour": "dispatcher-chain-private-0"
+        },
+        {
+          "type": "https",
+          "tag": "dispatcher-dns-chain-private",
+          "server": "1.1.1.1",
+          "path": "/dns-query",
+          "detour": "dispatcher-chain-private-1"
+        }
+      ],
+      "rules": [
+        {
+          "process_name": [
+            "curl"
+          ],
+          "action": "route",
+          "server": "dispatcher-dns-chain-private"
+        },
+        {
+          "domain_suffix": [
+            "alidns.com",
+            "doh.pub",
+            "dot.pub",
+            "360.cn",
+            "onedns.net"
+          ],
+          "action": "route",
+          "server": "bootstrap"
+        },
+        {
+          "domain": [
+            "exact.example.invalid"
+          ],
+          "action": "route",
+          "server": "dns-sg"
+        },
+        {
+          "domain_suffix": [
+            "sg.example.invalid"
+          ],
+          "action": "route",
+          "server": "dns-sg"
+        }
+      ],
+      "final": "dns-proxy"
+    },
+    "inbounds": [
+      {
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": 10808
+      }
+    ],
+    "endpoints": [],
+    "outbounds": [
+      {
+        "type": "direct",
+        "tag": "direct",
+        "domain_resolver": "bootstrap"
+      },
+      {
+        "type": "socks",
+        "tag": "HK 香港",
+        "server": "127.0.0.1",
+        "server_port": 9,
+        "version": "5"
+      },
+      {
+        "type": "socks",
+        "tag": "HK b",
+        "server": "127.0.0.1",
+        "server_port": 9,
+        "version": "5"
+      },
+      {
+        "type": "socks",
+        "tag": "HK c",
+        "server": "127.0.0.1",
+        "server_port": 9,
+        "version": "5"
+      },
+      {
+        "type": "socks",
+        "tag": "SG a",
+        "server": "127.0.0.1",
+        "server_port": 9,
+        "version": "5"
+      },
+      {
+        "type": "socks",
+        "tag": "SG b",
+        "server": "127.0.0.1",
+        "server_port": 9,
+        "version": "5"
+      },
+      {
+        "type": "selector",
+        "tag": "proxy",
+        "outbounds": [
+          "HK 香港",
+          "HK b",
+          "HK c",
+          "SG a",
+          "SG b"
+        ],
+        "default": "HK 香港"
+      },
+      {
+        "type": "selector",
+        "tag": "sg",
+        "outbounds": [
+          "SG a",
+          "SG b"
+        ],
+        "default": "SG a"
+      },
+      {
+        "type": "http",
+        "server": "127.0.0.1",
+        "server_port": 19001,
+        "tag": "dispatcher-chain-private-0",
+        "domain_resolver": "bootstrap"
+      },
+      {
+        "type": "http",
+        "server": "127.0.0.1",
+        "server_port": 19002,
+        "tag": "dispatcher-chain-private-1",
+        "domain_resolver": "dispatcher-hop-dns-private-1",
+        "detour": "dispatcher-chain-private-0"
+      }
+    ],
+    "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "bootstrap",
+      "rule_set": [
+        {
+          "type": "inline",
+          "tag": "force-direct",
+          "rules": [
+            {
+              "ip_cidr": [
+                "223.5.5.5",
+                "223.6.6.6",
+                "2400:3200::1",
+                "2400:3200:baba::1",
+                "119.29.29.29",
+                "1.12.12.12",
+                "120.53.53.53",
+                "2402:4e00::",
+                "2402:4e00:1::",
+                "180.76.76.76",
+                "2400:da00::6666",
+                "114.114.114.114",
+                "114.114.115.115",
+                "114.114.114.119",
+                "114.114.115.119",
+                "114.114.114.110",
+                "114.114.115.110",
+                "180.184.1.1",
+                "180.184.2.2",
+                "101.226.4.6",
+                "218.30.118.6",
+                "123.125.81.6",
+                "140.207.198.6",
+                "1.2.4.8",
+                "210.2.4.8",
+                "52.80.66.66",
+                "117.50.22.22",
+                "2400:7fc0:849e:200::4",
+                "2404:c2c0:85d8:901::4",
+                "117.50.10.10",
+                "52.80.52.52",
+                "2400:7fc0:849e:200::8",
+                "2404:c2c0:85d8:901::8",
+                "117.50.60.30",
+                "52.80.60.30"
+              ]
+            },
+            {
+              "domain_suffix": [
+                "alidns.com",
+                "doh.pub",
+                "dot.pub",
+                "360.cn",
+                "onedns.net"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "inline",
+          "tag": "singapore",
+          "rules": [
+            {
+              "domain": [
+                "exact.example.invalid"
+              ]
+            },
+            {
+              "domain_suffix": [
+                "sg.example.invalid"
+              ]
+            },
+            {
+              "ip_cidr": [
+                "203.0.113.0/24",
+                "2001:db8::/32"
+              ]
+            }
+          ]
+        }
+      ],
+      "final": "proxy",
+      "rules": [
+        {
+          "action": "sniff",
+          "sniffer": [
+            "http",
+            "tls",
+            "quic",
+            "dns"
+          ]
+        },
+        {
+          "protocol": "dns",
+          "action": "hijack-dns"
+        },
+        {
+          "process_name": [
+            "curl"
+          ],
+          "action": "resolve",
+          "server": "dispatcher-dns-chain-private"
+        },
+        {
+          "process_name": [
+            "curl"
+          ],
+          "action": "route",
+          "outbound": "dispatcher-chain-private-1"
+        },
+        {
+          "rule_set": [
+            "force-direct"
+          ],
+          "action": "route",
+          "outbound": "direct"
+        },
+        {
+          "rule_set": [
+            "singapore"
+          ],
+          "action": "route",
+          "outbound": "sg"
+        },
+        {
+          "action": "resolve"
+        },
+        {
+          "rule_set": [
+            "force-direct"
+          ],
+          "action": "route",
+          "outbound": "direct"
+        },
+        {
+          "rule_set": [
+            "singapore"
+          ],
+          "action": "route",
+          "outbound": "sg"
+        }
+      ],
+      "find_process": true
+    }
+  },
+  "revision": "5a063808c1d1c8b494be2404450a7da45697c5e9d19dab5e12e95943fc5207c5"
+}

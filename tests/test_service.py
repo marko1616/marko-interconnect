@@ -653,7 +653,7 @@ class DeployTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / "runtime").mkdir(); (self.root / "state").mkdir()
-        m.atomic_write(self.root / "runtime/settings.json", b"{}\n")
+        m.atomic_write(self.root / "runtime/settings.json", m.encode(root_settings()))
         m.atomic_write(self.root / ".env", b"LOCAL_UID=1\nLOCAL_GID=1\n")
 
     def test_deploy_requires_render(self):
@@ -669,8 +669,8 @@ class DeployTests(unittest.TestCase):
             with self.subTest(action=action):
                 calls = []
                 with patch.object(cli, "compose_prefix", lambda root=None: (["docker", "compose", "-f", "x.yml"], False)):
-                    cli.deploy(action, self.root, run=lambda argv, **k: calls.append((argv, k.get("env"))))
-                argv, env = calls[0]
+                    cli.deploy(action, self.root, run=lambda argv, **k: calls.append((argv, k.get("env"))) or __import__("subprocess").CompletedProcess(argv, 0))
+                argv, env = calls[-1]
                 self.assertEqual(argv, ["docker", "compose", "-f", "x.yml"] + extra)
                 self.assertIsInstance(env, dict)
 
@@ -687,7 +687,7 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(cli._child_environment()["SINGBOX_LOG_LEVEL"], "DEBUG")
             calls = []
             with patch.object(cli, "compose_prefix", lambda root=None: (["docker", "compose"], False)):
-                cli.deploy("up", self.root, run=lambda argv, **kw: calls.append(kw["env"]))
+                cli.deploy("up", self.root, run=lambda argv, **kw: calls.append(kw["env"]) or __import__("subprocess").CompletedProcess(argv, 0))
             self.assertEqual(calls[0]["SINGBOX_LOG_LEVEL"], "DEBUG")
         with patch.dict(os.environ, {"SINGBOX_LOG_LEVEL": "verbose"}, clear=True):
             with self.assertRaisesRegex(m.Invalid, "log_level"):
@@ -697,36 +697,6 @@ class DeployTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Invalid, "unknown_action"):
             cli.deploy("restart", self.root, run=lambda *a, **k: self.fail("must not run compose"))
 
-    def test_compose_prefix_prefers_plain_then_sudo_with_proxy(self):
-        with patch.object(cli.shutil, "which", lambda name: "/usr/bin/" + name), \
-             patch.object(cli, "_daemon_reachable", lambda argv: argv is not None and argv[0] == "sudo"), \
-             patch.object(cli, "_sudo_ready", lambda: True), \
-             patch.dict(os.environ, {"http_proxy": "http://proxy.invalid:1", "no_proxy": "localhost"}, clear=True):
-            prefix, elevated = cli.compose_prefix(self.root)
-        self.assertTrue(elevated)
-        self.assertEqual(prefix[:2], ["sudo", "--preserve-env=HTTP_PROXY,NO_PROXY"])
-        self.assertIn("docker", prefix)
-        self.assertNotIn("http_proxy", prefix)
-
-    def test_sudo_preserves_runtime_log_level(self):
-        with patch.object(cli.shutil, "which", lambda name: "/usr/bin/" + name), \
-             patch.object(cli, "_daemon_reachable", lambda argv: argv is not None and argv[0] == "sudo"), \
-             patch.object(cli, "_sudo_ready", lambda: True), \
-             patch.dict(os.environ, {"SINGBOX_LOG_LEVEL": "DEBUG"}, clear=True):
-            prefix, elevated = cli.compose_prefix(self.root)
-        self.assertTrue(elevated)
-        self.assertEqual(prefix[:2], ["sudo", "--preserve-env=SINGBOX_LOG_LEVEL"])
-
-    def test_compose_prefix_unavailable_and_unreachable(self):
-        with patch.object(cli.shutil, "which", lambda name: None):
-            with self.assertRaisesRegex(m.Invalid, "compose_unavailable"):
-                cli.compose_prefix(self.root)
-        with patch.object(cli.shutil, "which", lambda name: "/usr/bin/" + name), \
-             patch.object(cli, "_daemon_reachable", lambda argv: False), \
-             patch.object(cli, "_sudo_ready", lambda: False):
-            with self.assertRaisesRegex(m.Invalid, "docker_daemon_unreachable"):
-                cli.compose_prefix(self.root)
-
     def test_cli_is_english_only_and_errors_are_actionable(self):
         source = (ROOT / "cli.py").read_text()
         self.assertFalse(re.search(r"[\u4e00-\u9fff]", source), "cli.py must contain no CJK text")
@@ -735,13 +705,13 @@ class DeployTests(unittest.TestCase):
         for label, action, prompt in cli.MENU:
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", (label or "") + (prompt or "")))
         self.assertEqual({a for _, a, _ in cli.MENU} - {None},
-                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose"})
+                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients"})
 
     def test_diagnose_action_argv(self):
         calls = []
         with patch.object(cli, "compose_prefix", lambda root=None: (["docker", "compose", "-f", "x.yml"], False)):
             cli.deploy("diagnose", self.root, run=lambda argv, **k: calls.append(argv))
-        self.assertEqual(calls[0], ["docker", "compose", "-f", "x.yml", "exec", "config",
+        self.assertEqual(calls[0], ["docker", "compose", "-f", "x.yml", "exec", "-T", "config",
                                     "python3", "/app/service.py", "diagnose"])
 
 

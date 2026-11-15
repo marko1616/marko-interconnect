@@ -5,7 +5,7 @@ services:
       args:
         HTTP_PROXY: ${HTTP_PROXY:-${http_proxy:-}}
         HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
-    user: "${LOCAL_UID:?Run local render first}:${LOCAL_GID:?Run local render first}"
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     restart: unless-stopped
     ports:
       - "127.0.0.1:8787:8787"
