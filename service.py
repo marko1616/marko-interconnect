@@ -1,4 +1,7 @@
-"""Single-purpose sing-box 1.14.2 configuration publisher; Python stdlib only."""
+"""marko-interconnect-dispatcher: sing-box 1.14.2 policy publisher (stdlib)."""
+from application_policy import (Invalid, validate_chains, validate_policy, install_policy,
+                                policy_document, decision, revision)
+
 import base64
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +42,7 @@ GEOSITE_FOREIGN_URL = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/r
 FOREIGN_RULE_PATH = Path(__file__).resolve().parent / 'data/geoip-foreign.srs'
 LIMIT = 8 * 1024 * 1024
 # Everything goes to stdout/docker logs; nothing diagnostic is written to the host.
-LOG = logging.getLogger('singbox-config-service')
+LOG = logging.getLogger('marko-interconnect-dispatcher')
 LOG_LEVELS = {'DEBUG': logging.DEBUG, 'INFO': logging.INFO,
               'WARNING': logging.WARNING, 'ERROR': logging.ERROR}
 # Registered when settings load, so no log line can echo them.
@@ -47,16 +50,12 @@ SECRETS = set()
 SETTINGS_PATH = os.environ.get('SINGBOX_SETTINGS', '/config/settings.json')
 SNAPSHOT_PATH = os.environ.get('SINGBOX_SNAPSHOT', '/state/snapshot.json')
 # Layout changes must not combine an old HK snapshot with new proxy variants.
-SNAPSHOT_VERSION = 3
+SNAPSHOT_VERSION = 4
 # URI schemes accepted in settings.manual_nodes (private, never tracked).
 MANUAL_SCHEMES = ("vmess://", "vless://", "trojan://", "hysteria2://", "hysteria://",
                   "tuic://", "anytls://", "ss://", "socks://", "http://")
 CATALOG_OPTIONS = {'subscriptions', 'rename_rules', 'probe_interval_seconds'}
 RENAME_TOKEN = re.compile(r'\$(index|[1-9][0-9]?(?![0-9])|\$)')
-
-
-class Invalid(ValueError):
-    """Only static error identifiers may leave this module."""
 
 
 def require(ok, code):
@@ -169,7 +168,7 @@ def validate(s):
     fields = {"api_key", "subscription_url", "subscription_user_agent", "top_k", "refresh_seconds",
               "probe_timeout_seconds", "probe_workers", "max_candidates", "hk_pattern", "sg_pattern",
               "direct", "singapore", "wireguard", "own_hy2", "manual_nodes"}
-    actual = set(s) - {'dns_hosts', 'features', 'ingress', 'mode'} - CATALOG_OPTIONS
+    actual = set(s) - {'dns_hosts', 'features', 'ingress', 'mode', 'platform', 'application_rules', 'proxy_chains'} - CATALOG_OPTIONS
     if 'subscriptions' in s:
         actual |= {'subscription_url', 'subscription_user_agent'}
     require(actual in (fields, fields - {'wireguard'}), "settings_fields")
@@ -177,6 +176,7 @@ def validate(s):
         s['dns_hosts'] = validate_dns_hosts(s['dns_hosts'])
     require(not any(isinstance(v, str) and v.startswith('<') for v in walk(s)), "unfilled_template")
     require(isinstance(s['api_key'], str) and re.fullmatch(r'[A-Za-z0-9_-]{32,128}', s['api_key']), "api_key_format")
+    validate_policy(s, features(s))
     sources = subscription_sources(s)
     require(sources or 'features' in s, 'subscriptions_list')
     validate_rename_rules(s.get('rename_rules', []))
@@ -276,7 +276,8 @@ def device_settings(root):
     if composed:
         expected -= {'direct', 'singapore'}
         require(not {'direct', 'singapore', 'dns_hosts'} & set(root['shared']), 'composition_legacy_conflict')
-    actual = set(root['shared']) - {'dns_hosts'} - CATALOG_OPTIONS
+    validate_chains(root['shared'].get('proxy_chains', {}))
+    actual = set(root['shared']) - {'dns_hosts', 'proxy_chains'} - CATALOG_OPTIONS
     if 'subscriptions' in root['shared']:
         actual |= {'subscription_url', 'subscription_user_agent'}
     require(actual == expected, 'shared_settings')
@@ -285,6 +286,7 @@ def device_settings(root):
     for device in root['devices']:
         required = {'id', 'api_key', 'services'} if composed else {'id', 'api_key'}
         optional = {'wireguard', 'mode', 'ingress'} if composed else {'wireguard'}
+        optional |= {'platform', 'application_rules'}
         require(isinstance(device, dict) and required <= set(device) <= required | optional, 'device_fields')
         ident = device['id']
         require(isinstance(ident, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', ident)
@@ -306,6 +308,7 @@ def device_settings(root):
             effective.update(direct=copy.deepcopy(selected.get('direct', {}).get('rules', EMPTY_RULES)),
                              singapore=copy.deepcopy(selected.get('singapore', {}).get('rules', EMPTY_RULES)),
                              dns_hosts=copy.deepcopy(selected.get('dns', {}).get('hosts', {})))
+        effective.update({k: copy.deepcopy(device[k]) for k in ('platform', 'application_rules') if k in device})
         validate(effective)
         require(effective['api_key'] not in keys, 'duplicate_api_key')
         keys.add(effective['api_key'])
@@ -376,6 +379,9 @@ def register_secrets(settings):
             rest = entry.split('://', 1)[1]
             if '@' in rest:
                 values.append(rest.split('@', 1)[0])
+    for value in walk(settings.get('proxy_chains', {})):
+        if isinstance(value, str) and len(value) >= 4:
+            SECRETS.add(value)
     for value in values:
         if isinstance(value, str) and len(value) >= 8:
             SECRETS.add(value)
@@ -1053,8 +1059,8 @@ def build_profile(s, chosen):
 
 def client_variant(base, settings, inbound=None, foreign_url=None):
     ingress = settings.get('ingress', 'both' if settings.get('wireguard') else 'mixed')
-    return variant_profile(base, settings.get('mode', 'global'), None,
-                           (inbound or proxy_options({})) if ingress != 'tun' else None, foreign_url)
+    return install_policy(variant_profile(base, settings.get('mode', 'global'), None,
+                           (inbound or proxy_options({})) if ingress != 'tun' else None, foreign_url), settings)
 
 
 def validate_profile_variants(profile, settings, checker):
@@ -1064,11 +1070,11 @@ def validate_profile_variants(profile, settings, checker):
     for mode, full in set(CONFIG_PATHS.values()):
         if (full and not profile.get('endpoints')) or (mode != 'global' and 'proxy' not in features(settings)):
             continue
-        checker(variant_profile(profile, mode, full, proxy_options({}), example))
+        checker(install_policy(variant_profile(profile, mode, full, proxy_options({}), example), settings))
 
 
 def client_contract(settings):
-    fields = ('features', 'mode', 'ingress', 'wireguard', 'direct', 'singapore', 'dns_hosts')
+    fields = ('features', 'mode', 'ingress', 'wireguard', 'direct', 'singapore', 'dns_hosts', 'platform', 'application_rules', 'proxy_chains')
     return hashlib.sha256(encode({k: settings.get(k) for k in fields})).hexdigest()
 
 
@@ -1323,13 +1329,22 @@ def handler_for(publisher):
                 self.reply(200, encode(publisher.status()))
                 return
             is_rule = u.path == '/api/rules/geoip-foreign.srs'
-            if u.path not in CONFIG_PATHS and u.path != '/api/config' and not is_rule:
+            policy_path = u.path in ('/api/policy', '/api/policy/resolve', '/api/client-bundle')
+            if u.path not in CONFIG_PATHS and u.path != '/api/config' and not is_rule and not policy_path:
                 self.reply(404, b'{"error":"not_found"}')
                 return
             try:
                 # Auth always uses the current settings, not a cached/old key.
                 settings = load_settings(publisher.settings)
-                query = urllib.parse.parse_qs(u.query, strict_parsing=True, keep_blank_values=True)
+            except Exception:
+                self.reply(503, b'{"error":"settings_unavailable"}')
+                return
+            try:
+                query = urllib.parse.parse_qs(u.query, strict_parsing=True, keep_blank_values=True, max_num_fields=32)
+            except ValueError:
+                self.reply(400, b'{"error":"invalid_query_parameter"}')
+                return
+            try:
                 header = self.headers.get('Authorization', '')
                 supplied = header[7:] if header.startswith('Bearer ') else query.get('key', [''])[0]
                 ident = next((d['id'] for d in settings['devices']
@@ -1346,7 +1361,13 @@ def handler_for(publisher):
                 self.reply(200, FOREIGN_RULE_PATH.read_bytes(), 'application/octet-stream')
                 return
             try:
-                inbound = proxy_options(query)
+                inbound = proxy_options({k: v for k, v in query.items() if k == 'key'}) if policy_path else proxy_options(query)
+                if policy_path:
+                    require(all(len(v) == 1 for v in query.values()), 'invalid_query_parameter')
+                    if u.path == '/api/policy/resolve':
+                        decision(device_settings(settings)[ident], query)
+                    else:
+                        require(set(query) <= {'key'}, 'invalid_query_parameter')
             except Invalid as exc:
                 self.reply(400, encode({'error': str(exc)}))
                 return
@@ -1360,7 +1381,7 @@ def handler_for(publisher):
             if data is None:
                 self.reply(503, b'{"error":"not_ready"}')
                 return
-            canonical = u.path == '/api/config'
+            canonical = u.path == '/api/config' or policy_path
             mode, full = (effective.get('mode', 'global'), None) if canonical else CONFIG_PATHS[u.path]
             base = json.loads(data)
             if full and not base.get('endpoints'):
@@ -1370,11 +1391,20 @@ def handler_for(publisher):
                 rule_url = foreign_rule_url(self.headers.get('Host'), supplied,
                                             settings.get('public_base_url')) if mode == 'whitelist' else None
                 profile = (client_variant(base, effective, inbound, rule_url) if canonical else
-                           variant_profile(base, mode, full, inbound, rule_url))
+                           install_policy(variant_profile(base, mode, full, inbound, rule_url), effective))
             except Invalid as exc:
                 self.reply(400, encode({'error': str(exc)}))
                 return
-            self.reply(200, encode(profile))
+            policy = policy_document(effective)
+            if u.path == '/api/policy/resolve':
+                self.reply(200, encode(decision(effective, query)))
+            elif u.path == '/api/policy':
+                self.reply(200, encode(dict(policy, revision=revision(profile, policy))))
+            elif u.path == '/api/client-bundle':
+                self.reply(200, encode({'version': 1, 'device_id': ident, 'profile': profile,
+                    'policy': policy, 'revision': revision(profile, policy)}))
+            else:
+                self.reply(200, encode(profile))
 
         def do_POST(self):
             self.reply(405, b'{"error":"method_not_allowed"}')

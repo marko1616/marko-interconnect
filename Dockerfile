@@ -16,7 +16,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 && \
     rm -rf /tmp/core.tgz /tmp/converter.tgz /tmp/sing-box-1.14.2-linux-amd64 /tmp/sing-box-sub && \
     sing-box version
 WORKDIR /app
-COPY service.py /app/service.py
+COPY service.py application_policy.py /app/
 COPY data/geoip-foreign.srs /app/data/geoip-foreign.srs
 EXPOSE 8787
 CMD ["python3", "/app/service.py"]

@@ -1,5 +1,6 @@
 *
 !service.py
+!application_policy.py
 !Dockerfile
 !data/
 !data/geoip-foreign.srs
