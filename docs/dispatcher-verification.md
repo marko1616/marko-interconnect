@@ -1,3 +1,5 @@
+> Historical validation of the pre-modularization increment. Current architecture and validation are in [architecture.md](architecture.md) and [refactor-verification.md](refactor-verification.md).
+
 # Dispatcher increment verification
 
 ## Baseline and preserved work

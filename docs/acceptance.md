@@ -84,9 +84,9 @@ No Docker/TUN/WG/live TAG or user-side business success is claimed from these lo
 ## 2026-11-15 dispatcher increment
 
 Application-route/API regression and real loopback two-hop process routing are in
-`tests/test_application_policy.py`. It exercises entry outage and recovery, with
+`server/tests/test_application_policy.py`. It exercises entry outage and recovery, with
 no host networking mutations. Cross-build and scoped Docker privilege regressions
-are in `tests/test_client_build.py`. Rust tests cover atomic selection, file locks,
+are in `management/tests/test_client_build.py`. Rust tests cover atomic selection, file locks,
 key handling, device/platform/hash checks, rejected core configurations, API
 status/redirect handling and HTTPS settings validation.
 

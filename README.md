@@ -1,5 +1,10 @@
 # marko-interconnect-dispatcher
 
+
+## Module layout / 模組結構
+
+`client/` contains the Rust client, `server/` the Python service, and `management/` the project CLI implementation. Root `cli.py` remains the entrypoint. See [architecture and type contracts](docs/architecture.md).
+
 ## Application routing and desktop clients
 
 Project name: **marko-interconnect-dispatcher** (formerly singbox-config-service).
@@ -57,7 +62,7 @@ Replace `global` with `blacklist` or `whitelist`, or `full` with `proxyonly`. If
 The service targets Linux/amd64 with Docker Compose. Proxy capabilities need reachable HTTPS node subscriptions; Singapore nodes are required only for clients selecting SG. Own Hong Kong Hysteria2 is optional (own_hy2=null). An existing HTTPS reverse proxy is required. Keep a working client profile while setting this up.
 
 1. Open the interactive menu with `python3 cli.py`. Its dependencies are listed in `requirements-menu.txt` and belong in a virtual environment. Both direct commands and the menu use the pinned CLI dependencies.
-2. Choose **Initialize private settings template** (or `python3 cli.py init`). Edit the ignored `private-config/settings.json`: fill subscriptions, client API keys, the public HTTPS base URL and selected service names. The template has own_hy2=null and no WireGuard; clients selecting overlay need a separate WireGuard identity and server peer. See [the template](templates/private-config/settings.json) for the field layout.
+2. Choose **Initialize private settings template** (or `python3 cli.py init`). Edit the ignored `private-config/settings.json`: fill subscriptions, client API keys, the public HTTPS base URL and selected service names. The template has own_hy2=null and no WireGuard; clients selecting overlay need a separate WireGuard identity and server peer. See [the template](server/templates/private-config/settings.json) for the field layout.
 3. Choose **Render private runtime settings** (or `python3 cli.py render`), then **Build service image** and **Start service** (or `python3 cli.py build` and `python3 cli.py up`). Rendering validates the private settings; it does not start the container.
 4. Check `/healthz` for `ready: true`, not merely HTTP 200. Add a **new** remote profile URL in the client and refresh it. The service listens on `127.0.0.1:8787`; your existing HTTPS reverse proxy must forward `/api/` to it. If the proxy uses a path prefix, set `public_base_url` to that exact public base so `whitelist` can retrieve its companion rule set.
 
