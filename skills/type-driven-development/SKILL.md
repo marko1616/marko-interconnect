@@ -1,9 +1,11 @@
 ---
 name: type-driven-development
-description: "Implementing or refactoring Rust, Haskell, or strongly typed systems: encode invariants and algorithm stages in types; separate contracts from implementations."
+description: "Rust, Haskell or similarly expressive static type systems: encode protocol/algorithm constraints in types; isolate contracts from implementations."
 ---
 
 # Type-driven development
+
+Apply only to Rust, Haskell, or similarly expressive static type systems. Do not impose this typestate/compile-time proof procedure on dynamically typed languages such as Python or JavaScript, including code with optional annotations.
 
 1. Read repository instructions and list legal states, transitions, ownership, algorithm phases, external inputs and failure recovery before implementation. Record a transition table and each constructor's invariant; completion means every sensitive operation has a prerequisite type.
 2. Put architecture constraints in separate files from concrete implementations. Contract files contain opaque domain types, state tags, restrictive/sealed traits or type classes, associated types, signatures and error sums only; put method bodies, default algorithms, I/O and concrete impl instances in implementation files. Keep each implementation concise and focused; completion means reading architecture does not require reading executable algorithms and reading implementation does not require scanning trait declarations.
