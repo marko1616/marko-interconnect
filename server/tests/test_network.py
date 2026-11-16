@@ -1,4 +1,10 @@
 """Loopback-only runtime checks: genuine sing-box outbound and routing, no real nodes."""
+from server import constants as s_constants
+from server import nodes as s_nodes
+from server import probes as s_probes
+from server import profiles as s_profiles
+from server import settings as s_settings
+from server import storage as s_storage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import os
@@ -13,8 +19,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-import service as m
-from test_service import settings
+from server.tests.test_service import settings
 
 
 class Proxy(socketserver.StreamRequestHandler):
@@ -48,8 +53,8 @@ class LocalNetworkTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 with socket.socket() as listener:
                     listener.bind(('127.0.0.1', 0)); port = listener.getsockname()[1]
-                p = m.variant_profile(m.build_profile(s, chosen), mode, False,
-                    m.proxy_options({'port': [str(port)]}), 'https://example.invalid/foreign.srs')
+                p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), mode, False,
+                    s_profiles.proxy_options({'port': [str(port)]}), 'https://example.invalid/foreign.srs')
                 default = next(n for n in p['outbounds'] if n['tag'] == 'proxy')
                 self.assertEqual({n['tag'] for n in p['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg'})
                 default['default'] = '日本-住宅-001'
@@ -63,8 +68,8 @@ class LocalNetworkTests(unittest.TestCase):
                             rules=[{'ip_cidr': ['127.0.0.3/32']}] if tag == 'geoip-foreign'
                             else [{'ip_cidr': ['192.0.2.0/24']}])
                 with tempfile.TemporaryDirectory() as tmp:
-                    path = Path(tmp) / 'profile.json'; path.write_bytes(m.encode(p))
-                    proc = subprocess.Popen([m.CORE, 'run', '-c', str(path)],
+                    path = Path(tmp) / 'profile.json'; path.write_bytes(s_storage.encode(p))
+                    proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)],
                                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     try:
                         for _ in range(100):
@@ -84,7 +89,7 @@ class LocalNetworkTests(unittest.TestCase):
                         proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
     def test_composed_proxy_sg_and_dns_hosts_work_independently_at_runtime(self):
-        from test_composition import composed
+        from server.tests.test_composition import composed
         direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
         chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
         chosen['all'] = chosen['hk'] + chosen['sg']
@@ -95,14 +100,14 @@ class LocalNetworkTests(unittest.TestCase):
             root = composed(services)
             root['services']['sg-business']['rules'] = {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}
             root['services']['resolver']['hosts'] = {'pin.example.invalid': ['127.0.0.1']}
-            st = m.device_settings(root)['phone']
+            st = s_settings.device_settings(root)['phone']
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            p = m.client_variant(m.build_profile(st, chosen), st, m.proxy_options({'port': [str(port)]}))
+            p = s_profiles.client_variant(s_profiles.build_profile(st, chosen), st, s_profiles.proxy_options({'port': [str(port)]}))
             # The fixture endpoints are literal loopback addresses: no upstream DNS/network needed.
             with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / 'profile.json'; path.write_bytes(m.encode(p))
-                proc = subprocess.Popen([m.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                path = Path(tmp) / 'profile.json'; path.write_bytes(s_storage.encode(p))
+                proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 try:
                     for _ in range(100):
                         if proc.poll() is not None: self.fail(proc.stderr.read().decode())
@@ -135,12 +140,12 @@ class LocalNetworkTests(unittest.TestCase):
         chosen = {'hk': [self.node(hk, 'hk-node')], 'sg': [self.node(sg, 'sg-node')]}
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-        p = m.variant_profile(m.build_profile(s, chosen), 'global', False,
-                              m.proxy_options({'port': [str(port)]}))
+        p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), 'global', False,
+                              s_profiles.proxy_options({'port': [str(port)]}))
         p['dns']['servers'] = [{'type': 'local', 'tag': tag} for tag in ['bootstrap', 'dns-proxy', 'dns-sg']]
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'runtime.json'; path.write_bytes(m.encode(p))
-            proc = subprocess.Popen([m.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            path = Path(tmp) / 'runtime.json'; path.write_bytes(s_storage.encode(p))
+            proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
                 for _ in range(100):
                     if proc.poll() is not None:
@@ -205,8 +210,8 @@ class LocalNetworkTests(unittest.TestCase):
             with self.subTest(mode=mode), socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 tcp.bind(('127.0.0.1', 0)); port = tcp.getsockname()[1]
                 udp.bind(('127.0.0.1', 0)); dns_port = udp.getsockname()[1]
-            p = m.variant_profile(m.build_profile(s, chosen), mode, False,
-                                  m.proxy_options({'port': [str(port)]}),
+            p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), mode, False,
+                                  s_profiles.proxy_options({'port': [str(port)]}),
                                   'https://example.invalid/geoip-foreign.srs')
             # Preserve generated hosts/rules. Replace only external DNS and rule downloads
             # with deterministic fixtures; no WAN, TUN or real proxy credentials involved.
@@ -226,8 +231,8 @@ class LocalNetworkTests(unittest.TestCase):
                                   'listen_port': dns_port, 'network': 'udp'})
             p['route']['rules'].insert(0, {'inbound': ['dns-test'], 'action': 'hijack-dns'})
             with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / 'runtime.json'; path.write_bytes(m.encode(p))
-                proc = subprocess.Popen([m.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                path = Path(tmp) / 'runtime.json'; path.write_bytes(s_storage.encode(p))
+                proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 try:
                     for _ in range(100):
                         if proc.poll() is not None:
@@ -266,16 +271,16 @@ class LocalNetworkTests(unittest.TestCase):
     def test_actual_probe_uses_outbound_despite_no_proxy(self):
         proxy = self.server('proxied')
         with patch.dict(os.environ, {'NO_PROXY': '*', 'no_proxy': '*', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
-            elapsed = m.probe(self.node(proxy, 'node'), settings(),
+            elapsed = s_probes.probe(self.node(proxy, 'node'), settings(),
                               url='http://unresolvable.example.invalid/test', expected_status=200)
         self.assertIsNotNone(elapsed)
         self.assertGreater(elapsed, 0)
         self.assertEqual(len(proxy.hits), 1)
         self.assertIn(b'unresolvable.example.invalid', proxy.hits[0])
         bad = self.node(proxy, 'bad'); bad['server_port'] = 1
-        self.assertIsNone(m.probe(self.node(proxy, 'node'), settings(),
+        self.assertIsNone(s_probes.probe(self.node(proxy, 'node'), settings(),
                                   url='http://unresolvable.example.invalid/test'))
-        self.assertIsNone(m.probe(bad, settings(), url='http://unresolvable.example.invalid/test',
+        self.assertIsNone(s_probes.probe(bad, settings(), url='http://unresolvable.example.invalid/test',
                                   expected_status=200))
 
     def test_probe_rejects_wrong_body_length_and_digest(self):
@@ -283,12 +288,12 @@ class LocalNetworkTests(unittest.TestCase):
         node = self.node(proxy, 'node')
         url = 'http://unresolvable.example.invalid/test'
         digest = hashlib.sha256(b'proxied').hexdigest()
-        with self.assertLogs(m.LOG, level='DEBUG') as captured:
-            self.assertIsNotNone(m._http_probe(node, settings(), m.CORE, url, 200, 7, digest))
-            self.assertIsNone(m._http_probe(node, settings(), m.CORE, url, 200, 8, digest))
-            self.assertIsNone(m._http_probe(node, settings(), m.CORE, url, 200, 7, '0' * 64))
+        with self.assertLogs(s_constants.LOG, level='DEBUG') as captured:
+            self.assertIsNotNone(s_probes._http_probe(node, settings(), s_constants.CORE, url, 200, 7, digest))
+            self.assertIsNone(s_probes._http_probe(node, settings(), s_constants.CORE, url, 200, 8, digest))
+            self.assertIsNone(s_probes._http_probe(node, settings(), s_constants.CORE, url, 200, 7, '0' * 64))
         logs = '\n'.join(captured.output)
-        self.assertIn('tag=node@' + m.node_fingerprint(node), logs)
+        self.assertIn('tag=node@' + s_nodes.node_fingerprint(node), logs)
         self.assertIn('result=ok http=200 bytes=7', logs)
         self.assertIn('result=body_size http=200 bytes=7', logs)
         self.assertIn('result=body_sha256 http=200 bytes=7', logs)
@@ -301,7 +306,7 @@ class LocalNetworkTests(unittest.TestCase):
                          'domain': ['sg.example.invalid'], 'domain_suffix': [],
                          'domain_regex': [r'^sg[0-9]+\.example\.invalid$']}
         chosen = {'hk': [self.node(hk, 'hk-node')], 'sg': [self.node(sg, 'sg-node')]}
-        p = m.build_profile(s, chosen)
+        p = s_profiles.build_profile(s, chosen)
         # Only test harness adaptations: replace Android TUN by a local HTTP inbound;
         # replace external DNS/WG endpoint with isolated loopback equivalents.
         with socket.socket() as sock:
@@ -311,8 +316,8 @@ class LocalNetworkTests(unittest.TestCase):
         p['endpoints'][0]['peers'][0]['persistent_keepalive_interval'] = 0
         p['dns']['servers'] = [{'type': 'local', 'tag': tag} for tag in ['bootstrap', 'dns-proxy', 'dns-sg']]
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'runtime.json'; path.write_bytes(m.encode(p))
-            proc = subprocess.Popen([m.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            path = Path(tmp) / 'runtime.json'; path.write_bytes(s_storage.encode(p))
+            proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
                 for _ in range(100):
                     if proc.poll() is not None:

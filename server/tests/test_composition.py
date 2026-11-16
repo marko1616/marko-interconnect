@@ -1,4 +1,14 @@
 """Lifecycle and capability contracts, using synthetic feeds and real core checks."""
+from management import settings as cli_settings
+from server import contracts as s_contracts
+from server import diagnostics as s_diagnostics
+from server import http_api as s_http_api
+from server import probes as s_probes
+from server import profiles as s_profiles
+from server import publisher as s_publisher
+from server import settings as s_settings
+from server import storage as s_storage
+from server import subscriptions as s_subscriptions
 import copy
 from http.server import ThreadingHTTPServer
 import itertools
@@ -11,9 +21,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-import cli
-import service as m
-from test_service import root_settings, settings, nodes, no_check
+from server.tests.test_service import root_settings, settings, nodes, no_check
 
 
 def composed(names=('normal', 'sg-business', 'resolver', 'bypass')):
@@ -48,7 +56,7 @@ class LifecycleTests(unittest.TestCase):
         self.p = self.publisher()
 
     def save(self):
-        m.atomic_write(self.path / 'settings.json', m.encode(self.root))
+        s_storage.atomic_write(self.path / 'settings.json', s_storage.encode(self.root))
 
     def fetch(self, src):
         self.calls.append(src['name'])
@@ -65,7 +73,7 @@ class LifecycleTests(unittest.TestCase):
                 for i, n in enumerate(nodes())]
 
     def publisher(self):
-        return m.Publisher(self.path / 'settings.json', self.path / 'snapshot.json',
+        return s_publisher.Publisher(self.path / 'settings.json', self.path / 'snapshot.json',
             fetcher=self.fetch, converter=self.convert, measure=lambda n, _: self.probes.append(n['tag']) or 1,
             checker=no_check, clock=lambda: self.now)
 
@@ -112,7 +120,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_failure_cache_and_empty_reply_never_replace_good_catalog(self):
         self.assertTrue(self.p.refresh())
-        tag = next(src for src in m.subscription_sources(self.root['shared']) if src['name'] == 'tag')
+        tag = next(src for src in s_subscriptions.subscription_sources(self.root['shared']) if src['name'] == 'tag')
         previous = copy.deepcopy(self.p._source_cache[self.p.source_key(tag)])
         self.empty.add('tag')
         q = self.publisher()
@@ -169,7 +177,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn('new', self.calls)
         self.assertEqual(self.p.status()['sources'][-1]['status'], 'pending_restart')
         calls = []
-        report = m.diagnose_report(self.path / 'settings.json', fetcher=lambda src: calls.append(src['name']) or b'x')
+        report = s_diagnostics.diagnose_report(self.path / 'settings.json', fetcher=lambda src: calls.append(src['name']) or b'x')
         self.assertEqual(calls, ['other'])
         self.assertIn('startup-only', report)
         self.assertTrue(self.publisher().refresh())
@@ -180,7 +188,7 @@ class LifecycleTests(unittest.TestCase):
         cache = self.p.source_cache_path.read_bytes()
         self.blocked.add('tag')
         for public in (False, True):
-            m.atomic_write(self.p.source_cache_path, cache if public else b'{corrupt')
+            s_storage.atomic_write(self.p.source_cache_path, cache if public else b'{corrupt')
             if public: self.p.source_cache_path.chmod(0o644)
             q = self.publisher()
             self.assertTrue(q.refresh())
@@ -207,18 +215,18 @@ class LifecycleTests(unittest.TestCase):
 
 class CompositionTests(unittest.TestCase):
     def test_shipped_composition_example_validates_after_placeholder_fill(self):
-        root = json.loads((Path(__file__).resolve().parents[1] / 'docs/composition.example.json').read_bytes())
+        root = json.loads((Path(__file__).resolve().parents[2] / 'docs/composition.example.json').read_bytes())
         root['public_base_url'] = 'https://profiles.example.invalid/prefix'
         for index, client in enumerate(root['devices']):
             client['api_key'] = f'client_{index}_' + 'x' * 40
         for index, source in enumerate(root['shared']['subscriptions']):
             source['url'] = f'https://feed{index}.example.invalid/feed'
-        clients = m.device_settings(root)
+        clients = s_settings.device_settings(root)
         self.assertEqual(set(clients), {'phone', 'laptop', 'dns-client'})
         self.assertEqual(clients['phone']['ingress'], 'both')
         self.assertIsNone(clients['phone']['wireguard'])
-        self.assertNotIn('singapore', m.features(clients['laptop']))
-        self.assertEqual(m.features(clients['dns-client']), {'dns'})
+        self.assertNotIn('singapore', s_settings.features(clients['laptop']))
+        self.assertEqual(s_settings.features(clients['dns-client']), {'dns'})
 
     def test_all_sixteen_basic_combinations_and_modes_with_real_core(self):
         chosen = {'all': nodes(), 'hk': nodes()[:3], 'sg': nodes()[3:]}
@@ -226,8 +234,8 @@ class CompositionTests(unittest.TestCase):
         for mask in itertools.product((False, True), repeat=4):
             selected = [name for name, yes in zip(names, mask) if yes]
             root = composed(selected)
-            st = m.device_settings(root)['phone']
-            base = m.build_profile(st, chosen)
+            st = s_settings.device_settings(root)['phone']
+            base = s_profiles.build_profile(st, chosen)
             tags = {n['tag'] for n in base['outbounds']}
             self.assertEqual('proxy' in tags, 'normal' in selected)
             self.assertEqual('sg' in tags, 'sg-business' in selected)
@@ -237,8 +245,8 @@ class CompositionTests(unittest.TestCase):
             for mode in ('global', 'blacklist', 'whitelist') if 'normal' in selected else ('global',):
                 st['mode'] = mode
                 with self.subTest(selected=selected, mode=mode):
-                    profile = m.client_variant(base, st, foreign_url='https://example.invalid/foreign.srs')
-                    m.check_profile(profile)
+                    profile = s_profiles.client_variant(base, st, foreign_url='https://example.invalid/foreign.srs')
+                    s_probes.check_profile(profile)
                     self.assertEqual(profile['route']['final'], 'proxy' if 'normal' in selected and mode != 'whitelist' else 'direct')
 
     def test_ingress_is_independent_of_wireguard(self):
@@ -247,9 +255,9 @@ class CompositionTests(unittest.TestCase):
             root['devices'][0]['ingress'] = ingress
             if wireguard:
                 root['devices'][0]['wireguard'] = settings()['wireguard']
-            st = m.device_settings(root)['phone']
-            p = m.client_variant(m.build_profile(st, {'all': nodes(), 'hk': nodes()[:3], 'sg': []}), st)
-            m.check_profile(p)
+            st = s_settings.device_settings(root)['phone']
+            p = s_profiles.client_variant(s_profiles.build_profile(st, {'all': nodes(), 'hk': nodes()[:3], 'sg': []}), st)
+            s_probes.check_profile(p)
             self.assertEqual(bool(p['endpoints']), wireguard)
             self.assertEqual([i['type'] for i in p['inbounds']],
                              {'mixed': ['mixed'], 'tun': ['tun'], 'both': ['tun', 'mixed']}[ingress])
@@ -259,43 +267,43 @@ class CompositionTests(unittest.TestCase):
                  (['normal', 'other-proxy'], 'duplicate_service_type')]
         for names, code in cases:
             root = composed(names); root['services']['other-proxy'] = {'type': 'proxy'}
-            with self.assertRaisesRegex(m.Invalid, code): m.device_settings(root)
-        root = composed(); root['shared']['direct'] = copy.deepcopy(m.EMPTY_RULES)
-        with self.assertRaisesRegex(m.Invalid, 'composition_legacy_conflict'): m.device_settings(root)
+            with self.assertRaisesRegex(s_contracts.Invalid, code): s_settings.device_settings(root)
+        root = composed(); root['shared']['direct'] = copy.deepcopy(s_settings.EMPTY_RULES)
+        with self.assertRaisesRegex(s_contracts.Invalid, 'composition_legacy_conflict'): s_settings.device_settings(root)
         root = composed(['overlay'])
-        with self.assertRaisesRegex(m.Invalid, 'wireguard_service_config'): m.device_settings(root)
+        with self.assertRaisesRegex(s_contracts.Invalid, 'wireguard_service_config'): s_settings.device_settings(root)
         root = composed(['resolver']); root['devices'][0]['mode'] = 'blacklist'
-        with self.assertRaisesRegex(m.Invalid, 'mode_requires_proxy'): m.device_settings(root)
+        with self.assertRaisesRegex(s_contracts.Invalid, 'mode_requires_proxy'): s_settings.device_settings(root)
 
     def test_invalid_source_policy_and_startup_interval_rejected(self):
         for fields, code in [({'update_policy': 'start'}, 'subscription_update_policy'),
                              ({'update_policy': 'startup', 'interval_seconds': 60}, 'startup_interval_conflict'),
                              ({'update_policy': 'poll', 'interval_seconds': True}, 'subscription_interval')]:
             root = composed(); root['shared']['subscriptions'][0].update(fields)
-            with self.assertRaisesRegex(m.Invalid, code): m.device_settings(root)
+            with self.assertRaisesRegex(s_contracts.Invalid, code): s_settings.device_settings(root)
 
     def test_render_merges_builtin_direct_only_into_explicit_direct_service(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp); (path / 'private-config').mkdir(); (path / 'data').mkdir()
+            path = Path(tmp); (path / 'private-config').mkdir(); (path / 'server/data').mkdir(parents=True)
             root = composed(['normal'])
-            m.atomic_write(path / 'private-config/settings.json', m.encode(root))
-            m.atomic_write(path / 'data/direct.json', m.encode({'ip_cidr': ['192.0.2.5/32'], 'domain': [], 'domain_suffix': []}))
-            rendered = json.loads(cli.render(path).read_bytes())
+            s_storage.atomic_write(path / 'private-config/settings.json', s_storage.encode(root))
+            s_storage.atomic_write(path / 'server/data/direct.json', s_storage.encode({'ip_cidr': ['192.0.2.5/32'], 'domain': [], 'domain_suffix': []}))
+            rendered = json.loads(cli_settings.render(path).read_bytes())
             self.assertNotIn('direct', rendered['shared'])
             self.assertIn('192.0.2.5/32', rendered['services']['bypass']['rules']['ip_cidr'])
-            st = m.device_settings(rendered)['phone']
-            self.assertEqual(st['direct'], m.EMPTY_RULES)
+            st = s_settings.device_settings(rendered)['phone']
+            self.assertEqual(st['direct'], s_settings.EMPTY_RULES)
 
     def test_canonical_api_respects_clients_and_deselection_blocks_stale_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp); root = composed(['normal'])
             other = dict(root['devices'][0], id='dns-client', api_key='dns_' + 'z' * 40, services=['resolver'])
             root['devices'].append(other)
-            settings_path = path / 'settings.json'; m.atomic_write(settings_path, m.encode(root))
-            p = m.Publisher(settings_path, path / 'snapshot.json', fetcher=lambda _: b'fixture',
+            settings_path = path / 'settings.json'; s_storage.atomic_write(settings_path, s_storage.encode(root))
+            p = s_publisher.Publisher(settings_path, path / 'snapshot.json', fetcher=lambda _: b'fixture',
                             converter=lambda _: nodes(), measure=lambda *_: 1, checker=no_check)
             self.assertTrue(p.refresh())
-            server = ThreadingHTTPServer(('127.0.0.1', 0), m.handler_for(p))
+            server = ThreadingHTTPServer(('127.0.0.1', 0), s_http_api.handler_for(p))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -314,7 +322,7 @@ class CompositionTests(unittest.TestCase):
                 self.assertEqual([n['tag'] for n in profile['outbounds']], ['direct'])
                 self.assertEqual(request(other['api_key'], '/api/config-blacklist-proxyonly')[0], 400)
                 root['devices'][0]['services'] = ['resolver']
-                m.atomic_write(settings_path, m.encode(root))
+                s_storage.atomic_write(settings_path, s_storage.encode(root))
                 self.assertEqual(request(key), (503, {'error': 'client_configuration_pending'}))
                 self.assertTrue(p.refresh(False, False))
                 code, profile = request(key)

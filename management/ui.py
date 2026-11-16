@@ -1,0 +1,132 @@
+"""Project ui responsibilities."""
+import os
+import subprocess
+import sys
+from server.contracts import Invalid
+from .client_build import build_clients
+from .paths import ROOT
+from .docker import DEPLOY_ACTIONS, deploy
+from .settings import initialize, render
+from .messages import explain
+
+
+MENU = [
+    ("Initialize private settings template", "init",
+     "Create private-config/settings.json from the placeholder template? An existing file is never overwritten."),
+    ("Render private runtime settings", "render",
+     "Validate the private settings and refresh runtime/? No container is started."),
+    ("Build service image", "build", "Build the pinned image now?"),
+    ("Start service", "up", "Start the Compose service now?"),
+    ("Stop service", "down", "Stop and remove the Compose service now?"),
+    ("Show service logs", "logs", "Show the last 100 log lines?"),
+    ("Follow service logs", "logs-follow", "Stream logs until you press Ctrl+C?"),
+    ("Show service status", "status", "Show Compose service status?"),
+    ("Show last refresh error detail", "diagnose",
+     "Print the container's recorded tool-failure detail? It can contain node names and endpoints."),
+    ("Build Linux and Windows Rust clients", "build-clients",
+     "Build client binaries locally? This does not start or deploy any service."),
+    ("Exit", None, None),
+]
+
+
+def menu():
+    try:
+        import questionary
+        from rich.console import Console
+    except ImportError:
+        print("The menu needs the optional dependencies in requirements-menu.txt "
+              "(install them in a virtual environment). Install requirements-menu.txt in a virtual environment.")
+        return 1
+    console = Console()
+    while True:
+        console.print("[bold]marko-interconnect-dispatcher - local operations[/bold]")
+        labels = [entry[0] for entry in MENU]
+        label = questionary.select("Select an action", choices=labels).ask()
+        if not label or label == "Exit":
+            return 0
+        _, action, prompt = next(entry for entry in MENU if entry[0] == label)
+        if not questionary.confirm(prompt, default=True).ask():
+            continue
+        try:
+            if action in ("init", "render"):
+                console.print(str(initialize() if action == "init" else render()))
+            elif action == 'build-clients':
+                platform = questionary.select("Target platform", choices=['all', 'linux', 'windows', 'native', 'Back']).ask()
+                if not platform or platform == 'Back':
+                    continue
+                backend = questionary.select("Build backend", choices=['cargo', 'zig', 'cross', 'Back']).ask()
+                if not backend or backend == 'Back':
+                    continue
+                install = backend != 'cross' and questionary.confirm("Install missing Rust target standard libraries with rustup?", default=True).ask()
+                console.print(build_clients(ROOT, platform, backend, bool(install)))
+            else:
+                deploy(action)  # Compose and the service print through inherited stdio.
+        except FileExistsError:
+            console.print("[yellow]Private settings already exist; left untouched.[/yellow]")
+        except Invalid as exc:
+            console.print("[red]failed: " + explain(str(exc)) + "[/red]")
+        except Exception:
+            console.print("[red]failed: operation_failed - check local files, JSON syntax and permissions[/red]")
+
+
+def execute_action(action):
+    try:
+        if action == "menu":
+            return menu()
+        if action == "init":
+            print(initialize())
+        elif action == "render":
+            print(render())
+        else:
+            return deploy(action).returncode
+    except Invalid as exc:
+        print("failed: " + explain(str(exc)), file=sys.stderr)
+        return 1
+    except FileExistsError:
+        print("failed: private settings already exist; left untouched", file=sys.stderr)
+        return 1
+    except Exception:
+        print("failed: operation_failed - check local files, tools and permissions", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    try:
+        import typer
+        from rich.console import Console
+    except ImportError:
+        print("CLI dependencies are missing; use requirements-menu.txt in a virtual environment.", file=sys.stderr)
+        return 1
+    app = typer.Typer(help="marko-interconnect-dispatcher service and Rust client builds.",
+                      no_args_is_help=False, invoke_without_command=True)
+
+    @app.callback()
+    def entry(ctx: typer.Context):
+        if ctx.invoked_subcommand is None:
+            raise typer.Exit(menu())
+
+    def command_for(action):
+        def command():
+            raise typer.Exit(execute_action(action))
+        return command
+
+    for action in ('init', 'render', 'menu', *DEPLOY_ACTIONS):
+        app.command(name=action)(command_for(action))
+
+    @app.command('build-clients')
+    def clients(platform: str = typer.Option('all', '--platform'),
+                backend: str = typer.Option('cargo', '--backend'),
+                install_targets: bool = typer.Option(False, '--install-targets')):
+        """Build Linux/Windows/native clients without private service settings."""
+        try:
+            Console().print(build_clients(ROOT, platform, backend, install_targets))
+        except Invalid as exc:
+            Console(stderr=True).print('Build failed: ' + str(exc), markup=False)
+            raise typer.Exit(1)
+        except (OSError, subprocess.CalledProcessError):
+            Console(stderr=True).print('Build failed: inspect Cargo/linker output; no artifact was published.')
+            raise typer.Exit(1)
+    app()
+    return 0

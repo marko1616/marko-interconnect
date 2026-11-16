@@ -1,4 +1,15 @@
 """Application contracts and genuine loopback two-hop/process routing."""
+from server import constants as s_constants
+from server import contracts as s_contracts
+from server import http_api as s_http_api
+from server import probes as s_probes
+from server import profiles as s_profiles
+from server import publisher as s_publisher
+from server import redaction as s_redaction
+from server import selection as s_selection
+from server import settings as s_settings
+from server import storage as s_storage
+from server.policy import queries as p_policy_queries
 import copy
 from http.server import ThreadingHTTPServer
 import json
@@ -15,11 +26,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import application_policy as policy
-import service as m
-from test_composition import composed
-from test_service import no_check, nodes
-from test_network import Proxy
+from server.tests.test_composition import composed
+from server.tests.test_service import no_check, nodes
+from server.tests.test_network import Proxy
 
 
 def application_root(platform='linux'):
@@ -36,14 +45,14 @@ def application_root(platform='linux'):
 
 class PolicyTests(unittest.TestCase):
     def test_platforms_modes_and_legacy_variants_pass_real_core(self):
-        chosen = m.select(nodes(), m.device_settings(composed())['phone'], lambda *_: 1, no_check)[0]
+        chosen = s_selection.select(nodes(), s_settings.device_settings(composed())['phone'], lambda *_: 1, no_check)[0]
         for platform in ('android', 'linux', 'windows'):
-            settings = m.device_settings(application_root(platform))['phone']
+            settings = s_settings.device_settings(application_root(platform))['phone']
             for mode in ('global', 'blacklist', 'whitelist'):
                 settings['mode'] = mode
-                base = m.build_profile(settings, chosen)
-                profile = m.client_variant(base, settings, foreign_url='https://example.invalid/rule.srs')
-                m.check_profile(profile)
+                base = s_profiles.build_profile(settings, chosen)
+                profile = s_profiles.client_variant(base, settings, foreign_url='https://example.invalid/rule.srs')
+                s_probes.check_profile(profile)
                 rules = profile['route']['rules']
                 app = next(i for i, r in enumerate(rules) if r.get('outbound') == 'dispatcher-chain-private-1')
                 direct = next(i for i, r in enumerate(rules) if r.get('outbound') == 'direct')
@@ -68,37 +77,37 @@ class PolicyTests(unittest.TestCase):
         for mutation in mutations:
             with self.subTest(mutation=mutation):
                 root = application_root(); mutation(root)
-                with self.assertRaises(m.Invalid): m.device_settings(root)
+                with self.assertRaises(s_contracts.Invalid): s_settings.device_settings(root)
 
     def test_forced_rules_precede_soft_rules_and_api_matches(self):
         root = application_root()
         root['devices'][0]['application_rules'].insert(0, {'id': 'path-direct', 'process_path': ['/usr/bin/curl'],
             'route': 'direct', 'force_proxy_chain': False})
-        settings = m.device_settings(root)['phone']
-        result = policy.decision(settings, {'process_name': ['curl'], 'process_path': ['/usr/bin/curl']})
+        settings = s_settings.device_settings(root)['phone']
+        result = p_policy_queries.decision(settings, {'process_name': ['curl'], 'process_path': ['/usr/bin/curl']})
         self.assertTrue(result['force_proxy_chain'])
         self.assertEqual(result['rule_id'], 'browser')
-        self.assertFalse(policy.decision(settings, {'process_name': ['other']})['matched'])
-        with self.assertRaises(m.Invalid): policy.decision(settings, {'process_name': ['curl', 'other']})
+        self.assertFalse(p_policy_queries.decision(settings, {'process_name': ['other']})['matched'])
+        with self.assertRaises(s_contracts.Invalid): p_policy_queries.decision(settings, {'process_name': ['curl', 'other']})
         root['devices'][0]['application_rules'].append(dict(root['devices'][0]['application_rules'][1], id='duplicate'))
-        with self.assertRaisesRegex(m.Invalid, 'identity_conflict'): m.device_settings(root)
+        with self.assertRaisesRegex(s_contracts.Invalid, 'identity_conflict'): s_settings.device_settings(root)
 
     def test_chain_secrets_redacted(self):
         root = application_root()
         root['shared']['proxy_chains']['private']['hops'][0]['password'] = 'secret-chain-password'
-        m.device_settings(root)
-        self.assertNotIn('secret-chain-password', m.scrub('error secret-chain-password'))
+        s_settings.device_settings(root)
+        self.assertNotIn('secret-chain-password', s_redaction.scrub('error secret-chain-password'))
 
 
 class PolicyApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name); self.root = application_root()
-        m.atomic_write(self.path / 'settings.json', m.encode(self.root))
-        self.publisher = m.Publisher(self.path / 'settings.json', self.path / 'snapshot.json',
+        s_storage.atomic_write(self.path / 'settings.json', s_storage.encode(self.root))
+        self.publisher = s_publisher.Publisher(self.path / 'settings.json', self.path / 'snapshot.json',
             fetcher=lambda _: b'feed', converter=lambda _: nodes(), measure=lambda *_: 1, checker=no_check)
         self.assertTrue(self.publisher.refresh())
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), m.handler_for(self.publisher))
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), s_http_api.handler_for(self.publisher))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start()
         self.addCleanup(self.stop)
 
@@ -114,7 +123,7 @@ class PolicyApiTests(unittest.TestCase):
     def test_bundle_policy_and_resolve_share_revision_and_auth(self):
         bundle = self.get('/api/client-bundle'); doc = self.get('/api/policy')
         self.assertEqual(bundle['revision'], doc['revision'])
-        self.assertEqual(bundle['revision'], policy.revision(bundle['profile'], bundle['policy']))
+        self.assertEqual(bundle['revision'], p_policy_queries.revision(bundle['profile'], bundle['policy']))
         self.assertFalse(doc['host_kill_switch'])
         self.assertNotIn('server_port', json.dumps(doc))
         result = self.get('/api/policy/resolve?process_name=curl')
@@ -129,7 +138,7 @@ class PolicyApiTests(unittest.TestCase):
     def test_policy_change_blocks_old_bundle_until_successful_publish(self):
         old = self.get('/api/client-bundle')['revision']
         self.root['devices'][0]['application_rules'][0]['process_name'] = ['wget']
-        m.atomic_write(self.path / 'settings.json', m.encode(self.root))
+        s_storage.atomic_write(self.path / 'settings.json', s_storage.encode(self.root))
         for endpoint in ('/api/config', '/api/policy', '/api/client-bundle', '/api/policy/resolve?process_name=curl'):
             with self.assertRaises(urllib.error.HTTPError) as error: self.get(endpoint)
             self.assertEqual(error.exception.code, 503)
@@ -139,7 +148,7 @@ class PolicyApiTests(unittest.TestCase):
 
     def test_second_device_does_not_receive_other_policy_or_chain(self):
         device = copy.deepcopy(self.root['devices'][0]); device.update(id='other', api_key='other_'+'y'*40, application_rules=[])
-        self.root['devices'].append(device); m.atomic_write(self.path/'settings.json',m.encode(self.root))
+        self.root['devices'].append(device); s_storage.atomic_write(self.path/'settings.json',s_storage.encode(self.root))
         self.assertTrue(self.publisher.refresh())
         bundle=self.get('/api/client-bundle',device['api_key'])
         self.assertEqual(bundle['policy']['application_rules'],[])
@@ -149,7 +158,7 @@ class PolicyApiTests(unittest.TestCase):
         (self.path/'settings.json').write_bytes(b'broken')
         with self.assertRaises(urllib.error.HTTPError) as error: self.get('/api/client-bundle')
         self.assertEqual(error.exception.code, 503)
-        m.atomic_write(self.path/'settings.json',m.encode(self.root))
+        s_storage.atomic_write(self.path/'settings.json',s_storage.encode(self.root))
         self.assertEqual(self.get('/api/client-bundle')['device_id'],'phone')
 
     def test_legacy_urls_cannot_drop_application_constraints(self):
@@ -189,14 +198,14 @@ class ChainNetworkTests(unittest.TestCase):
         entry=self.server(Tunnel,'ENTRY'); exit=self.server(Proxy,'EXIT'); direct=self.server(Proxy,'DIRECT')
         root=application_root(); hops=root['shared']['proxy_chains']['private']['hops']
         hops[0]['server_port']=entry.server_address[1]; hops[1]['server_port']=exit.server_address[1]
-        settings=m.device_settings(root)['phone']; settings['direct']={'ip_cidr':['127.0.0.0/8'],'domain':[],'domain_suffix':[]}
+        settings=s_settings.device_settings(root)['phone']; settings['direct']={'ip_cidr':['127.0.0.0/8'],'domain':[],'domain_suffix':[]}
         chosen={'hk':[{'type':'http','tag':'HK','server':'127.0.0.1','server_port':direct.server_address[1]}], 'sg':[]}
         settings['features']=['proxy','dns','direct']
         with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
-        profile=m.client_variant(m.build_profile(settings,chosen),settings,m.proxy_options({'port':[str(port)]}))
+        profile=s_profiles.client_variant(s_profiles.build_profile(settings,chosen),settings,s_profiles.proxy_options({'port':[str(port)]}))
         with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/'config.json'; path.write_bytes(m.encode(profile)); m.check_profile(profile)
-            proc=subprocess.Popen([m.CORE,'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            path=Path(tmp)/'config.json'; path.write_bytes(s_storage.encode(profile)); s_probes.check_profile(profile)
+            proc=subprocess.Popen([s_constants.CORE,'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             try:
                 for _ in range(100):
                     if proc.poll() is not None: self.fail(proc.stderr.read().decode())

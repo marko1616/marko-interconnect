@@ -1,13 +1,15 @@
+from management import docker as cli_docker
+import shutil
+import subprocess
+import sys
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import cli
-import client_build as b
-from application_policy import Invalid
+from management import client_build as b
+from server.contracts import Invalid
 
 
 class BuildTests(unittest.TestCase):
@@ -40,11 +42,11 @@ class DockerRunnerTests(unittest.TestCase):
             calls.append((args,kwargs))
             if 'info' in args and stderr and args[0]!='sudo': return subprocess.CompletedProcess(args,1,'',stderr)
             return subprocess.CompletedProcess(args,0,'27.0.0','')
-        with patch.object(cli.shutil,'which',lambda _: '/tools/binary'), \
-             patch.object(cli,'_docker_target',lambda: (['docker','--host',host],host)), \
-             patch.object(cli,'_sudo_ready',side_effect=None if sudo else Invalid('sudo_authentication_failed')), \
-             patch.object(cli.subprocess,'run',run):
-            result=cli.compose_prefix(Path('/project with spaces'))
+        with patch.object(shutil,'which',lambda _: '/tools/binary'), \
+             patch.object(cli_docker,'_docker_target',lambda: (['docker','--host',host],host)), \
+             patch.object(cli_docker,'_sudo_ready',side_effect=None if sudo else Invalid('sudo_authentication_failed')), \
+             patch.object(subprocess,'run',run):
+            result=cli_docker.compose_prefix(Path('/project with spaces'))
         return result,calls
 
     def test_plain_and_permission_denied_sudo_keep_target(self):
@@ -62,16 +64,16 @@ class DockerRunnerTests(unittest.TestCase):
     def test_maintenance_without_settings_and_propagated_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             calls=[]
-            with patch.object(cli,'compose_prefix',lambda root: (['docker','compose'],False)):
+            with patch.object(cli_docker,'compose_prefix',lambda root: (['docker','compose'],False)):
                 for action in ('down','status','logs','diagnose'):
-                    result=cli.deploy(action,Path(tmp),run=lambda args,**kw: calls.append(args) or subprocess.CompletedProcess(args,7))
+                    result=cli_docker.deploy(action,Path(tmp),run=lambda args,**kw: calls.append(args) or subprocess.CompletedProcess(args,7))
                     self.assertEqual(result.returncode,7)
             self.assertEqual(len(calls),4)
 
     def test_missing_plugin_and_sudo_cancel(self):
-        with patch.object(cli.shutil,'which',lambda _: None):
-            with self.assertRaisesRegex(Invalid,'compose_unavailable'): cli.compose_prefix()
-            with self.assertRaisesRegex(Invalid,'sudo_missing'): cli._sudo_ready()
-        with patch.object(cli.shutil,'which',lambda _: '/tools/sudo'), patch.object(cli.sys.stdin,'isatty',lambda:True), \
-             patch.object(cli.subprocess,'run',return_value=subprocess.CompletedProcess([],1)):
-            with self.assertRaisesRegex(Invalid,'sudo_authentication_failed'): cli._sudo_ready()
+        with patch.object(shutil,'which',lambda _: None):
+            with self.assertRaisesRegex(Invalid,'compose_unavailable'): cli_docker.compose_prefix()
+            with self.assertRaisesRegex(Invalid,'sudo_missing'): cli_docker._sudo_ready()
+        with patch.object(shutil,'which',lambda _: '/tools/sudo'), patch.object(sys.stdin,'isatty',lambda:True), \
+             patch.object(subprocess,'run',return_value=subprocess.CompletedProcess([],1)):
+            with self.assertRaisesRegex(Invalid,'sudo_authentication_failed'): cli_docker._sudo_ready()

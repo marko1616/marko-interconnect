@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from application_policy import Invalid
+from server.contracts import Invalid
 
 TARGETS = {'linux': 'x86_64-unknown-linux-musl', 'windows': 'x86_64-pc-windows-gnu'}
 
