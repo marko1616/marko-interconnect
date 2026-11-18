@@ -1,5 +1,9 @@
 # marko-interconnect-dispatcher
 
+Only **sing-box 1.14.2** is currently supported as the engine. Windows/Linux
+devices can opt into a separate `wg0` for services listening on their WireGuard
+IP; see [system interface setup and acceptance](docs/wireguard-interface.md).
+
 
 ## Module layout / 模組結構
 

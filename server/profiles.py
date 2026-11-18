@@ -6,6 +6,7 @@ from .probes import bootstrap_dns
 from .settings import features
 from .storage import encode
 from .validation import require, validate_dns_hosts, validate_public_base_url
+from .wireguard import build_endpoint
 import copy
 import hashlib
 import ipaddress
@@ -154,17 +155,15 @@ def build_profile(s, chosen):
     dns = {'servers': servers, 'rules': dns_rules,
            'final': 'dns-proxy' if {'dns', 'proxy'} <= enabled else 'bootstrap'}
     ingress = s.get('ingress', 'both' if w is not None else 'mixed')
+    tun = {'type': 'tun', 'tag': 'tun-in', 'address': ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+           'auto_route': True, 'strict_route': True, 'stack': 'mixed'}
+    if w is not None and w.get('system', False):
+        # Native services use wg0's connected overlay route, not the capture TUN.
+        tun['route_exclude_address'] = [OVERLAY]
     return {
         'log': {'level': 'warn'}, 'dns': dns,
-        'inbounds': ([{'type': 'tun', 'tag': 'tun-in', 'address': ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-                      'auto_route': True, 'strict_route': True, 'stack': 'mixed'}] if ingress in ('tun', 'both') else []),
-        'endpoints': ([{'type': 'wireguard', 'tag': 'wg-ipv6', 'system': False,
-                       'address': [str(ipaddress.ip_interface(w['address']))],
-                       'private_key': w['private_key'], 'mtu': w['mtu'],
-                       'domain_resolver': {'server': 'bootstrap', 'strategy': 'ipv6_only'},
-                       'peers': [{'address': w['endpoint'], 'port': w['port'],
-                                  'public_key': w['peer_public_key'], 'allowed_ips': [OVERLAY],
-                                  'persistent_keepalive_interval': 25}]}] if w is not None else []),
+        'inbounds': [tun] if ingress in ('tun', 'both') else [],
+        'endpoints': [build_endpoint(w)] if w is not None else [],
         'outbounds': outbounds,
         'route': {'auto_detect_interface': True, 'default_domain_resolver': 'bootstrap',
                   'rule_set': sets, 'final': 'proxy' if 'proxy' in enabled else 'direct',

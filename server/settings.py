@@ -1,12 +1,12 @@
 """Dispatcher settings responsibilities."""
-from .constants import CATALOG_OPTIONS, LIMIT, MANUAL_SCHEMES, OVERLAY
+from .constants import CATALOG_OPTIONS, LIMIT, MANUAL_SCHEMES
 from .contracts import Invalid
 from .policy.validation import validate_chains, validate_policy
 from .redaction import register_secrets, walk
 from .subscriptions import subscription_sources, validate_rename_rules
 from .validation import domain, require, validate_dns_hosts, validate_public_base_url, validate_rules
+from .wireguard import validate_wireguard
 from pathlib import Path
-import base64
 import copy
 import ipaddress
 import json
@@ -52,21 +52,7 @@ def validate(s):
         validate_rules(s[key])
     w = s.get('wireguard')
     if w is not None:
-        require(isinstance(w, dict) and set(w) == {'address', 'private_key', 'peer_public_key', 'endpoint', 'port', 'mtu'}, 'wireguard_fields')
-        address = ipaddress.ip_interface(w['address'])
-        require(address.version == 4 and address.ip in ipaddress.ip_network(OVERLAY) and address.network.prefixlen == 32, 'wireguard_address_must_be_host_32')
-        # sing-box's netip.ParsePrefix needs an explicit mask.
-        w['address'] = str(address)
-        for key in ('private_key', 'peer_public_key'):
-            require(len(base64.b64decode(w[key], validate=True)) == 32, 'wireguard_key')
-        try:
-            endpoint = ipaddress.ip_address(w['endpoint'])
-        except ValueError:
-            domain(w['endpoint'])
-        else:
-            require(endpoint.version == 6 and endpoint.is_global, 'wireguard_public_ipv6_required')
-        require(type(w['port']) is int and 1 <= w['port'] <= 65535, 'wireguard_port')
-        require(type(w['mtu']) is int and 1280 <= w['mtu'] <= 1420, 'wireguard_mtu')
+        validate_wireguard(w, s.get('platform'))
     h = s['own_hy2']
     if h is None:
         register_secrets(s)

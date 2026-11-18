@@ -7,6 +7,10 @@
 
 ## 應用分流與桌面客戶端
 
+目前核心只支援 **sing-box 1.14.2**，不是多核心啟動器。Windows／Linux 的
+WireGuard 可選擇建立獨立 `wg0`，讓本機服務綁定 WG 內網 IP；啟用方法、
+回程路由及實機驗收見 [WireGuard 系統介面](docs/wireguard-interface.md)。
+
 項目已更名為 **marko-interconnect-dispatcher**。詳細接口和設定見
 [應用路由／客戶端說明](docs/application-routing.md) 與
 [配置示例](docs/application-routing.example.json)。
