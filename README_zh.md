@@ -1,5 +1,8 @@
 # marko-interconnect-dispatcher
 
+从 GitHub `61e551d4` 升级请使用[累计补丁与 IPython 配置迁移说明](docs/upgrade-from-61e551d.md)，
+不要直接套用基于 `3815cdb` 的旧 wg0 增量补丁。原私有配置仍兼容，只给选中的 Windows 设备启用系统接口。
+
 
 ## Module layout / 模組結構
 

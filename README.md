@@ -4,6 +4,9 @@ Only **sing-box 1.14.2** is currently supported as the engine. Windows/Linux
 devices can opt into a separate `wg0` for services listening on their WireGuard
 IP; see [system interface setup and acceptance](docs/wireguard-interface.md).
 
+Upgrading from GitHub main `61e551d4`? See the [cumulative upgrade and IPython
+configuration migration](docs/upgrade-from-61e551d.md).
+
 
 ## Module layout / 模組結構
 
