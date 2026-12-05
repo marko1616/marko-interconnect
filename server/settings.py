@@ -1,4 +1,5 @@
 """Dispatcher settings responsibilities."""
+from .countries import options
 from .constants import CATALOG_OPTIONS, LIMIT, MANUAL_SCHEMES
 from .contracts import Invalid
 from .policy.validation import validate_chains, validate_policy
@@ -19,7 +20,7 @@ def validate(s):
     fields = {"api_key", "subscription_url", "subscription_user_agent", "top_k", "refresh_seconds",
               "probe_timeout_seconds", "probe_workers", "max_candidates", "hk_pattern", "sg_pattern",
               "direct", "singapore", "wireguard", "own_hy2", "manual_nodes"}
-    actual = set(s) - {'dns_hosts', 'features', 'ingress', 'mode', 'platform', 'application_rules', 'proxy_chains'} - CATALOG_OPTIONS
+    actual = set(s) - {'dns_hosts', 'features', 'ingress', 'mode', 'platform', 'application_rules', 'proxy_chains', 'country_selectors', 'destination_rules'} - CATALOG_OPTIONS
     if 'subscriptions' in s:
         actual |= {'subscription_url', 'subscription_user_agent'}
     require(actual in (fields, fields - {'wireguard'}), "settings_fields")
@@ -27,6 +28,7 @@ def validate(s):
         s['dns_hosts'] = validate_dns_hosts(s['dns_hosts'])
     require(not any(isinstance(v, str) and v.startswith('<') for v in walk(s)), "unfilled_template")
     require(isinstance(s['api_key'], str) and re.fullmatch(r'[A-Za-z0-9_-]{32,128}', s['api_key']), "api_key_format")
+    options(s)
     validate_policy(s, features(s))
     sources = subscription_sources(s)
     require(sources or 'features' in s, 'subscriptions_list')
@@ -116,7 +118,7 @@ def device_settings(root):
         expected -= {'direct', 'singapore'}
         require(not {'direct', 'singapore', 'dns_hosts'} & set(root['shared']), 'composition_legacy_conflict')
     validate_chains(root['shared'].get('proxy_chains', {}))
-    actual = set(root['shared']) - {'dns_hosts', 'proxy_chains'} - CATALOG_OPTIONS
+    actual = set(root['shared']) - {'dns_hosts', 'proxy_chains', 'country_selectors'} - CATALOG_OPTIONS
     if 'subscriptions' in root['shared']:
         actual |= {'subscription_url', 'subscription_user_agent'}
     require(actual == expected, 'shared_settings')
@@ -125,7 +127,7 @@ def device_settings(root):
     for device in root['devices']:
         required = {'id', 'api_key', 'services'} if composed else {'id', 'api_key'}
         optional = {'wireguard', 'mode', 'ingress'} if composed else {'wireguard'}
-        optional |= {'platform', 'application_rules'}
+        optional |= {'platform', 'application_rules', 'destination_rules'}
         require(isinstance(device, dict) and required <= set(device) <= required | optional, 'device_fields')
         ident = device['id']
         require(isinstance(ident, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', ident)
@@ -147,7 +149,7 @@ def device_settings(root):
             effective.update(direct=copy.deepcopy(selected.get('direct', {}).get('rules', EMPTY_RULES)),
                              singapore=copy.deepcopy(selected.get('singapore', {}).get('rules', EMPTY_RULES)),
                              dns_hosts=copy.deepcopy(selected.get('dns', {}).get('hosts', {})))
-        effective.update({k: copy.deepcopy(device[k]) for k in ('platform', 'application_rules') if k in device})
+        effective.update({k: copy.deepcopy(device[k]) for k in ('platform', 'application_rules', 'destination_rules') if k in device})
         validate(effective)
         require(effective['api_key'] not in keys, 'duplicate_api_key')
         keys.add(effective['api_key'])

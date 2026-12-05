@@ -123,7 +123,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(summary['display_types']['家宽'], 1)
         profile = s_profiles.build_profile(s, chosen)
         selectors = {n['tag']: n for n in profile['outbounds'] if n['type'] == 'selector'}
-        self.assertEqual(set(selectors), {'proxy', 'sg'})
+        self.assertEqual(set(selectors), {'proxy', 'sg', 'country-HKG', 'country-SGP', 'country-JPN'})
         self.assertEqual(selectors['proxy']['default'], '香港-家宽-001')
         self.assertIn('日本-AWS-001', selectors['proxy']['outbounds'])
         self.assertEqual(selectors['sg']['outbounds'], ['新加坡-AWS-001', '新加坡-AWS-002'])
@@ -452,7 +452,7 @@ class ClockAndRecoveryTests(unittest.TestCase):
         self.assertEqual(q.snapshot.read_bytes(), old)
         self.assertTrue(q.refresh(), q.status())
         profile = json.loads(q.data['phone'])
-        self.assertEqual({n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg'})
+        self.assertEqual({n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg', 'country-HKG', 'country-SGP'})
 
     def test_probe_exceptions_are_negative_cached_until_expiry(self):
         calls = []

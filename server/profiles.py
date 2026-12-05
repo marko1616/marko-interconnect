@@ -1,5 +1,6 @@
 """Dispatcher profiles responsibilities."""
 from .constants import CONFIG_PATHS, GEOIP_CN_URL, GEOSITE_CN_URL, GEOSITE_FOREIGN_URL, OVERLAY
+from .countries import classify, country_tag
 from .contracts import Invalid
 from .policy.compiler import install_policy
 from .probes import bootstrap_dns
@@ -130,6 +131,20 @@ def build_profile(s, chosen):
         require(tags, 'singapore_unavailable' if tag == 'sg' else 'proxy_unavailable')
         default = chosen['hk'][0]['tag'] if tag == 'proxy' and chosen['hk'] else tags[0]
         outbounds.append({'type': 'selector', 'tag': tag, 'outbounds': tags, 'default': default})
+    if 'proxy' in enabled:
+        countries = chosen.get('countries')
+        if countries is None:
+            countries = {}
+            for node in nodes:
+                countries.setdefault(classify(node['tag']), []).append(node)
+        for code, members in sorted(countries.items()):
+            tags = [n['tag'] for n in members]
+            if tags:
+                outbounds.append({'type': 'selector', 'tag': country_tag(code, s),
+                                  'outbounds': tags, 'default': tags[0]})
+        proxy = next(n for n in outbounds if n['tag'] == 'proxy')
+        proxy['outbounds'].extend(n['tag'] for n in outbounds
+                                  if n['type'] == 'selector' and (n['tag'].startswith('country-') or n['tag'] == 'ukn'))
     sets, policy = [], []
     w = s.get('wireguard') if 'wireguard' in enabled else None
     if w is not None:
@@ -191,5 +206,5 @@ def validate_profile_variants(profile, settings, checker):
 
 
 def client_contract(settings):
-    fields = ('features', 'mode', 'ingress', 'wireguard', 'direct', 'singapore', 'dns_hosts', 'platform', 'application_rules', 'proxy_chains')
+    fields = ('features', 'mode', 'ingress', 'wireguard', 'direct', 'singapore', 'dns_hosts', 'platform', 'application_rules', 'proxy_chains', 'country_selectors', 'destination_rules')
     return hashlib.sha256(encode({k: settings.get(k) for k in fields})).hexdigest()

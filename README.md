@@ -216,3 +216,8 @@ The service checks candidate nodes from the container's network and retains the 
 - [Local evidence and host/client acceptance checklist](docs/acceptance.md)
 
 The repository has not been deployed or verified on the owner's server or Android devices.
+
+## Country selectors / 国家选择子
+
+See [country selectors and migration](docs/country-selectors.md): Alpha2/Alpha3/numeric,
+unknown/conflicting nodes in `ukn`, fixed destination and application routes.

@@ -113,7 +113,7 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(any(n['tag'] == 'hk' for n in profile['outbounds']))
         pool = next(n for n in profile['outbounds'] if n['tag'] == 'proxy')
         self.assertEqual(pool['default'], 'HK b')
-        self.assertEqual(set(pool['outbounds']), {'HK a', 'HK b', 'HK c', 'SG a', 'SG b', 'hk-own-hy2'})
+        self.assertEqual(set(pool['outbounds']), {'HK a', 'HK b', 'HK c', 'SG a', 'SG b', 'hk-own-hy2', 'country-HKG', 'country-SGP'})
 
     def test_partial_failure_does_not_trigger_backup(self):
         c, info = s_selection.select(nodes(), settings(), lambda n, s: 3 if n['tag'] in ['hk-002', 'sg-001'] else None, no_check)

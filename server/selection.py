@@ -1,4 +1,5 @@
 """Dispatcher selection responsibilities."""
+from .countries import classify, reserved_tags
 from .constants import LOG
 from .nodes import node_endpoint, node_fingerprint, node_log_tag
 from .probes import bootstrap_dns, check_profile, probe, probe_cachefly
@@ -18,12 +19,14 @@ def select(nodes, s, measure=probe, checker=check_profile, measure_download=None
     groups = {'hk': [], 'sg': [], 'other': []}
     patterns = {g: re.compile(s[g + '_pattern']) for g in ('hk', 'sg')}
     labels, counters, used, region_of = {}, {}, {'direct', 'proxy', 'sg', 'hk-own-hy2', 'wg-ipv6'}, {}
+    used |= reserved_tags()
+    countries = {}
     for node in nodes:
         meta = metadata.get(node['tag'], {})
         original = meta.get('original', node['tag'])
         regions = [g for g, pattern in patterns.items() if pattern.search(original)]
-        require(len(regions) <= 1, 'ambiguous_region')
-        group = regions[0] if regions else 'other'
+        country = classify(original) if len(regions) <= 1 else 'ukn'
+        group = country.lower() if country in ('HK', 'SG') else 'other'
         n = copy.deepcopy(node)
         n['tag'] = f'{group}-{len(groups[group]) + 1:03d}'
         # None is the independent manual/direct-call scope; source names are strings.
@@ -37,6 +40,7 @@ def select(nodes, s, measure=probe, checker=check_profile, measure_download=None
         require(0 < len(name) <= 512 and not any(ord(c) < 32 or ord(c) == 127 for c in name),
                 'renamed_node_tag')
         used.add(name)
+        countries[n['tag']] = country
         labels[n['tag']] = (name, kind)
         region_of[n['tag']] = group
         groups[group].append(n)
@@ -113,7 +117,10 @@ def select(nodes, s, measure=probe, checker=check_profile, measure_download=None
     # Region classification and probing use the original names; rename once after
     # selection, sharing the same node objects between selectors (no extra fields).
     kinds = {}
+    chosen['countries'] = {}
+    countries['hk-own-hy2'] = 'HK'
     for node in chosen['all']:
+        chosen['countries'].setdefault(countries[node['tag']], []).append(node)
         name, kind = labels[node['tag']]
         node['tag'] = name
         kinds[kind or '未分类'] = kinds.get(kind or '未分类', 0) + 1

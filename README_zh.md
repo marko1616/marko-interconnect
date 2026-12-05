@@ -209,3 +209,8 @@ sing-box 建立节点连接前需要的节点域名（`server`），走 `bootstr
 - [本地验证证据与实机验收清单](docs/acceptance.md)
 
 本仓库尚未在用户的服务器或 Android 设备上部署和验收。
+
+## Country selectors / 国家选择子
+
+See [country selectors and migration](docs/country-selectors.md): Alpha2/Alpha3/numeric,
+unknown/conflicting nodes in `ukn`, fixed destination and application routes.

@@ -1,0 +1,3018 @@
+[
+  {
+    "alpha_2": "AW",
+    "alpha_3": "ABW",
+    "name": "Aruba",
+    "numeric": "533",
+    "names": [
+      "Aruba",
+      "阿鲁巴"
+    ]
+  },
+  {
+    "alpha_2": "AF",
+    "alpha_3": "AFG",
+    "name": "Afghanistan",
+    "numeric": "004",
+    "official_name": "Islamic Republic of Afghanistan",
+    "names": [
+      "Afghanistan",
+      "Islamic Republic of Afghanistan",
+      "阿富汗",
+      "阿富汗伊斯兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "AO",
+    "alpha_3": "AGO",
+    "name": "Angola",
+    "numeric": "024",
+    "official_name": "Republic of Angola",
+    "names": [
+      "Angola",
+      "Republic of Angola",
+      "安哥拉",
+      "安哥拉共和国"
+    ]
+  },
+  {
+    "alpha_2": "AI",
+    "alpha_3": "AIA",
+    "name": "Anguilla",
+    "numeric": "660",
+    "names": [
+      "Anguilla",
+      "安圭拉"
+    ]
+  },
+  {
+    "alpha_2": "AX",
+    "alpha_3": "ALA",
+    "name": "Åland Islands",
+    "numeric": "248",
+    "names": [
+      "Åland Islands",
+      "奥兰群岛"
+    ]
+  },
+  {
+    "alpha_2": "AL",
+    "alpha_3": "ALB",
+    "name": "Albania",
+    "numeric": "008",
+    "official_name": "Republic of Albania",
+    "names": [
+      "Albania",
+      "Republic of Albania",
+      "阿尔巴尼亚",
+      "阿尔巴尼亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "AD",
+    "alpha_3": "AND",
+    "name": "Andorra",
+    "numeric": "020",
+    "official_name": "Principality of Andorra",
+    "names": [
+      "Andorra",
+      "Principality of Andorra",
+      "安道尔",
+      "安道尔公国"
+    ]
+  },
+  {
+    "alpha_2": "AE",
+    "alpha_3": "ARE",
+    "name": "United Arab Emirates",
+    "numeric": "784",
+    "names": [
+      "United Arab Emirates",
+      "阿联酋"
+    ]
+  },
+  {
+    "alpha_2": "AR",
+    "alpha_3": "ARG",
+    "name": "Argentina",
+    "numeric": "032",
+    "official_name": "Argentine Republic",
+    "names": [
+      "Argentina",
+      "Argentine Republic",
+      "阿根廷",
+      "阿根廷共和国"
+    ]
+  },
+  {
+    "alpha_2": "AM",
+    "alpha_3": "ARM",
+    "name": "Armenia",
+    "numeric": "051",
+    "official_name": "Republic of Armenia",
+    "names": [
+      "Armenia",
+      "Republic of Armenia",
+      "亚美尼亚",
+      "亚美尼亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "AS",
+    "alpha_3": "ASM",
+    "name": "American Samoa",
+    "numeric": "016",
+    "names": [
+      "American Samoa",
+      "美属萨摩亚"
+    ]
+  },
+  {
+    "alpha_2": "AQ",
+    "alpha_3": "ATA",
+    "name": "Antarctica",
+    "numeric": "010",
+    "names": [
+      "Antarctica",
+      "南极洲"
+    ]
+  },
+  {
+    "alpha_2": "TF",
+    "alpha_3": "ATF",
+    "name": "French Southern Territories",
+    "numeric": "260",
+    "names": [
+      "French Southern Territories",
+      "法属南半球领地"
+    ]
+  },
+  {
+    "alpha_2": "AG",
+    "alpha_3": "ATG",
+    "name": "Antigua and Barbuda",
+    "numeric": "028",
+    "names": [
+      "Antigua and Barbuda",
+      "安提瓜和巴布达"
+    ]
+  },
+  {
+    "alpha_2": "AU",
+    "alpha_3": "AUS",
+    "name": "Australia",
+    "numeric": "036",
+    "names": [
+      "Australia",
+      "澳大利亚"
+    ]
+  },
+  {
+    "alpha_2": "AT",
+    "alpha_3": "AUT",
+    "name": "Austria",
+    "numeric": "040",
+    "official_name": "Republic of Austria",
+    "names": [
+      "Austria",
+      "Republic of Austria",
+      "奥地利",
+      "奥地利共和国"
+    ]
+  },
+  {
+    "alpha_2": "AZ",
+    "alpha_3": "AZE",
+    "name": "Azerbaijan",
+    "numeric": "031",
+    "official_name": "Republic of Azerbaijan",
+    "names": [
+      "Azerbaijan",
+      "Republic of Azerbaijan",
+      "阿塞拜疆",
+      "阿塞拜疆共和国"
+    ]
+  },
+  {
+    "alpha_2": "BI",
+    "alpha_3": "BDI",
+    "name": "Burundi",
+    "numeric": "108",
+    "official_name": "Republic of Burundi",
+    "names": [
+      "Burundi",
+      "Republic of Burundi",
+      "布隆迪",
+      "布隆迪共和国"
+    ]
+  },
+  {
+    "alpha_2": "BE",
+    "alpha_3": "BEL",
+    "name": "Belgium",
+    "numeric": "056",
+    "official_name": "Kingdom of Belgium",
+    "names": [
+      "Belgium",
+      "Kingdom of Belgium",
+      "比利时",
+      "比利时王国"
+    ]
+  },
+  {
+    "alpha_2": "BJ",
+    "alpha_3": "BEN",
+    "name": "Benin",
+    "numeric": "204",
+    "official_name": "Republic of Benin",
+    "names": [
+      "Benin",
+      "Republic of Benin",
+      "贝宁",
+      "贝宁共和国"
+    ]
+  },
+  {
+    "alpha_2": "BQ",
+    "alpha_3": "BES",
+    "name": "Bonaire, Sint Eustatius and Saba",
+    "numeric": "535",
+    "official_name": "Bonaire, Sint Eustatius and Saba",
+    "names": [
+      "Bonaire, Sint Eustatius and Saba",
+      "博奈尔、圣尤斯特歇斯岛和萨巴"
+    ]
+  },
+  {
+    "alpha_2": "BF",
+    "alpha_3": "BFA",
+    "name": "Burkina Faso",
+    "numeric": "854",
+    "names": [
+      "Burkina Faso",
+      "布基纳法索"
+    ]
+  },
+  {
+    "alpha_2": "BD",
+    "alpha_3": "BGD",
+    "name": "Bangladesh",
+    "numeric": "050",
+    "official_name": "People's Republic of Bangladesh",
+    "names": [
+      "Bangladesh",
+      "People's Republic of Bangladesh",
+      "孟加拉",
+      "孟加拉人民共和国"
+    ]
+  },
+  {
+    "alpha_2": "BG",
+    "alpha_3": "BGR",
+    "name": "Bulgaria",
+    "numeric": "100",
+    "official_name": "Republic of Bulgaria",
+    "names": [
+      "Bulgaria",
+      "Republic of Bulgaria",
+      "保加利亚",
+      "保加利亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "BH",
+    "alpha_3": "BHR",
+    "name": "Bahrain",
+    "numeric": "048",
+    "official_name": "Kingdom of Bahrain",
+    "names": [
+      "Bahrain",
+      "Kingdom of Bahrain",
+      "巴林",
+      "巴林王国"
+    ]
+  },
+  {
+    "alpha_2": "BS",
+    "alpha_3": "BHS",
+    "name": "Bahamas",
+    "numeric": "044",
+    "official_name": "Commonwealth of the Bahamas",
+    "names": [
+      "Bahamas",
+      "Commonwealth of the Bahamas",
+      "巴哈马",
+      "巴哈马国"
+    ]
+  },
+  {
+    "alpha_2": "BA",
+    "alpha_3": "BIH",
+    "name": "Bosnia and Herzegovina",
+    "numeric": "070",
+    "official_name": "Republic of Bosnia and Herzegovina",
+    "names": [
+      "Bosnia and Herzegovina",
+      "Republic of Bosnia and Herzegovina",
+      "波斯尼亚和黑塞哥维那",
+      "波斯尼亚和黑塞哥维那共和国"
+    ]
+  },
+  {
+    "alpha_2": "BL",
+    "alpha_3": "BLM",
+    "name": "Saint Barthélemy",
+    "numeric": "652",
+    "names": [
+      "Saint Barthélemy",
+      "圣巴泰勒米岛"
+    ]
+  },
+  {
+    "alpha_2": "BY",
+    "alpha_3": "BLR",
+    "name": "Belarus",
+    "numeric": "112",
+    "official_name": "Republic of Belarus",
+    "names": [
+      "Belarus",
+      "Republic of Belarus",
+      "白俄罗斯",
+      "白俄罗斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "BZ",
+    "alpha_3": "BLZ",
+    "name": "Belize",
+    "numeric": "084",
+    "names": [
+      "Belize",
+      "伯利兹"
+    ]
+  },
+  {
+    "alpha_2": "BM",
+    "alpha_3": "BMU",
+    "name": "Bermuda",
+    "numeric": "060",
+    "names": [
+      "Bermuda",
+      "百慕大"
+    ]
+  },
+  {
+    "alpha_2": "BO",
+    "alpha_3": "BOL",
+    "common_name": "Bolivia",
+    "name": "Bolivia, Plurinational State of",
+    "numeric": "068",
+    "official_name": "Plurinational State of Bolivia",
+    "names": [
+      "Bolivia",
+      "Bolivia, Plurinational State of",
+      "Plurinational State of Bolivia",
+      "波利维亚",
+      "玻利维亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "BR",
+    "alpha_3": "BRA",
+    "name": "Brazil",
+    "numeric": "076",
+    "official_name": "Federative Republic of Brazil",
+    "names": [
+      "Brazil",
+      "Federative Republic of Brazil",
+      "巴西",
+      "巴西联邦共和国"
+    ]
+  },
+  {
+    "alpha_2": "BB",
+    "alpha_3": "BRB",
+    "name": "Barbados",
+    "numeric": "052",
+    "names": [
+      "Barbados",
+      "巴巴多斯"
+    ]
+  },
+  {
+    "alpha_2": "BN",
+    "alpha_3": "BRN",
+    "name": "Brunei Darussalam",
+    "numeric": "096",
+    "names": [
+      "Brunei Darussalam",
+      "文莱"
+    ]
+  },
+  {
+    "alpha_2": "BT",
+    "alpha_3": "BTN",
+    "name": "Bhutan",
+    "numeric": "064",
+    "official_name": "Kingdom of Bhutan",
+    "names": [
+      "Bhutan",
+      "Kingdom of Bhutan",
+      "不丹",
+      "不丹王国"
+    ]
+  },
+  {
+    "alpha_2": "BV",
+    "alpha_3": "BVT",
+    "name": "Bouvet Island",
+    "numeric": "074",
+    "names": [
+      "Bouvet Island",
+      "布维群岛"
+    ]
+  },
+  {
+    "alpha_2": "BW",
+    "alpha_3": "BWA",
+    "name": "Botswana",
+    "numeric": "072",
+    "official_name": "Republic of Botswana",
+    "names": [
+      "Botswana",
+      "Republic of Botswana",
+      "博茨瓦纳",
+      "博茨瓦纳共和国"
+    ]
+  },
+  {
+    "alpha_2": "CF",
+    "alpha_3": "CAF",
+    "name": "Central African Republic",
+    "numeric": "140",
+    "names": [
+      "Central African Republic",
+      "中非共和国"
+    ]
+  },
+  {
+    "alpha_2": "CA",
+    "alpha_3": "CAN",
+    "name": "Canada",
+    "numeric": "124",
+    "names": [
+      "Canada",
+      "加拿大"
+    ]
+  },
+  {
+    "alpha_2": "CC",
+    "alpha_3": "CCK",
+    "name": "Cocos (Keeling) Islands",
+    "numeric": "166",
+    "names": [
+      "Cocos (Keeling) Islands",
+      "科科斯 (基林) 群岛"
+    ]
+  },
+  {
+    "alpha_2": "CH",
+    "alpha_3": "CHE",
+    "name": "Switzerland",
+    "numeric": "756",
+    "official_name": "Swiss Confederation",
+    "names": [
+      "Swiss Confederation",
+      "Switzerland",
+      "瑞士",
+      "瑞士联邦"
+    ]
+  },
+  {
+    "alpha_2": "CL",
+    "alpha_3": "CHL",
+    "name": "Chile",
+    "numeric": "152",
+    "official_name": "Republic of Chile",
+    "names": [
+      "Chile",
+      "Republic of Chile",
+      "智利",
+      "智利共和国"
+    ]
+  },
+  {
+    "alpha_2": "CN",
+    "alpha_3": "CHN",
+    "name": "China",
+    "numeric": "156",
+    "official_name": "People's Republic of China",
+    "names": [
+      "China",
+      "People's Republic of China",
+      "中华人民共和国",
+      "中国"
+    ]
+  },
+  {
+    "alpha_2": "CI",
+    "alpha_3": "CIV",
+    "name": "Côte d'Ivoire",
+    "numeric": "384",
+    "official_name": "Republic of Côte d'Ivoire",
+    "names": [
+      "Côte d'Ivoire",
+      "Republic of Côte d'Ivoire",
+      "科特迪瓦",
+      "科特迪瓦共和国"
+    ]
+  },
+  {
+    "alpha_2": "CM",
+    "alpha_3": "CMR",
+    "name": "Cameroon",
+    "numeric": "120",
+    "official_name": "Republic of Cameroon",
+    "names": [
+      "Cameroon",
+      "Republic of Cameroon",
+      "喀麦隆",
+      "喀麦隆共和国"
+    ]
+  },
+  {
+    "alpha_2": "CD",
+    "alpha_3": "COD",
+    "name": "Congo, The Democratic Republic of the",
+    "numeric": "180",
+    "names": [
+      "Congo, The Democratic Republic of the",
+      "刚果民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "CG",
+    "alpha_3": "COG",
+    "name": "Congo",
+    "numeric": "178",
+    "official_name": "Republic of the Congo",
+    "names": [
+      "Congo",
+      "Republic of the Congo",
+      "刚果",
+      "刚果共和国"
+    ]
+  },
+  {
+    "alpha_2": "CK",
+    "alpha_3": "COK",
+    "name": "Cook Islands",
+    "numeric": "184",
+    "names": [
+      "Cook Islands",
+      "库克群岛"
+    ]
+  },
+  {
+    "alpha_2": "CO",
+    "alpha_3": "COL",
+    "name": "Colombia",
+    "numeric": "170",
+    "official_name": "Republic of Colombia",
+    "names": [
+      "Colombia",
+      "Republic of Colombia",
+      "哥伦比亚",
+      "哥伦比亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "KM",
+    "alpha_3": "COM",
+    "name": "Comoros",
+    "numeric": "174",
+    "official_name": "Union of the Comoros",
+    "names": [
+      "Comoros",
+      "Union of the Comoros",
+      "科摩罗",
+      "科摩罗联盟"
+    ]
+  },
+  {
+    "alpha_2": "CV",
+    "alpha_3": "CPV",
+    "name": "Cabo Verde",
+    "numeric": "132",
+    "official_name": "Republic of Cabo Verde",
+    "names": [
+      "Cabo Verde",
+      "Republic of Cabo Verde",
+      "佛得角",
+      "佛得角共和国"
+    ]
+  },
+  {
+    "alpha_2": "CR",
+    "alpha_3": "CRI",
+    "name": "Costa Rica",
+    "numeric": "188",
+    "official_name": "Republic of Costa Rica",
+    "names": [
+      "Costa Rica",
+      "Republic of Costa Rica",
+      "哥斯达黎加",
+      "哥斯达黎加共和国"
+    ]
+  },
+  {
+    "alpha_2": "CU",
+    "alpha_3": "CUB",
+    "name": "Cuba",
+    "numeric": "192",
+    "official_name": "Republic of Cuba",
+    "names": [
+      "Cuba",
+      "Republic of Cuba",
+      "古巴",
+      "古巴共和国"
+    ]
+  },
+  {
+    "alpha_2": "CW",
+    "alpha_3": "CUW",
+    "name": "Curaçao",
+    "numeric": "531",
+    "official_name": "Curaçao",
+    "names": [
+      "Curaçao",
+      "库拉索"
+    ]
+  },
+  {
+    "alpha_2": "CX",
+    "alpha_3": "CXR",
+    "name": "Christmas Island",
+    "numeric": "162",
+    "names": [
+      "Christmas Island",
+      "圣诞岛"
+    ]
+  },
+  {
+    "alpha_2": "KY",
+    "alpha_3": "CYM",
+    "name": "Cayman Islands",
+    "numeric": "136",
+    "names": [
+      "Cayman Islands",
+      "开曼群岛"
+    ]
+  },
+  {
+    "alpha_2": "CY",
+    "alpha_3": "CYP",
+    "name": "Cyprus",
+    "numeric": "196",
+    "official_name": "Republic of Cyprus",
+    "names": [
+      "Cyprus",
+      "Republic of Cyprus",
+      "塞浦路斯",
+      "塞浦路斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "CZ",
+    "alpha_3": "CZE",
+    "name": "Czechia",
+    "numeric": "203",
+    "official_name": "Czech Republic",
+    "names": [
+      "Czech Republic",
+      "Czechia",
+      "捷克"
+    ]
+  },
+  {
+    "alpha_2": "DE",
+    "alpha_3": "DEU",
+    "name": "Germany",
+    "numeric": "276",
+    "official_name": "Federal Republic of Germany",
+    "names": [
+      "Federal Republic of Germany",
+      "Germany",
+      "德国",
+      "德意志联邦共和国"
+    ]
+  },
+  {
+    "alpha_2": "DJ",
+    "alpha_3": "DJI",
+    "name": "Djibouti",
+    "numeric": "262",
+    "official_name": "Republic of Djibouti",
+    "names": [
+      "Djibouti",
+      "Republic of Djibouti",
+      "吉布提",
+      "吉布提共和国"
+    ]
+  },
+  {
+    "alpha_2": "DM",
+    "alpha_3": "DMA",
+    "name": "Dominica",
+    "numeric": "212",
+    "official_name": "Commonwealth of Dominica",
+    "names": [
+      "Commonwealth of Dominica",
+      "Dominica",
+      "多米尼克",
+      "多米尼克国"
+    ]
+  },
+  {
+    "alpha_2": "DK",
+    "alpha_3": "DNK",
+    "name": "Denmark",
+    "numeric": "208",
+    "official_name": "Kingdom of Denmark",
+    "names": [
+      "Denmark",
+      "Kingdom of Denmark",
+      "丹麦",
+      "丹麦王国"
+    ]
+  },
+  {
+    "alpha_2": "DO",
+    "alpha_3": "DOM",
+    "name": "Dominican Republic",
+    "numeric": "214",
+    "names": [
+      "Dominican Republic",
+      "多米尼加共和国"
+    ]
+  },
+  {
+    "alpha_2": "DZ",
+    "alpha_3": "DZA",
+    "name": "Algeria",
+    "numeric": "012",
+    "official_name": "People's Democratic Republic of Algeria",
+    "names": [
+      "Algeria",
+      "People's Democratic Republic of Algeria",
+      "阿尔及利亚",
+      "阿尔及利亚民主人民共和国"
+    ]
+  },
+  {
+    "alpha_2": "EC",
+    "alpha_3": "ECU",
+    "name": "Ecuador",
+    "numeric": "218",
+    "official_name": "Republic of Ecuador",
+    "names": [
+      "Ecuador",
+      "Republic of Ecuador",
+      "厄瓜多尔",
+      "厄瓜多尔共和国"
+    ]
+  },
+  {
+    "alpha_2": "EG",
+    "alpha_3": "EGY",
+    "name": "Egypt",
+    "numeric": "818",
+    "official_name": "Arab Republic of Egypt",
+    "names": [
+      "Arab Republic of Egypt",
+      "Egypt",
+      "埃及",
+      "阿拉伯埃及共和国"
+    ]
+  },
+  {
+    "alpha_2": "ER",
+    "alpha_3": "ERI",
+    "name": "Eritrea",
+    "numeric": "232",
+    "official_name": "the State of Eritrea",
+    "names": [
+      "Eritrea",
+      "the State of Eritrea",
+      "厄立特里亚",
+      "厄立特里亚国"
+    ]
+  },
+  {
+    "alpha_2": "EH",
+    "alpha_3": "ESH",
+    "name": "Western Sahara",
+    "numeric": "732",
+    "names": [
+      "Western Sahara",
+      "西撒哈拉"
+    ]
+  },
+  {
+    "alpha_2": "ES",
+    "alpha_3": "ESP",
+    "name": "Spain",
+    "numeric": "724",
+    "official_name": "Kingdom of Spain",
+    "names": [
+      "Kingdom of Spain",
+      "Spain",
+      "西班牙",
+      "西班牙王国"
+    ]
+  },
+  {
+    "alpha_2": "EE",
+    "alpha_3": "EST",
+    "name": "Estonia",
+    "numeric": "233",
+    "official_name": "Republic of Estonia",
+    "names": [
+      "Estonia",
+      "Republic of Estonia",
+      "爱沙尼亚",
+      "爱沙尼亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "ET",
+    "alpha_3": "ETH",
+    "name": "Ethiopia",
+    "numeric": "231",
+    "official_name": "Federal Democratic Republic of Ethiopia",
+    "names": [
+      "Ethiopia",
+      "Federal Democratic Republic of Ethiopia",
+      "埃塞俄比亚",
+      "埃塞俄比亚联邦民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "FI",
+    "alpha_3": "FIN",
+    "name": "Finland",
+    "numeric": "246",
+    "official_name": "Republic of Finland",
+    "names": [
+      "Finland",
+      "Republic of Finland",
+      "芬兰",
+      "芬兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "FJ",
+    "alpha_3": "FJI",
+    "name": "Fiji",
+    "numeric": "242",
+    "official_name": "Republic of Fiji",
+    "names": [
+      "Fiji",
+      "Republic of Fiji",
+      "斐济",
+      "斐济共和国"
+    ]
+  },
+  {
+    "alpha_2": "FK",
+    "alpha_3": "FLK",
+    "name": "Falkland Islands (Malvinas)",
+    "numeric": "238",
+    "names": [
+      "Falkland Islands (Malvinas)",
+      "福克兰群岛 (马尔维纳斯)"
+    ]
+  },
+  {
+    "alpha_2": "FR",
+    "alpha_3": "FRA",
+    "name": "France",
+    "numeric": "250",
+    "official_name": "French Republic",
+    "names": [
+      "France",
+      "French Republic",
+      "法兰西共和国",
+      "法国"
+    ]
+  },
+  {
+    "alpha_2": "FO",
+    "alpha_3": "FRO",
+    "name": "Faroe Islands",
+    "numeric": "234",
+    "names": [
+      "Faroe Islands",
+      "法罗群岛"
+    ]
+  },
+  {
+    "alpha_2": "FM",
+    "alpha_3": "FSM",
+    "name": "Micronesia, Federated States of",
+    "numeric": "583",
+    "official_name": "Federated States of Micronesia",
+    "names": [
+      "Federated States of Micronesia",
+      "Micronesia, Federated States of",
+      "密克罗尼西亚",
+      "密克罗尼西亚联邦"
+    ]
+  },
+  {
+    "alpha_2": "GA",
+    "alpha_3": "GAB",
+    "name": "Gabon",
+    "numeric": "266",
+    "official_name": "Gabonese Republic",
+    "names": [
+      "Gabon",
+      "Gabonese Republic",
+      "加蓬",
+      "加蓬共和国"
+    ]
+  },
+  {
+    "alpha_2": "GB",
+    "alpha_3": "GBR",
+    "name": "United Kingdom",
+    "numeric": "826",
+    "official_name": "United Kingdom of Great Britain and Northern Ireland",
+    "names": [
+      "United Kingdom",
+      "United Kingdom of Great Britain and Northern Ireland",
+      "大不列颠及北爱尔兰联合王国",
+      "英国"
+    ]
+  },
+  {
+    "alpha_2": "GE",
+    "alpha_3": "GEO",
+    "name": "Georgia",
+    "numeric": "268",
+    "names": [
+      "Georgia",
+      "格鲁吉亚"
+    ]
+  },
+  {
+    "alpha_2": "GG",
+    "alpha_3": "GGY",
+    "name": "Guernsey",
+    "numeric": "831",
+    "names": [
+      "Guernsey",
+      "根西岛"
+    ]
+  },
+  {
+    "alpha_2": "GH",
+    "alpha_3": "GHA",
+    "name": "Ghana",
+    "numeric": "288",
+    "official_name": "Republic of Ghana",
+    "names": [
+      "Ghana",
+      "Republic of Ghana",
+      "加纳",
+      "加纳共和国"
+    ]
+  },
+  {
+    "alpha_2": "GI",
+    "alpha_3": "GIB",
+    "name": "Gibraltar",
+    "numeric": "292",
+    "names": [
+      "Gibraltar",
+      "直布罗陀"
+    ]
+  },
+  {
+    "alpha_2": "GN",
+    "alpha_3": "GIN",
+    "name": "Guinea",
+    "numeric": "324",
+    "official_name": "Republic of Guinea",
+    "names": [
+      "Guinea",
+      "Republic of Guinea",
+      "几内亚",
+      "几内亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "GP",
+    "alpha_3": "GLP",
+    "name": "Guadeloupe",
+    "numeric": "312",
+    "names": [
+      "Guadeloupe",
+      "瓜德罗普"
+    ]
+  },
+  {
+    "alpha_2": "GM",
+    "alpha_3": "GMB",
+    "name": "Gambia",
+    "numeric": "270",
+    "official_name": "Republic of the Gambia",
+    "names": [
+      "Gambia",
+      "Republic of the Gambia",
+      "冈比亚",
+      "冈比亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "GW",
+    "alpha_3": "GNB",
+    "name": "Guinea-Bissau",
+    "numeric": "624",
+    "official_name": "Republic of Guinea-Bissau",
+    "names": [
+      "Guinea-Bissau",
+      "Republic of Guinea-Bissau",
+      "几内亚比绍",
+      "几内亚比绍共和国"
+    ]
+  },
+  {
+    "alpha_2": "GQ",
+    "alpha_3": "GNQ",
+    "name": "Equatorial Guinea",
+    "numeric": "226",
+    "official_name": "Republic of Equatorial Guinea",
+    "names": [
+      "Equatorial Guinea",
+      "Republic of Equatorial Guinea",
+      "赤道几内亚",
+      "赤道几内亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "GR",
+    "alpha_3": "GRC",
+    "name": "Greece",
+    "numeric": "300",
+    "official_name": "Hellenic Republic",
+    "names": [
+      "Greece",
+      "Hellenic Republic",
+      "希腊",
+      "希腊共和国"
+    ]
+  },
+  {
+    "alpha_2": "GD",
+    "alpha_3": "GRD",
+    "name": "Grenada",
+    "numeric": "308",
+    "names": [
+      "Grenada",
+      "格林纳达"
+    ]
+  },
+  {
+    "alpha_2": "GL",
+    "alpha_3": "GRL",
+    "name": "Greenland",
+    "numeric": "304",
+    "names": [
+      "Greenland",
+      "格陵兰"
+    ]
+  },
+  {
+    "alpha_2": "GT",
+    "alpha_3": "GTM",
+    "name": "Guatemala",
+    "numeric": "320",
+    "official_name": "Republic of Guatemala",
+    "names": [
+      "Guatemala",
+      "Republic of Guatemala",
+      "瓜地马拉",
+      "瓜地马拉共和国"
+    ]
+  },
+  {
+    "alpha_2": "GF",
+    "alpha_3": "GUF",
+    "name": "French Guiana",
+    "numeric": "254",
+    "names": [
+      "French Guiana",
+      "法属圭亚那"
+    ]
+  },
+  {
+    "alpha_2": "GU",
+    "alpha_3": "GUM",
+    "name": "Guam",
+    "numeric": "316",
+    "names": [
+      "Guam",
+      "关岛"
+    ]
+  },
+  {
+    "alpha_2": "GY",
+    "alpha_3": "GUY",
+    "name": "Guyana",
+    "numeric": "328",
+    "official_name": "Republic of Guyana",
+    "names": [
+      "Guyana",
+      "Republic of Guyana",
+      "圭亚那",
+      "圭亚那共和国"
+    ]
+  },
+  {
+    "alpha_2": "HK",
+    "alpha_3": "HKG",
+    "name": "Hong Kong",
+    "numeric": "344",
+    "official_name": "Hong Kong Special Administrative Region of China",
+    "names": [
+      "Hong Kong",
+      "Hong Kong Special Administrative Region of China",
+      "中国香港特别行政区",
+      "香港"
+    ]
+  },
+  {
+    "alpha_2": "HM",
+    "alpha_3": "HMD",
+    "name": "Heard Island and McDonald Islands",
+    "numeric": "334",
+    "names": [
+      "Heard Island and McDonald Islands",
+      "赫德岛与麦克唐纳群岛"
+    ]
+  },
+  {
+    "alpha_2": "HN",
+    "alpha_3": "HND",
+    "name": "Honduras",
+    "numeric": "340",
+    "official_name": "Republic of Honduras",
+    "names": [
+      "Honduras",
+      "Republic of Honduras",
+      "洪都拉斯",
+      "洪都拉斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "HR",
+    "alpha_3": "HRV",
+    "name": "Croatia",
+    "numeric": "191",
+    "official_name": "Republic of Croatia",
+    "names": [
+      "Croatia",
+      "Republic of Croatia",
+      "克罗地亚",
+      "克罗地亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "HT",
+    "alpha_3": "HTI",
+    "name": "Haiti",
+    "numeric": "332",
+    "official_name": "Republic of Haiti",
+    "names": [
+      "Haiti",
+      "Republic of Haiti",
+      "海地",
+      "海地共和国"
+    ]
+  },
+  {
+    "alpha_2": "HU",
+    "alpha_3": "HUN",
+    "name": "Hungary",
+    "numeric": "348",
+    "official_name": "Hungary",
+    "names": [
+      "Hungary",
+      "匈牙利"
+    ]
+  },
+  {
+    "alpha_2": "ID",
+    "alpha_3": "IDN",
+    "name": "Indonesia",
+    "numeric": "360",
+    "official_name": "Republic of Indonesia",
+    "names": [
+      "Indonesia",
+      "Republic of Indonesia",
+      "印度尼西亚",
+      "印度尼西亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "IM",
+    "alpha_3": "IMN",
+    "name": "Isle of Man",
+    "numeric": "833",
+    "names": [
+      "Isle of Man",
+      "曼岛"
+    ]
+  },
+  {
+    "alpha_2": "IN",
+    "alpha_3": "IND",
+    "name": "India",
+    "numeric": "356",
+    "official_name": "Republic of India",
+    "names": [
+      "India",
+      "Republic of India",
+      "印度",
+      "印度共和国"
+    ]
+  },
+  {
+    "alpha_2": "IO",
+    "alpha_3": "IOT",
+    "name": "British Indian Ocean Territory",
+    "numeric": "086",
+    "names": [
+      "British Indian Ocean Territory",
+      "英属印度洋领地"
+    ]
+  },
+  {
+    "alpha_2": "IE",
+    "alpha_3": "IRL",
+    "name": "Ireland",
+    "numeric": "372",
+    "names": [
+      "Ireland",
+      "爱尔兰"
+    ]
+  },
+  {
+    "alpha_2": "IR",
+    "alpha_3": "IRN",
+    "common_name": "Iran",
+    "name": "Iran, Islamic Republic of",
+    "numeric": "364",
+    "official_name": "Islamic Republic of Iran",
+    "names": [
+      "Iran",
+      "Iran, Islamic Republic of",
+      "Islamic Republic of Iran",
+      "伊朗",
+      "伊朗伊斯兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "IQ",
+    "alpha_3": "IRQ",
+    "name": "Iraq",
+    "numeric": "368",
+    "official_name": "Republic of Iraq",
+    "names": [
+      "Iraq",
+      "Republic of Iraq",
+      "伊拉克",
+      "伊拉克共和国"
+    ]
+  },
+  {
+    "alpha_2": "IS",
+    "alpha_3": "ISL",
+    "name": "Iceland",
+    "numeric": "352",
+    "official_name": "Republic of Iceland",
+    "names": [
+      "Iceland",
+      "Republic of Iceland",
+      "冰岛",
+      "冰岛共和国"
+    ]
+  },
+  {
+    "alpha_2": "IL",
+    "alpha_3": "ISR",
+    "name": "Israel",
+    "numeric": "376",
+    "official_name": "State of Israel",
+    "names": [
+      "Israel",
+      "State of Israel",
+      "以色列",
+      "以色列国"
+    ]
+  },
+  {
+    "alpha_2": "IT",
+    "alpha_3": "ITA",
+    "name": "Italy",
+    "numeric": "380",
+    "official_name": "Italian Republic",
+    "names": [
+      "Italian Republic",
+      "Italy",
+      "意大利",
+      "意大利共和国"
+    ]
+  },
+  {
+    "alpha_2": "JM",
+    "alpha_3": "JAM",
+    "name": "Jamaica",
+    "numeric": "388",
+    "names": [
+      "Jamaica",
+      "牙买加"
+    ]
+  },
+  {
+    "alpha_2": "JE",
+    "alpha_3": "JEY",
+    "name": "Jersey",
+    "numeric": "832",
+    "names": [
+      "Jersey",
+      "泽西岛"
+    ]
+  },
+  {
+    "alpha_2": "JO",
+    "alpha_3": "JOR",
+    "name": "Jordan",
+    "numeric": "400",
+    "official_name": "Hashemite Kingdom of Jordan",
+    "names": [
+      "Hashemite Kingdom of Jordan",
+      "Jordan",
+      "约旦",
+      "约旦哈希姆王国"
+    ]
+  },
+  {
+    "alpha_2": "JP",
+    "alpha_3": "JPN",
+    "name": "Japan",
+    "numeric": "392",
+    "names": [
+      "Japan",
+      "日本"
+    ]
+  },
+  {
+    "alpha_2": "KZ",
+    "alpha_3": "KAZ",
+    "name": "Kazakhstan",
+    "numeric": "398",
+    "official_name": "Republic of Kazakhstan",
+    "names": [
+      "Kazakhstan",
+      "Republic of Kazakhstan",
+      "哈萨克斯坦",
+      "哈萨克斯坦共和国"
+    ]
+  },
+  {
+    "alpha_2": "KE",
+    "alpha_3": "KEN",
+    "name": "Kenya",
+    "numeric": "404",
+    "official_name": "Republic of Kenya",
+    "names": [
+      "Kenya",
+      "Republic of Kenya",
+      "肯尼亚",
+      "肯尼亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "KG",
+    "alpha_3": "KGZ",
+    "name": "Kyrgyzstan",
+    "numeric": "417",
+    "official_name": "Kyrgyz Republic",
+    "names": [
+      "Kyrgyz Republic",
+      "Kyrgyzstan",
+      "吉尔吉斯共和国",
+      "吉尔吉斯坦"
+    ]
+  },
+  {
+    "alpha_2": "KH",
+    "alpha_3": "KHM",
+    "name": "Cambodia",
+    "numeric": "116",
+    "official_name": "Kingdom of Cambodia",
+    "names": [
+      "Cambodia",
+      "Kingdom of Cambodia",
+      "柬埔塞",
+      "柬埔塞王国"
+    ]
+  },
+  {
+    "alpha_2": "KI",
+    "alpha_3": "KIR",
+    "name": "Kiribati",
+    "numeric": "296",
+    "official_name": "Republic of Kiribati",
+    "names": [
+      "Kiribati",
+      "Republic of Kiribati",
+      "基里巴斯",
+      "基里巴斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "KN",
+    "alpha_3": "KNA",
+    "name": "Saint Kitts and Nevis",
+    "numeric": "659",
+    "names": [
+      "Saint Kitts and Nevis",
+      "圣基茨和尼维斯"
+    ]
+  },
+  {
+    "alpha_2": "KR",
+    "alpha_3": "KOR",
+    "common_name": "South Korea",
+    "name": "Korea, Republic of",
+    "numeric": "410",
+    "names": [
+      "Korea, Republic of",
+      "South Korea",
+      "大韩民国",
+      "韩国"
+    ]
+  },
+  {
+    "alpha_2": "KW",
+    "alpha_3": "KWT",
+    "name": "Kuwait",
+    "numeric": "414",
+    "official_name": "State of Kuwait",
+    "names": [
+      "Kuwait",
+      "State of Kuwait",
+      "科威特",
+      "科威特国"
+    ]
+  },
+  {
+    "alpha_2": "LA",
+    "alpha_3": "LAO",
+    "common_name": "Laos",
+    "name": "Lao People's Democratic Republic",
+    "numeric": "418",
+    "names": [
+      "Lao People's Democratic Republic",
+      "Laos",
+      "老挝",
+      "老挝人民民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "LB",
+    "alpha_3": "LBN",
+    "name": "Lebanon",
+    "numeric": "422",
+    "official_name": "Lebanese Republic",
+    "names": [
+      "Lebanese Republic",
+      "Lebanon",
+      "黎巴嫩",
+      "黎巴嫩共和国"
+    ]
+  },
+  {
+    "alpha_2": "LR",
+    "alpha_3": "LBR",
+    "name": "Liberia",
+    "numeric": "430",
+    "official_name": "Republic of Liberia",
+    "names": [
+      "Liberia",
+      "Republic of Liberia",
+      "利比里亚",
+      "利比里亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "LY",
+    "alpha_3": "LBY",
+    "name": "Libya",
+    "numeric": "434",
+    "official_name": "Libya",
+    "names": [
+      "Libya",
+      "利比亚"
+    ]
+  },
+  {
+    "alpha_2": "LC",
+    "alpha_3": "LCA",
+    "name": "Saint Lucia",
+    "numeric": "662",
+    "names": [
+      "Saint Lucia",
+      "圣卢西亚"
+    ]
+  },
+  {
+    "alpha_2": "LI",
+    "alpha_3": "LIE",
+    "name": "Liechtenstein",
+    "numeric": "438",
+    "official_name": "Principality of Liechtenstein",
+    "names": [
+      "Liechtenstein",
+      "Principality of Liechtenstein",
+      "列支敦士登",
+      "列支敦士登公国"
+    ]
+  },
+  {
+    "alpha_2": "LK",
+    "alpha_3": "LKA",
+    "name": "Sri Lanka",
+    "numeric": "144",
+    "official_name": "Democratic Socialist Republic of Sri Lanka",
+    "names": [
+      "Democratic Socialist Republic of Sri Lanka",
+      "Sri Lanka",
+      "斯里兰卡",
+      "斯里兰卡民主社会主义共和国"
+    ]
+  },
+  {
+    "alpha_2": "LS",
+    "alpha_3": "LSO",
+    "name": "Lesotho",
+    "numeric": "426",
+    "official_name": "Kingdom of Lesotho",
+    "names": [
+      "Kingdom of Lesotho",
+      "Lesotho",
+      "莱索托",
+      "莱索托王国"
+    ]
+  },
+  {
+    "alpha_2": "LT",
+    "alpha_3": "LTU",
+    "name": "Lithuania",
+    "numeric": "440",
+    "official_name": "Republic of Lithuania",
+    "names": [
+      "Lithuania",
+      "Republic of Lithuania",
+      "立陶宛",
+      "立陶宛共和国"
+    ]
+  },
+  {
+    "alpha_2": "LU",
+    "alpha_3": "LUX",
+    "name": "Luxembourg",
+    "numeric": "442",
+    "official_name": "Grand Duchy of Luxembourg",
+    "names": [
+      "Grand Duchy of Luxembourg",
+      "Luxembourg",
+      "卢森堡",
+      "卢森堡大公国"
+    ]
+  },
+  {
+    "alpha_2": "LV",
+    "alpha_3": "LVA",
+    "name": "Latvia",
+    "numeric": "428",
+    "official_name": "Republic of Latvia",
+    "names": [
+      "Latvia",
+      "Republic of Latvia",
+      "拉脱维亚",
+      "拉脱维亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "MO",
+    "alpha_3": "MAC",
+    "name": "Macao",
+    "numeric": "446",
+    "official_name": "Macao Special Administrative Region of China",
+    "names": [
+      "Macao",
+      "Macao Special Administrative Region of China",
+      "中国澳门特别行政区",
+      "澳门"
+    ]
+  },
+  {
+    "alpha_2": "MF",
+    "alpha_3": "MAF",
+    "name": "Saint Martin (French part)",
+    "numeric": "663",
+    "names": [
+      "Saint Martin (French part)",
+      "法属圣马丁"
+    ]
+  },
+  {
+    "alpha_2": "MA",
+    "alpha_3": "MAR",
+    "name": "Morocco",
+    "numeric": "504",
+    "official_name": "Kingdom of Morocco",
+    "names": [
+      "Kingdom of Morocco",
+      "Morocco",
+      "摩洛哥",
+      "摩洛哥王国"
+    ]
+  },
+  {
+    "alpha_2": "MC",
+    "alpha_3": "MCO",
+    "name": "Monaco",
+    "numeric": "492",
+    "official_name": "Principality of Monaco",
+    "names": [
+      "Monaco",
+      "Principality of Monaco",
+      "摩纳哥",
+      "摩纳哥公国"
+    ]
+  },
+  {
+    "alpha_2": "MD",
+    "alpha_3": "MDA",
+    "common_name": "Moldova",
+    "name": "Moldova, Republic of",
+    "numeric": "498",
+    "official_name": "Republic of Moldova",
+    "names": [
+      "Moldova",
+      "Moldova, Republic of",
+      "Republic of Moldova",
+      "摩尔多瓦",
+      "摩尔多瓦共和国"
+    ]
+  },
+  {
+    "alpha_2": "MG",
+    "alpha_3": "MDG",
+    "name": "Madagascar",
+    "numeric": "450",
+    "official_name": "Republic of Madagascar",
+    "names": [
+      "Madagascar",
+      "Republic of Madagascar",
+      "马达加斯加",
+      "马达加斯加共和国"
+    ]
+  },
+  {
+    "alpha_2": "MV",
+    "alpha_3": "MDV",
+    "name": "Maldives",
+    "numeric": "462",
+    "official_name": "Republic of Maldives",
+    "names": [
+      "Maldives",
+      "Republic of Maldives",
+      "马尔代夫",
+      "马尔代夫共和国"
+    ]
+  },
+  {
+    "alpha_2": "MX",
+    "alpha_3": "MEX",
+    "name": "Mexico",
+    "numeric": "484",
+    "official_name": "United Mexican States",
+    "names": [
+      "Mexico",
+      "United Mexican States",
+      "墨西哥",
+      "墨西哥合众国"
+    ]
+  },
+  {
+    "alpha_2": "MH",
+    "alpha_3": "MHL",
+    "name": "Marshall Islands",
+    "numeric": "584",
+    "official_name": "Republic of the Marshall Islands",
+    "names": [
+      "Marshall Islands",
+      "Republic of the Marshall Islands",
+      "马绍尔群岛",
+      "马绍尔群岛共和国"
+    ]
+  },
+  {
+    "alpha_2": "MK",
+    "alpha_3": "MKD",
+    "name": "North Macedonia",
+    "numeric": "807",
+    "official_name": "Republic of North Macedonia",
+    "names": [
+      "North Macedonia",
+      "Republic of North Macedonia",
+      "北马其顿",
+      "北马其顿共和国"
+    ]
+  },
+  {
+    "alpha_2": "ML",
+    "alpha_3": "MLI",
+    "name": "Mali",
+    "numeric": "466",
+    "official_name": "Republic of Mali",
+    "names": [
+      "Mali",
+      "Republic of Mali",
+      "马里",
+      "马里共和国"
+    ]
+  },
+  {
+    "alpha_2": "MT",
+    "alpha_3": "MLT",
+    "name": "Malta",
+    "numeric": "470",
+    "official_name": "Republic of Malta",
+    "names": [
+      "Malta",
+      "Republic of Malta",
+      "马尔他",
+      "马尔他共和国"
+    ]
+  },
+  {
+    "alpha_2": "MM",
+    "alpha_3": "MMR",
+    "name": "Myanmar",
+    "numeric": "104",
+    "official_name": "Republic of Myanmar",
+    "names": [
+      "Myanmar",
+      "Republic of Myanmar",
+      "缅甸",
+      "缅甸联邦共和国"
+    ]
+  },
+  {
+    "alpha_2": "ME",
+    "alpha_3": "MNE",
+    "name": "Montenegro",
+    "numeric": "499",
+    "official_name": "Montenegro",
+    "names": [
+      "Montenegro",
+      "黑山"
+    ]
+  },
+  {
+    "alpha_2": "MN",
+    "alpha_3": "MNG",
+    "name": "Mongolia",
+    "numeric": "496",
+    "names": [
+      "Mongolia",
+      "蒙古"
+    ]
+  },
+  {
+    "alpha_2": "MP",
+    "alpha_3": "MNP",
+    "name": "Northern Mariana Islands",
+    "numeric": "580",
+    "official_name": "Commonwealth of the Northern Mariana Islands",
+    "names": [
+      "Commonwealth of the Northern Mariana Islands",
+      "Northern Mariana Islands",
+      "北马里亚纳群岛",
+      "北马里亚纳群岛自由联邦"
+    ]
+  },
+  {
+    "alpha_2": "MZ",
+    "alpha_3": "MOZ",
+    "name": "Mozambique",
+    "numeric": "508",
+    "official_name": "Republic of Mozambique",
+    "names": [
+      "Mozambique",
+      "Republic of Mozambique",
+      "莫桑比克",
+      "莫桑比克共和国"
+    ]
+  },
+  {
+    "alpha_2": "MR",
+    "alpha_3": "MRT",
+    "name": "Mauritania",
+    "numeric": "478",
+    "official_name": "Islamic Republic of Mauritania",
+    "names": [
+      "Islamic Republic of Mauritania",
+      "Mauritania",
+      "毛里塔尼亚",
+      "毛里塔尼亚伊斯兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "MS",
+    "alpha_3": "MSR",
+    "name": "Montserrat",
+    "numeric": "500",
+    "names": [
+      "Montserrat",
+      "蒙特塞拉特"
+    ]
+  },
+  {
+    "alpha_2": "MQ",
+    "alpha_3": "MTQ",
+    "name": "Martinique",
+    "numeric": "474",
+    "names": [
+      "Martinique",
+      "马提尼克"
+    ]
+  },
+  {
+    "alpha_2": "MU",
+    "alpha_3": "MUS",
+    "name": "Mauritius",
+    "numeric": "480",
+    "official_name": "Republic of Mauritius",
+    "names": [
+      "Mauritius",
+      "Republic of Mauritius",
+      "毛里求斯",
+      "毛里求斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "MW",
+    "alpha_3": "MWI",
+    "name": "Malawi",
+    "numeric": "454",
+    "official_name": "Republic of Malawi",
+    "names": [
+      "Malawi",
+      "Republic of Malawi",
+      "马拉维",
+      "马拉维共和国"
+    ]
+  },
+  {
+    "alpha_2": "MY",
+    "alpha_3": "MYS",
+    "name": "Malaysia",
+    "numeric": "458",
+    "names": [
+      "Malaysia",
+      "马来西亚"
+    ]
+  },
+  {
+    "alpha_2": "YT",
+    "alpha_3": "MYT",
+    "name": "Mayotte",
+    "numeric": "175",
+    "names": [
+      "Mayotte",
+      "马约特"
+    ]
+  },
+  {
+    "alpha_2": "NA",
+    "alpha_3": "NAM",
+    "name": "Namibia",
+    "numeric": "516",
+    "official_name": "Republic of Namibia",
+    "names": [
+      "Namibia",
+      "Republic of Namibia",
+      "纳米比亚",
+      "纳米比亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "NC",
+    "alpha_3": "NCL",
+    "name": "New Caledonia",
+    "numeric": "540",
+    "names": [
+      "New Caledonia",
+      "新喀里多尼亚"
+    ]
+  },
+  {
+    "alpha_2": "NE",
+    "alpha_3": "NER",
+    "name": "Niger",
+    "numeric": "562",
+    "official_name": "Republic of the Niger",
+    "names": [
+      "Niger",
+      "Republic of the Niger",
+      "尼日尔",
+      "尼日尔共和国"
+    ]
+  },
+  {
+    "alpha_2": "NF",
+    "alpha_3": "NFK",
+    "name": "Norfolk Island",
+    "numeric": "574",
+    "names": [
+      "Norfolk Island",
+      "诺福克岛"
+    ]
+  },
+  {
+    "alpha_2": "NG",
+    "alpha_3": "NGA",
+    "name": "Nigeria",
+    "numeric": "566",
+    "official_name": "Federal Republic of Nigeria",
+    "names": [
+      "Federal Republic of Nigeria",
+      "Nigeria",
+      "尼日利亚",
+      "尼日利亚联邦共和国"
+    ]
+  },
+  {
+    "alpha_2": "NI",
+    "alpha_3": "NIC",
+    "name": "Nicaragua",
+    "numeric": "558",
+    "official_name": "Republic of Nicaragua",
+    "names": [
+      "Nicaragua",
+      "Republic of Nicaragua",
+      "尼加拉瓜",
+      "尼加拉瓜共和国"
+    ]
+  },
+  {
+    "alpha_2": "NU",
+    "alpha_3": "NIU",
+    "name": "Niue",
+    "numeric": "570",
+    "official_name": "Niue",
+    "names": [
+      "Niue",
+      "纽埃"
+    ]
+  },
+  {
+    "alpha_2": "NL",
+    "alpha_3": "NLD",
+    "name": "Netherlands",
+    "numeric": "528",
+    "official_name": "Kingdom of the Netherlands",
+    "names": [
+      "Kingdom of the Netherlands",
+      "Netherlands",
+      "荷兰",
+      "荷兰王国"
+    ]
+  },
+  {
+    "alpha_2": "NO",
+    "alpha_3": "NOR",
+    "name": "Norway",
+    "numeric": "578",
+    "official_name": "Kingdom of Norway",
+    "names": [
+      "Kingdom of Norway",
+      "Norway",
+      "挪威",
+      "挪威王国"
+    ]
+  },
+  {
+    "alpha_2": "NP",
+    "alpha_3": "NPL",
+    "name": "Nepal",
+    "numeric": "524",
+    "official_name": "Federal Democratic Republic of Nepal",
+    "names": [
+      "Federal Democratic Republic of Nepal",
+      "Nepal",
+      "尼泊尔",
+      "尼泊尔联邦民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "NR",
+    "alpha_3": "NRU",
+    "name": "Nauru",
+    "numeric": "520",
+    "official_name": "Republic of Nauru",
+    "names": [
+      "Nauru",
+      "Republic of Nauru",
+      "瑙鲁",
+      "瑙鲁共和国"
+    ]
+  },
+  {
+    "alpha_2": "NZ",
+    "alpha_3": "NZL",
+    "name": "New Zealand",
+    "numeric": "554",
+    "names": [
+      "New Zealand",
+      "新西兰"
+    ]
+  },
+  {
+    "alpha_2": "OM",
+    "alpha_3": "OMN",
+    "name": "Oman",
+    "numeric": "512",
+    "official_name": "Sultanate of Oman",
+    "names": [
+      "Oman",
+      "Sultanate of Oman",
+      "阿曼",
+      "阿曼苏丹国"
+    ]
+  },
+  {
+    "alpha_2": "PK",
+    "alpha_3": "PAK",
+    "name": "Pakistan",
+    "numeric": "586",
+    "official_name": "Islamic Republic of Pakistan",
+    "names": [
+      "Islamic Republic of Pakistan",
+      "Pakistan",
+      "巴基斯坦",
+      "巴基斯坦伊斯兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "PA",
+    "alpha_3": "PAN",
+    "name": "Panama",
+    "numeric": "591",
+    "official_name": "Republic of Panama",
+    "names": [
+      "Panama",
+      "Republic of Panama",
+      "巴拿马",
+      "巴拿马共和国"
+    ]
+  },
+  {
+    "alpha_2": "PN",
+    "alpha_3": "PCN",
+    "name": "Pitcairn",
+    "numeric": "612",
+    "names": [
+      "Pitcairn",
+      "皮特凯恩"
+    ]
+  },
+  {
+    "alpha_2": "PE",
+    "alpha_3": "PER",
+    "name": "Peru",
+    "numeric": "604",
+    "official_name": "Republic of Peru",
+    "names": [
+      "Peru",
+      "Republic of Peru",
+      "秘鲁",
+      "秘鲁共和国"
+    ]
+  },
+  {
+    "alpha_2": "PH",
+    "alpha_3": "PHL",
+    "name": "Philippines",
+    "numeric": "608",
+    "official_name": "Republic of the Philippines",
+    "names": [
+      "Philippines",
+      "Republic of the Philippines",
+      "菲律宾",
+      "菲律宾共和国"
+    ]
+  },
+  {
+    "alpha_2": "PW",
+    "alpha_3": "PLW",
+    "name": "Palau",
+    "numeric": "585",
+    "official_name": "Republic of Palau",
+    "names": [
+      "Palau",
+      "Republic of Palau",
+      "帕劳",
+      "帕劳共和国"
+    ]
+  },
+  {
+    "alpha_2": "PG",
+    "alpha_3": "PNG",
+    "name": "Papua New Guinea",
+    "numeric": "598",
+    "official_name": "Independent State of Papua New Guinea",
+    "names": [
+      "Independent State of Papua New Guinea",
+      "Papua New Guinea",
+      "巴布亚新几内亚",
+      "巴布亚新几内亚独立国"
+    ]
+  },
+  {
+    "alpha_2": "PL",
+    "alpha_3": "POL",
+    "name": "Poland",
+    "numeric": "616",
+    "official_name": "Republic of Poland",
+    "names": [
+      "Poland",
+      "Republic of Poland",
+      "波兰",
+      "波兰共和国"
+    ]
+  },
+  {
+    "alpha_2": "PR",
+    "alpha_3": "PRI",
+    "name": "Puerto Rico",
+    "numeric": "630",
+    "names": [
+      "Puerto Rico",
+      "波多黎各"
+    ]
+  },
+  {
+    "alpha_2": "KP",
+    "alpha_3": "PRK",
+    "common_name": "North Korea",
+    "name": "Korea, Democratic People's Republic of",
+    "numeric": "408",
+    "official_name": "Democratic People's Republic of Korea",
+    "names": [
+      "Democratic People's Republic of Korea",
+      "Korea, Democratic People's Republic of",
+      "North Korea",
+      "朝鲜",
+      "朝鲜民主主义人民共和国"
+    ]
+  },
+  {
+    "alpha_2": "PT",
+    "alpha_3": "PRT",
+    "name": "Portugal",
+    "numeric": "620",
+    "official_name": "Portuguese Republic",
+    "names": [
+      "Portugal",
+      "Portuguese Republic",
+      "葡萄牙",
+      "葡萄牙共和国"
+    ]
+  },
+  {
+    "alpha_2": "PY",
+    "alpha_3": "PRY",
+    "name": "Paraguay",
+    "numeric": "600",
+    "official_name": "Republic of Paraguay",
+    "names": [
+      "Paraguay",
+      "Republic of Paraguay",
+      "巴拉圭",
+      "巴拉圭共和国"
+    ]
+  },
+  {
+    "alpha_2": "PS",
+    "alpha_3": "PSE",
+    "name": "Palestine, State of",
+    "numeric": "275",
+    "official_name": "the State of Palestine",
+    "names": [
+      "Palestine, State of",
+      "the State of Palestine",
+      "巴勒斯坦",
+      "巴勒斯坦国"
+    ]
+  },
+  {
+    "alpha_2": "PF",
+    "alpha_3": "PYF",
+    "name": "French Polynesia",
+    "numeric": "258",
+    "names": [
+      "French Polynesia",
+      "法属玻利尼西亚"
+    ]
+  },
+  {
+    "alpha_2": "QA",
+    "alpha_3": "QAT",
+    "name": "Qatar",
+    "numeric": "634",
+    "official_name": "State of Qatar",
+    "names": [
+      "Qatar",
+      "State of Qatar",
+      "卡塔尔",
+      "卡塔尔国"
+    ]
+  },
+  {
+    "alpha_2": "RE",
+    "alpha_3": "REU",
+    "name": "Réunion",
+    "numeric": "638",
+    "names": [
+      "Réunion",
+      "留尼汪"
+    ]
+  },
+  {
+    "alpha_2": "RO",
+    "alpha_3": "ROU",
+    "name": "Romania",
+    "numeric": "642",
+    "names": [
+      "Romania",
+      "罗马尼亚"
+    ]
+  },
+  {
+    "alpha_2": "RU",
+    "alpha_3": "RUS",
+    "name": "Russian Federation",
+    "numeric": "643",
+    "names": [
+      "Russian Federation",
+      "俄罗斯"
+    ]
+  },
+  {
+    "alpha_2": "RW",
+    "alpha_3": "RWA",
+    "name": "Rwanda",
+    "numeric": "646",
+    "official_name": "Rwandese Republic",
+    "names": [
+      "Rwanda",
+      "Rwandese Republic",
+      "卢旺达",
+      "卢旺达共和国"
+    ]
+  },
+  {
+    "alpha_2": "SA",
+    "alpha_3": "SAU",
+    "name": "Saudi Arabia",
+    "numeric": "682",
+    "official_name": "Kingdom of Saudi Arabia",
+    "names": [
+      "Kingdom of Saudi Arabia",
+      "Saudi Arabia",
+      "沙特阿拉伯",
+      "沙特阿拉伯王国"
+    ]
+  },
+  {
+    "alpha_2": "SD",
+    "alpha_3": "SDN",
+    "name": "Sudan",
+    "numeric": "729",
+    "official_name": "Republic of the Sudan",
+    "names": [
+      "Republic of the Sudan",
+      "Sudan",
+      "苏丹",
+      "苏丹共和国"
+    ]
+  },
+  {
+    "alpha_2": "SN",
+    "alpha_3": "SEN",
+    "name": "Senegal",
+    "numeric": "686",
+    "official_name": "Republic of Senegal",
+    "names": [
+      "Republic of Senegal",
+      "Senegal",
+      "塞内加尔",
+      "塞内加尔共和国"
+    ]
+  },
+  {
+    "alpha_2": "SG",
+    "alpha_3": "SGP",
+    "name": "Singapore",
+    "numeric": "702",
+    "official_name": "Republic of Singapore",
+    "names": [
+      "Republic of Singapore",
+      "Singapore",
+      "新加坡",
+      "新加坡共和国"
+    ]
+  },
+  {
+    "alpha_2": "GS",
+    "alpha_3": "SGS",
+    "name": "South Georgia and the South Sandwich Islands",
+    "numeric": "239",
+    "names": [
+      "South Georgia and the South Sandwich Islands",
+      "南乔治亚和南桑德韦奇群岛"
+    ]
+  },
+  {
+    "alpha_2": "SH",
+    "alpha_3": "SHN",
+    "name": "Saint Helena, Ascension and Tristan da Cunha",
+    "numeric": "654",
+    "names": [
+      "Saint Helena, Ascension and Tristan da Cunha",
+      "圣赫勒拿-阿森松-特里斯坦-达库尼亚"
+    ]
+  },
+  {
+    "alpha_2": "SJ",
+    "alpha_3": "SJM",
+    "name": "Svalbard and Jan Mayen",
+    "numeric": "744",
+    "names": [
+      "Svalbard and Jan Mayen",
+      "斯瓦尔巴和扬马延"
+    ]
+  },
+  {
+    "alpha_2": "SB",
+    "alpha_3": "SLB",
+    "name": "Solomon Islands",
+    "numeric": "090",
+    "names": [
+      "Solomon Islands",
+      "所罗门群岛"
+    ]
+  },
+  {
+    "alpha_2": "SL",
+    "alpha_3": "SLE",
+    "name": "Sierra Leone",
+    "numeric": "694",
+    "official_name": "Republic of Sierra Leone",
+    "names": [
+      "Republic of Sierra Leone",
+      "Sierra Leone",
+      "塞拉利昂",
+      "塞拉利昂共和国"
+    ]
+  },
+  {
+    "alpha_2": "SV",
+    "alpha_3": "SLV",
+    "name": "El Salvador",
+    "numeric": "222",
+    "official_name": "Republic of El Salvador",
+    "names": [
+      "El Salvador",
+      "Republic of El Salvador",
+      "萨尔瓦多",
+      "萨尔瓦多共和国"
+    ]
+  },
+  {
+    "alpha_2": "SM",
+    "alpha_3": "SMR",
+    "name": "San Marino",
+    "numeric": "674",
+    "official_name": "Republic of San Marino",
+    "names": [
+      "Republic of San Marino",
+      "San Marino",
+      "圣马力诺",
+      "圣马力诺共和国"
+    ]
+  },
+  {
+    "alpha_2": "SO",
+    "alpha_3": "SOM",
+    "name": "Somalia",
+    "numeric": "706",
+    "official_name": "Federal Republic of Somalia",
+    "names": [
+      "Federal Republic of Somalia",
+      "Somalia",
+      "索马里",
+      "索马里联邦共和国"
+    ]
+  },
+  {
+    "alpha_2": "PM",
+    "alpha_3": "SPM",
+    "name": "Saint Pierre and Miquelon",
+    "numeric": "666",
+    "names": [
+      "Saint Pierre and Miquelon",
+      "圣皮埃尔和密克隆"
+    ]
+  },
+  {
+    "alpha_2": "RS",
+    "alpha_3": "SRB",
+    "name": "Serbia",
+    "numeric": "688",
+    "official_name": "Republic of Serbia",
+    "names": [
+      "Republic of Serbia",
+      "Serbia",
+      "塞尔维亚",
+      "塞尔维亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "SS",
+    "alpha_3": "SSD",
+    "name": "South Sudan",
+    "numeric": "728",
+    "official_name": "Republic of South Sudan",
+    "names": [
+      "Republic of South Sudan",
+      "South Sudan",
+      "南苏丹",
+      "南苏丹共和国"
+    ]
+  },
+  {
+    "alpha_2": "ST",
+    "alpha_3": "STP",
+    "name": "Sao Tome and Principe",
+    "numeric": "678",
+    "official_name": "Democratic Republic of Sao Tome and Principe",
+    "names": [
+      "Democratic Republic of Sao Tome and Principe",
+      "Sao Tome and Principe",
+      "圣多美和普林西比",
+      "圣多美和普林西比民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "SR",
+    "alpha_3": "SUR",
+    "name": "Suriname",
+    "numeric": "740",
+    "official_name": "Republic of Suriname",
+    "names": [
+      "Republic of Suriname",
+      "Suriname",
+      "苏里南",
+      "苏里南共和国"
+    ]
+  },
+  {
+    "alpha_2": "SK",
+    "alpha_3": "SVK",
+    "name": "Slovakia",
+    "numeric": "703",
+    "official_name": "Slovak Republic",
+    "names": [
+      "Slovak Republic",
+      "Slovakia",
+      "斯洛伐克",
+      "斯洛伐克共和国"
+    ]
+  },
+  {
+    "alpha_2": "SI",
+    "alpha_3": "SVN",
+    "name": "Slovenia",
+    "numeric": "705",
+    "official_name": "Republic of Slovenia",
+    "names": [
+      "Republic of Slovenia",
+      "Slovenia",
+      "斯洛文尼亚",
+      "斯洛文尼亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "SE",
+    "alpha_3": "SWE",
+    "name": "Sweden",
+    "numeric": "752",
+    "official_name": "Kingdom of Sweden",
+    "names": [
+      "Kingdom of Sweden",
+      "Sweden",
+      "瑞典",
+      "瑞典王国"
+    ]
+  },
+  {
+    "alpha_2": "SZ",
+    "alpha_3": "SWZ",
+    "name": "Eswatini",
+    "numeric": "748",
+    "official_name": "Kingdom of Eswatini",
+    "names": [
+      "Eswatini",
+      "Kingdom of Eswatini",
+      "斯威士兰",
+      "斯威士兰王国"
+    ]
+  },
+  {
+    "alpha_2": "SX",
+    "alpha_3": "SXM",
+    "name": "Sint Maarten (Dutch part)",
+    "numeric": "534",
+    "official_name": "Sint Maarten (Dutch part)",
+    "names": [
+      "Sint Maarten (Dutch part)",
+      "荷属圣马丁"
+    ]
+  },
+  {
+    "alpha_2": "SC",
+    "alpha_3": "SYC",
+    "name": "Seychelles",
+    "numeric": "690",
+    "official_name": "Republic of Seychelles",
+    "names": [
+      "Republic of Seychelles",
+      "Seychelles",
+      "塞舌尔",
+      "塞舌尔共和国"
+    ]
+  },
+  {
+    "alpha_2": "SY",
+    "alpha_3": "SYR",
+    "common_name": "Syria",
+    "name": "Syrian Arab Republic",
+    "numeric": "760",
+    "names": [
+      "Syria",
+      "Syrian Arab Republic",
+      "叙利亚",
+      "阿拉伯叙利亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "TC",
+    "alpha_3": "TCA",
+    "name": "Turks and Caicos Islands",
+    "numeric": "796",
+    "names": [
+      "Turks and Caicos Islands",
+      "特克斯和凯科斯群岛"
+    ]
+  },
+  {
+    "alpha_2": "TD",
+    "alpha_3": "TCD",
+    "name": "Chad",
+    "numeric": "148",
+    "official_name": "Republic of Chad",
+    "names": [
+      "Chad",
+      "Republic of Chad",
+      "乍得",
+      "乍得共和国"
+    ]
+  },
+  {
+    "alpha_2": "TG",
+    "alpha_3": "TGO",
+    "name": "Togo",
+    "numeric": "768",
+    "official_name": "Togolese Republic",
+    "names": [
+      "Togo",
+      "Togolese Republic",
+      "多哥",
+      "多哥共和国"
+    ]
+  },
+  {
+    "alpha_2": "TH",
+    "alpha_3": "THA",
+    "name": "Thailand",
+    "numeric": "764",
+    "official_name": "Kingdom of Thailand",
+    "names": [
+      "Kingdom of Thailand",
+      "Thailand",
+      "泰国",
+      "泰王国"
+    ]
+  },
+  {
+    "alpha_2": "TJ",
+    "alpha_3": "TJK",
+    "name": "Tajikistan",
+    "numeric": "762",
+    "official_name": "Republic of Tajikistan",
+    "names": [
+      "Republic of Tajikistan",
+      "Tajikistan",
+      "塔吉克斯坦",
+      "塔吉克斯坦共和国"
+    ]
+  },
+  {
+    "alpha_2": "TK",
+    "alpha_3": "TKL",
+    "name": "Tokelau",
+    "numeric": "772",
+    "names": [
+      "Tokelau",
+      "托克劳"
+    ]
+  },
+  {
+    "alpha_2": "TM",
+    "alpha_3": "TKM",
+    "name": "Turkmenistan",
+    "numeric": "795",
+    "names": [
+      "Turkmenistan",
+      "土库曼斯坦"
+    ]
+  },
+  {
+    "alpha_2": "TL",
+    "alpha_3": "TLS",
+    "name": "Timor-Leste",
+    "numeric": "626",
+    "official_name": "Democratic Republic of Timor-Leste",
+    "names": [
+      "Democratic Republic of Timor-Leste",
+      "Timor-Leste",
+      "东帝汶",
+      "东帝汶民主共和国"
+    ]
+  },
+  {
+    "alpha_2": "TO",
+    "alpha_3": "TON",
+    "name": "Tonga",
+    "numeric": "776",
+    "official_name": "Kingdom of Tonga",
+    "names": [
+      "Kingdom of Tonga",
+      "Tonga",
+      "汤加",
+      "汤加王国"
+    ]
+  },
+  {
+    "alpha_2": "TT",
+    "alpha_3": "TTO",
+    "name": "Trinidad and Tobago",
+    "numeric": "780",
+    "official_name": "Republic of Trinidad and Tobago",
+    "names": [
+      "Republic of Trinidad and Tobago",
+      "Trinidad and Tobago",
+      "特里尼达和多巴哥",
+      "特里尼达和多巴哥共和国"
+    ]
+  },
+  {
+    "alpha_2": "TN",
+    "alpha_3": "TUN",
+    "name": "Tunisia",
+    "numeric": "788",
+    "official_name": "Republic of Tunisia",
+    "names": [
+      "Republic of Tunisia",
+      "Tunisia",
+      "突尼斯",
+      "突尼斯共和国"
+    ]
+  },
+  {
+    "alpha_2": "TR",
+    "alpha_3": "TUR",
+    "name": "Türkiye",
+    "numeric": "792",
+    "official_name": "Republic of Türkiye",
+    "names": [
+      "Republic of Türkiye",
+      "Türkiye",
+      "土耳其",
+      "土耳其共和国"
+    ]
+  },
+  {
+    "alpha_2": "TV",
+    "alpha_3": "TUV",
+    "name": "Tuvalu",
+    "numeric": "798",
+    "names": [
+      "Tuvalu",
+      "图瓦卢"
+    ]
+  },
+  {
+    "alpha_2": "TW",
+    "alpha_3": "TWN",
+    "common_name": "Taiwan",
+    "name": "Taiwan, Province of China",
+    "numeric": "158",
+    "official_name": "Taiwan, Province of China",
+    "names": [
+      "Taiwan",
+      "Taiwan, Province of China",
+      "中国台湾省",
+      "台湾"
+    ]
+  },
+  {
+    "alpha_2": "TZ",
+    "alpha_3": "TZA",
+    "common_name": "Tanzania",
+    "name": "Tanzania, United Republic of",
+    "numeric": "834",
+    "official_name": "United Republic of Tanzania",
+    "names": [
+      "Tanzania",
+      "Tanzania, United Republic of",
+      "United Republic of Tanzania",
+      "坦桑尼亚",
+      "坦桑尼亚联合共和国"
+    ]
+  },
+  {
+    "alpha_2": "UG",
+    "alpha_3": "UGA",
+    "name": "Uganda",
+    "numeric": "800",
+    "official_name": "Republic of Uganda",
+    "names": [
+      "Republic of Uganda",
+      "Uganda",
+      "乌干达",
+      "乌干达共和国"
+    ]
+  },
+  {
+    "alpha_2": "UA",
+    "alpha_3": "UKR",
+    "name": "Ukraine",
+    "numeric": "804",
+    "names": [
+      "Ukraine",
+      "乌克兰"
+    ]
+  },
+  {
+    "alpha_2": "UM",
+    "alpha_3": "UMI",
+    "name": "United States Minor Outlying Islands",
+    "numeric": "581",
+    "names": [
+      "United States Minor Outlying Islands",
+      "美国本土外小岛屿"
+    ]
+  },
+  {
+    "alpha_2": "UY",
+    "alpha_3": "URY",
+    "name": "Uruguay",
+    "numeric": "858",
+    "official_name": "Eastern Republic of Uruguay",
+    "names": [
+      "Eastern Republic of Uruguay",
+      "Uruguay",
+      "乌拉圭",
+      "乌拉圭东岸共和国"
+    ]
+  },
+  {
+    "alpha_2": "US",
+    "alpha_3": "USA",
+    "name": "United States",
+    "numeric": "840",
+    "official_name": "United States of America",
+    "names": [
+      "United States",
+      "United States of America",
+      "美利坚合众国",
+      "美国"
+    ]
+  },
+  {
+    "alpha_2": "UZ",
+    "alpha_3": "UZB",
+    "name": "Uzbekistan",
+    "numeric": "860",
+    "official_name": "Republic of Uzbekistan",
+    "names": [
+      "Republic of Uzbekistan",
+      "Uzbekistan",
+      "乌兹别克斯坦",
+      "乌兹别克斯坦共和国"
+    ]
+  },
+  {
+    "alpha_2": "VA",
+    "alpha_3": "VAT",
+    "name": "Holy See (Vatican City State)",
+    "numeric": "336",
+    "names": [
+      "Holy See (Vatican City State)",
+      "梵蒂冈"
+    ]
+  },
+  {
+    "alpha_2": "VC",
+    "alpha_3": "VCT",
+    "name": "Saint Vincent and the Grenadines",
+    "numeric": "670",
+    "names": [
+      "Saint Vincent and the Grenadines",
+      "圣文森特和格林纳丁斯"
+    ]
+  },
+  {
+    "alpha_2": "VE",
+    "alpha_3": "VEN",
+    "common_name": "Venezuela",
+    "name": "Venezuela, Bolivarian Republic of",
+    "numeric": "862",
+    "official_name": "Bolivarian Republic of Venezuela",
+    "names": [
+      "Bolivarian Republic of Venezuela",
+      "Venezuela",
+      "Venezuela, Bolivarian Republic of",
+      "委内瑞拉",
+      "委内瑞拉玻利瓦尔共和国"
+    ]
+  },
+  {
+    "alpha_2": "VG",
+    "alpha_3": "VGB",
+    "name": "Virgin Islands, British",
+    "numeric": "092",
+    "official_name": "British Virgin Islands",
+    "names": [
+      "British Virgin Islands",
+      "Virgin Islands, British",
+      "英属维尔京群岛"
+    ]
+  },
+  {
+    "alpha_2": "VI",
+    "alpha_3": "VIR",
+    "name": "Virgin Islands, U.S.",
+    "numeric": "850",
+    "official_name": "Virgin Islands of the United States",
+    "names": [
+      "Virgin Islands of the United States",
+      "Virgin Islands, U.S.",
+      "美属维尔京群岛"
+    ]
+  },
+  {
+    "alpha_2": "VN",
+    "alpha_3": "VNM",
+    "common_name": "Vietnam",
+    "name": "Viet Nam",
+    "numeric": "704",
+    "official_name": "Socialist Republic of Viet Nam",
+    "names": [
+      "Socialist Republic of Viet Nam",
+      "Viet Nam",
+      "Vietnam",
+      "越南",
+      "越南社会主义共和国"
+    ]
+  },
+  {
+    "alpha_2": "VU",
+    "alpha_3": "VUT",
+    "name": "Vanuatu",
+    "numeric": "548",
+    "official_name": "Republic of Vanuatu",
+    "names": [
+      "Republic of Vanuatu",
+      "Vanuatu",
+      "瓦努阿图",
+      "瓦努阿图共和国"
+    ]
+  },
+  {
+    "alpha_2": "WF",
+    "alpha_3": "WLF",
+    "name": "Wallis and Futuna",
+    "numeric": "876",
+    "names": [
+      "Wallis and Futuna",
+      "瓦利斯和富图纳"
+    ]
+  },
+  {
+    "alpha_2": "WS",
+    "alpha_3": "WSM",
+    "name": "Samoa",
+    "numeric": "882",
+    "official_name": "Independent State of Samoa",
+    "names": [
+      "Independent State of Samoa",
+      "Samoa",
+      "萨摩亚",
+      "萨摩亚独立国"
+    ]
+  },
+  {
+    "alpha_2": "YE",
+    "alpha_3": "YEM",
+    "name": "Yemen",
+    "numeric": "887",
+    "official_name": "Republic of Yemen",
+    "names": [
+      "Republic of Yemen",
+      "Yemen",
+      "也门",
+      "也门共和国"
+    ]
+  },
+  {
+    "alpha_2": "ZA",
+    "alpha_3": "ZAF",
+    "name": "South Africa",
+    "numeric": "710",
+    "official_name": "Republic of South Africa",
+    "names": [
+      "Republic of South Africa",
+      "South Africa",
+      "南非",
+      "南非共和国"
+    ]
+  },
+  {
+    "alpha_2": "ZM",
+    "alpha_3": "ZMB",
+    "name": "Zambia",
+    "numeric": "894",
+    "official_name": "Republic of Zambia",
+    "names": [
+      "Republic of Zambia",
+      "Zambia",
+      "赞比亚",
+      "赞比亚共和国"
+    ]
+  },
+  {
+    "alpha_2": "ZW",
+    "alpha_3": "ZWE",
+    "name": "Zimbabwe",
+    "numeric": "716",
+    "official_name": "Republic of Zimbabwe",
+    "names": [
+      "Republic of Zimbabwe",
+      "Zimbabwe",
+      "津巴布韦",
+      "津巴布韦共和国"
+    ]
+  }
+]

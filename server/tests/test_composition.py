@@ -210,7 +210,7 @@ class LifecycleTests(unittest.TestCase):
         self.p.converter = lambda _: [dict(nodes()[0], tag='Japan')]
         self.assertTrue(self.p.refresh(), self.p.status())
         profile = json.loads(self.p.data['phone'])
-        self.assertEqual([n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'], ['proxy'])
+        self.assertEqual([n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'], ['proxy', 'country-JPN'])
 
 
 class CompositionTests(unittest.TestCase):

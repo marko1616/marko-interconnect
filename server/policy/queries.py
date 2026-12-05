@@ -8,12 +8,14 @@ import json
 
 
 def policy_document(settings):
-    rules = ordered_rules(settings)
+    rules = [r for r in ordered_rules(settings) if 'id' in r]
     used = sorted({r['route'][6:] for r in rules if r['route'].startswith('chain:')})
     return {'version': 1, 'platform': settings.get('platform'),
             'enforcement_scope': 'sing-box-routing', 'host_kill_switch': False,
             'match_semantics': 'exact; forced rules first; then first match; values are OR',
             'application_rules': copy.deepcopy(rules),
+            'destination_rules': copy.deepcopy(settings.get('destination_rules', [])),
+            'country_selectors': copy.deepcopy(settings.get('country_selectors', {'format': 'alpha3'})),
             'proxy_chains': {n: {'hop_count': len(settings['proxy_chains'][n]['hops'])} for n in used}}
 
 

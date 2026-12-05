@@ -11,7 +11,8 @@
         "bypass"
       ],
       "mode": "global",
-      "ingress": "mixed"
+      "ingress": "mixed",
+      "destination_rules": []
     }
   ],
   "shared": {
@@ -34,7 +35,10 @@
     "sg_pattern": "(?i)(新加坡|Singapore|\\bSG\\b|🇸🇬)",
     "manual_nodes": [],
     "own_hy2": null,
-    "probe_interval_seconds": 900
+    "probe_interval_seconds": 900,
+    "country_selectors": {
+      "format": "alpha3"
+    }
   },
   "services": {
     "normal": {

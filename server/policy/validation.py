@@ -1,5 +1,6 @@
 """Policy validation."""
-from ..validation import require
+from ..countries import valid_target
+from ..validation import require, validate_rules
 from .constants import MATCHERS
 from .constants import PLATFORMS
 from .constants import PROXY_TYPES
@@ -65,8 +66,20 @@ def validate_policy(settings, enabled):
         require(isinstance(target, str), 'application_route')
         require(target in ('direct', 'reject') or (target == 'proxy' and 'proxy' in enabled) or
                 (target == 'sg' and 'singapore' in enabled) or
+                (valid_target(target) and 'proxy' in enabled) or
                 (target.startswith('chain:') and target[6:] in chains), 'application_route')
         require(type(rule['force_proxy_chain']) is bool, 'application_force_boolean')
         require(not rule['force_proxy_chain'] or target.startswith('chain:'), 'application_force_requires_chain')
         require(target == 'reject' or 'dns' in enabled, 'application_dns_required')
+    destinations = settings.get('destination_rules', [])
+    require(isinstance(destinations, list) and len(destinations) <= 256, 'destination_rules_list')
+    for rule in destinations:
+        require(isinstance(rule, dict) and set(rule) == {'match', 'route'}, 'destination_rule_fields')
+        validate_rules(rule['match'])
+        require(any(rule['match'].values()), 'destination_empty_match')
+        target = rule['route']
+        require(target in ('direct', 'reject') or (target == 'proxy' and 'proxy' in enabled) or
+                (target == 'sg' and 'singapore' in enabled) or
+                (valid_target(target) and 'proxy' in enabled), 'destination_route')
+        require(target == 'reject' or 'dns' in enabled, 'destination_dns_required')
     return rules

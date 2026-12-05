@@ -65,7 +65,7 @@ SETTINGS_PATH = os.environ.get('SINGBOX_SETTINGS', '/config/settings.json')
 SNAPSHOT_PATH = os.environ.get('SINGBOX_SNAPSHOT', '/state/snapshot.json')
 
 
-SNAPSHOT_VERSION = 4
+SNAPSHOT_VERSION = 5
 
 
 MANUAL_SCHEMES = ("vmess://", "vless://", "trojan://", "hysteria2://", "hysteria://",

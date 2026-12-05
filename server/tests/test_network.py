@@ -56,9 +56,9 @@ class LocalNetworkTests(unittest.TestCase):
                 p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), mode, False,
                     s_profiles.proxy_options({'port': [str(port)]}), 'https://example.invalid/foreign.srs')
                 default = next(n for n in p['outbounds'] if n['tag'] == 'proxy')
-                self.assertEqual({n['tag'] for n in p['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg'})
-                default['default'] = '日本-住宅-001'
-                self.assertEqual(set(default['outbounds']), {'香港-家宽-001', '新加坡-普通-001', '日本-住宅-001'})
+                self.assertEqual({n['tag'] for n in p['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg', 'country-HKG', 'country-SGP', 'country-JPN'})
+                default['default'] = 'country-JPN'
+                self.assertEqual(set(default['outbounds']), {'香港-家宽-001', '新加坡-普通-001', '日本-住宅-001', 'country-HKG', 'country-SGP', 'country-JPN'})
                 p['dns']['servers'] = [{'type': 'local', 'tag': tag}
                                       for tag in ('bootstrap', 'dns-proxy', 'dns-sg')]
                 for rule_set in p['route']['rule_set']:
@@ -100,6 +100,39 @@ class LocalNetworkTests(unittest.TestCase):
             root = composed(services)
             root['services']['sg-business']['rules'] = {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}
             root['services']['resolver']['hosts'] = {'pin.example.invalid': ['127.0.0.1']}
+            st = s_settings.device_settings(root)['phone']
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+            p = s_profiles.client_variant(s_profiles.build_profile(st, chosen), st, s_profiles.proxy_options({'port': [str(port)]}))
+            # The fixture endpoints are literal loopback addresses: no upstream DNS/network needed.
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'profile.json'; path.write_bytes(s_storage.encode(p))
+                proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    for _ in range(100):
+                        if proc.poll() is not None: self.fail(proc.stderr.read().decode())
+                        try:
+                            with socket.create_connection(('127.0.0.1', port), timeout=.1): break
+                        except OSError: time.sleep(.03)
+                    else: self.fail('core did not start')
+                    r = subprocess.run(['curl', '--silent', '--fail', '--proxy', f'http://127.0.0.1:{port}',
+                        '--noproxy', '', '--max-time', '3', f'http://{host}:{direct.server_address[1]}/test'],
+                        capture_output=True, timeout=5)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, expected, services)
+                finally:
+                    proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
+
+    def test_fixed_country_destination_at_runtime(self):
+        from server.tests.test_composition import composed
+        direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
+        chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
+        chosen['all'] = chosen['hk'] + chosen['sg']
+        for services, host, expected in [(['normal', 'resolver'], '127.0.0.1', b'SG')]:
+            root = composed(services)
+            root['services']['sg-business']['rules'] = {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}
+            root['services']['resolver']['hosts'] = {'pin.example.invalid': ['127.0.0.1']}
+            root['devices'][0]['destination_rules'] = [{'match': {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}, 'route': 'country:SGP'}]
             st = s_settings.device_settings(root)['phone']
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]

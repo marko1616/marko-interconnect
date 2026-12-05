@@ -1,4 +1,5 @@
 """Policy compiler."""
+from ..countries import target_tag
 from ..validation import require
 from .constants import PREFIX
 from .rules import match
@@ -57,7 +58,8 @@ def install_policy(profile, settings):
             route_rules.append(dict(selector, action='reject'))
             dns_rules.append(dict(selector, action='reject'))
             continue
-        target = route_tag(rule, chains)
+        target = target_tag(route_tag(rule, chains), settings)
+        require(target in {n['tag'] for n in profile['outbounds']}, 'policy_target_unavailable')
         resolver = dns_tag(rule['route'])
         if resolver not in seen:
             profile['dns']['servers'].append({'type': 'https', 'tag': resolver,
@@ -74,5 +76,5 @@ def install_policy(profile, settings):
     prefix = [r for r in original if r.get('action') in ('sniff', 'hijack-dns') or r.get('server') == 'dns-hosts']
     rest = [r for r in original if r not in prefix]
     profile['route']['rules'] = prefix + route_rules + rest
-    profile['route']['find_process'] = settings['platform'] in ('linux', 'windows')
+    profile['route']['find_process'] = settings.get('platform') in ('linux', 'windows')
     return profile
