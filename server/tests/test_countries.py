@@ -121,3 +121,11 @@ class CountryTests(unittest.TestCase):
                for i,name in enumerate(['SGP', 'HKG', 'JP'])]
         chosen=select(nodes,s,lambda n,_: None if n['tag'].startswith('other') else 1,no_check)[0]
         self.assertEqual(set(chosen['countries']),{'HK','SG'})
+
+    def test_country_data_explicitly_allowed_in_docker_context(self):
+        root = Path(__file__).resolve().parents[2]
+        patterns = (root / '.dockerignore').read_text().splitlines()
+        self.assertIn('!server/', patterns)
+        self.assertIn('!server/data/', patterns)
+        self.assertEqual(patterns[-1], '!server/data/countries.json')
+        self.assertTrue((root / 'server/data/countries.json').is_file())

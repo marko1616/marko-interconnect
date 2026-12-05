@@ -6,3 +6,4 @@
 !server/policy/*.py
 !server/data/
 !server/data/geoip-foreign.srs
+!server/data/countries.json
