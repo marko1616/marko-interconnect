@@ -40,7 +40,6 @@ def settings():
     s = root['shared']
     # Exercise legacy compatibility with the new composition-first template.
     s['direct'] = root['services']['bypass']['rules']
-    s['singapore'] = root['services']['sg-business']['rules']
     s['dns_hosts'] = root['services']['resolver']['hosts']
     s['own_hy2'] = {'server': '', 'server_port': 443, 'password': '', 'tls': {}}
     s.pop('subscriptions', None)

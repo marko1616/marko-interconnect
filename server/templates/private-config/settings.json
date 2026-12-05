@@ -6,7 +6,6 @@
       "api_key": "<REPLACE_WITH_RANDOM_KEY_AT_LEAST_32_CHARACTERS>",
       "services": [
         "normal",
-        "sg-business",
         "resolver",
         "bypass"
       ],
@@ -43,15 +42,6 @@
   "services": {
     "normal": {
       "type": "proxy"
-    },
-    "sg-business": {
-      "type": "singapore",
-      "rules": {
-        "ip_cidr": [],
-        "domain": [],
-        "domain_suffix": [],
-        "domain_regex": []
-      }
     },
     "resolver": {
       "type": "dns",

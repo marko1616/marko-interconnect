@@ -214,3 +214,9 @@ sing-box 建立节点连接前需要的节点域名（`server`），走 `bootstr
 
 See [country selectors and migration](docs/country-selectors.md): Alpha2/Alpha3/numeric,
 unknown/conflicting nodes in `ukn`, fixed destination and application routes.
+
+### Retire sg-business / 移除共享 SG 服务
+
+New configurations no longer include `sg-business`. For existing configurations,
+[migrate its rules to every device](docs/migrate-sg-business.md) with
+`scripts/migrate_sg_business.py` (preview before APPLY; exact-byte backup).
