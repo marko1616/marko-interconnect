@@ -7,3 +7,7 @@
 !server/data/
 !server/data/geoip-foreign.srs
 !server/data/countries.json
+!requirements-server.txt
+!server/schema/
+!server/schema/*.json
+!server/data/direct.json

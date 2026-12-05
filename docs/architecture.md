@@ -7,13 +7,14 @@ cli.py                       thin project-manager entrypoint
 management/                  local menu, Docker runner, private settings, client builds
 server/                      Python service package (python -m server)
   contracts.py               dependency-port signatures and Invalid
-  settings.py, validation.py input boundary validation
-  subscriptions.py           source validation, rename, deduplication
-  transport.py, probes.py     external tools, fetching, real-core checks
-  selection.py               node selection
-  policy/                    rule ordering, validation, compiler, explanation
-  profiles.py                sing-box profile composition and variants
-  publisher.py               cache/publication lifecycle
+  settings.py, configuration.py closed v2 boundary, v1 normalization, resource binding
+  legacy.py, migration.py     input compatibility only; one runtime model
+  sources.py, subscriptions.py source cache, fetch clocks, acquisition/provenance
+  catalog.py                 classification, identity and health selection
+  compiler.py                single pure PolicyIR -> core artifact lowering
+  model.py, publication.py    immutable values, validation evidence, control and disk
+  explain.py, projection.py   same-IR explanation and bounded request options
+  publisher.py               orchestration only
   http_api.py, runtime.py     request handling and process composition
   data/, templates/, tests/  server-owned assets, placeholders and regression suite
 client/                      independent Rust crate
@@ -87,8 +88,8 @@ The same safe public API is used by the real CLI, not only by demonstration test
 
 ## Boundaries and compatibility
 
-- HTTP routes, settings documents, bundle format, revision hashing, CLI commands,
-  private-config/runtime/state paths and Compose service identity remain unchanged.
+- HTTP routes, bundle version/revision hashing and private-config/runtime/state paths remain.
+  Server configuration v2 is new; v1 normalizes at input. See [v2 migration and limits](server-v2.md).
 - Internal Python imports move to `server.*`; old root `service.py` and
   `application_policy.py` are intentionally removed. Start with `python -m server`.
 - Container COPY/health/diagnose paths and template/data references use the new layout.

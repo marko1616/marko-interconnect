@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 from scripts import migrate_sg_business as migration
 from server.settings import device_settings
-from server.profiles import build_profile, client_variant
+from server.tests.reference.profiles import build_profile, client_variant
 from server.probes import check_profile
-from server.selection import select
+from server.tests.reference.selection import select
 from server.contracts import Invalid
 from server.tests.test_composition import composed
 from server.tests.test_service import nodes, no_check

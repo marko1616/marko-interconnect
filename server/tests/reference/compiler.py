@@ -1,7 +1,7 @@
 """Policy compiler."""
-from ..countries import target_tag
-from ..validation import require
-from .constants import PREFIX
+from server.countries import target_tag
+from server.validation import require
+from server.policy.constants import PREFIX
 from .rules import match
 from .rules import ordered_rules
 import copy

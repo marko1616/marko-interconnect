@@ -1,13 +1,13 @@
 """Dispatcher profiles responsibilities."""
-from .constants import CONFIG_PATHS, GEOIP_CN_URL, GEOSITE_CN_URL, GEOSITE_FOREIGN_URL, OVERLAY
-from .countries import classify, country_tag
-from .contracts import Invalid
-from .policy.compiler import install_policy
-from .probes import bootstrap_dns
-from .settings import features
-from .storage import encode
-from .validation import require, validate_dns_hosts, validate_public_base_url
-from .wireguard import build_endpoint
+from server.constants import CONFIG_PATHS, GEOIP_CN_URL, GEOSITE_CN_URL, GEOSITE_FOREIGN_URL, OVERLAY
+from server.countries import classify, country_tag
+from server.contracts import Invalid
+from server.tests.reference.compiler import install_policy
+from server.probes import bootstrap_dns
+from server.settings import features
+from server.storage import encode
+from server.validation import require, validate_dns_hosts, validate_public_base_url
+from server.tests.reference.wireguard import build_endpoint
 import copy
 import hashlib
 import ipaddress

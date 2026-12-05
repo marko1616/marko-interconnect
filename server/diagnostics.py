@@ -2,7 +2,8 @@
 from .constants import LOG, SETTINGS_PATH
 from .contracts import Invalid
 from .nodes import node_log_tag
-from .settings import load_settings
+from .settings import load_model
+from .configuration import source_settings, resolve
 from .subscriptions import subscription_sources
 from .transport import fetch
 import json
@@ -23,7 +24,8 @@ def diagnose_report(settings_path=None, fetcher=None):
     lines.append(json.dumps({k: ('set' if os.environ.get(k) else 'unset') for k in proxy_keys}))
     lines.append('--- live subscription fetch (uses this container network) ---')
     try:
-        s = load_settings(settings_path or SETTINGS_PATH)['shared']
+        model = load_model(settings_path or SETTINGS_PATH)
+        s = source_settings(resolve(model.document(),model.credentials()))
     except Exception as exc:
         lines.append('settings unusable: ' + type(exc).__name__ + ': ' +
                      (str(exc) if isinstance(exc, Invalid) else 'load_failed'))

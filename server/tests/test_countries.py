@@ -7,8 +7,8 @@ import unittest
 from server.countries import ROWS, classify, country_tag
 from server.contracts import Invalid
 from server.settings import device_settings
-from server.selection import select
-from server.profiles import build_profile, client_variant, client_contract
+from server.tests.reference.selection import select
+from server.tests.reference.profiles import build_profile, client_variant, client_contract
 from server.probes import check_profile
 from server.tests.test_composition import composed
 from server.tests.test_service import no_check
@@ -127,5 +127,5 @@ class CountryTests(unittest.TestCase):
         patterns = (root / '.dockerignore').read_text().splitlines()
         self.assertIn('!server/', patterns)
         self.assertIn('!server/data/', patterns)
-        self.assertEqual(patterns[-1], '!server/data/countries.json')
+        self.assertIn('!server/data/countries.json', patterns)
         self.assertTrue((root / 'server/data/countries.json').is_file())

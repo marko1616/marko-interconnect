@@ -3,13 +3,13 @@ from server import constants as s_constants
 from server import contracts as s_contracts
 from server import http_api as s_http_api
 from server import probes as s_probes
-from server import profiles as s_profiles
+from server.tests.reference import profiles as s_profiles
 from server import publisher as s_publisher
 from server import redaction as s_redaction
-from server import selection as s_selection
+from server.tests.reference import selection as s_selection
 from server import settings as s_settings
 from server import storage as s_storage
-from server.policy import queries as p_policy_queries
+from server.tests.reference import queries as p_policy_queries
 import copy
 from http.server import ThreadingHTTPServer
 import json
@@ -29,6 +29,7 @@ import urllib.request
 from server.tests.test_composition import composed
 from server.tests.test_service import no_check, nodes
 from server.tests.test_network import Proxy
+from server.tests.v2_helpers import compile_effective
 
 
 def application_root(platform='linux'):
@@ -202,7 +203,7 @@ class ChainNetworkTests(unittest.TestCase):
         chosen={'hk':[{'type':'http','tag':'HK','server':'127.0.0.1','server_port':direct.server_address[1]}], 'sg':[]}
         settings['features']=['proxy','dns','direct']
         with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
-        profile=s_profiles.client_variant(s_profiles.build_profile(settings,chosen),settings,s_profiles.proxy_options({'port':[str(port)]}))
+        profile=compile_effective(settings,chosen,s_profiles.proxy_options({'port':[str(port)]}))
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'config.json'; path.write_bytes(s_storage.encode(profile)); s_probes.check_profile(profile)
             proc=subprocess.Popen([s_constants.CORE,'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)

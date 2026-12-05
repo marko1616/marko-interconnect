@@ -3,8 +3,6 @@ from .constants import LOG, RENAME_TOKEN
 from .contracts import Invalid
 from .validation import require
 import copy
-import hashlib
-import json
 import re
 import urllib.request
 
@@ -109,13 +107,8 @@ def rename_node(name, rules, counters):
     return name, ''
 
 
-def node_identity(node):
-    payload = {k: v for k, v in node.items() if k != 'tag'}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
 def collect_subscriptions(s, fetcher, converter, loader=None):
-    nodes, metadata, reports, seen, tags = [], {}, [], set(), set()
+    nodes, metadata, reports, tags = [], {}, [], set()
     for index, source in enumerate(subscription_sources(s), 1):
         stage = 'fetch'
         try:
@@ -134,10 +127,6 @@ def collect_subscriptions(s, fetcher, converter, loader=None):
         for raw in converted:
             node = copy.deepcopy(raw)
             original = node['tag']
-            identity = (node_identity(node), original)
-            if identity in seen:
-                continue
-            seen.add(identity)
             tag, suffix = original, 1
             while tag in tags:
                 suffix += 1
@@ -155,7 +144,7 @@ def collect_subscriptions(s, fetcher, converter, loader=None):
             # Manual names use the CURRENT shared rule even when the feed is cached.
             metadata[node['tag']] = {'original': raw['tag']}
         nodes = merged
-    require(nodes or s.get('own_hy2') is not None, 'all_subscriptions_failed')
+    require(nodes or s.get('allow_empty',False) or s.get('own_hy2') is not None, 'all_subscriptions_failed')
     return nodes, metadata, reports
 
 

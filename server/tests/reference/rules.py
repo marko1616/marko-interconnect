@@ -1,5 +1,5 @@
 """Policy rules."""
-from .constants import MATCHERS
+from server.policy.constants import MATCHERS
 import copy
 
 

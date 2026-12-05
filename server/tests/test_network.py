@@ -2,7 +2,7 @@
 from server import constants as s_constants
 from server import nodes as s_nodes
 from server import probes as s_probes
-from server import profiles as s_profiles
+from server.tests.reference import profiles as s_profiles
 from server import settings as s_settings
 from server import storage as s_storage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

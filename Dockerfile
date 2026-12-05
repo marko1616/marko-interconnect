@@ -16,6 +16,9 @@ RUN test "$(dpkg --print-architecture)" = amd64 && \
     rm -rf /tmp/core.tgz /tmp/converter.tgz /tmp/sing-box-1.14.2-linux-amd64 /tmp/sing-box-sub && \
     sing-box version
 WORKDIR /app
+COPY requirements-server.txt /app/requirements-server.txt
+RUN python3 -m venv /opt/server-venv && /opt/server-venv/bin/python -m pip install --no-cache-dir -r requirements-server.txt
+ENV PATH="/opt/server-venv/bin:${PATH}"
 COPY server/ /app/server/
 EXPOSE 8787
 CMD ["python3", "-m", "server"]

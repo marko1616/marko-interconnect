@@ -220,3 +220,8 @@ unknown/conflicting nodes in `ukn`, fixed destination and application routes.
 New configurations no longer include `sg-business`. For existing configurations,
 [migrate its rules to every device](docs/migrate-sg-business.md) with
 `scripts/migrate_sg_business.py` (preview before APPLY; exact-byte backup).
+
+## Server configuration v2
+
+[Architecture, schema, four-device example, migration and recovery](docs/server-v2.md) · [Offline interface atlas](docs/server-v2.html).
+The bundle does not migrate or deploy private settings automatically. Use the project menu to preview and confirm migration, then Render → Build → Start.

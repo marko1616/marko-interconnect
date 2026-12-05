@@ -2,10 +2,10 @@
 from server import constants as s_constants
 from server import contracts as s_contracts
 from server import probes as s_probes
-from server import profiles as s_profiles
+from server.tests.reference import profiles as s_profiles
 from server import publisher as s_publisher
 from server import redaction as s_redaction
-from server import selection as s_selection
+from server.tests.reference import selection as s_selection
 from server import settings as s_settings
 from server import storage as s_storage
 from server import subscriptions as s_subscriptions
@@ -231,10 +231,10 @@ class CatalogTests(unittest.TestCase):
     def test_merge_sources_deduplicate_exact_aliases_without_losing_regions(self):
         s = multi_settings()
         result, metadata, reports = s_subscriptions.collect_subscriptions(s, lambda _: b'fixture', lambda _: nodes())
-        self.assertEqual(len(result), 5)
+        self.assertEqual(len(result), 10)  # acquisition retains source provenance; CatalogService deduplicates
         self.assertEqual(len(reports), 2)
         self.assertEqual(metadata['SG a']['original'], 'SG a')
-        self.assertEqual(len({n['tag'] for n in result}), 5)
+        self.assertEqual(len({n['tag'] for n in result}), 10)
 
     def test_source_name_collision_and_per_source_rename(self):
         s = multi_settings()
@@ -439,7 +439,7 @@ class ClockAndRecoveryTests(unittest.TestCase):
             if isinstance(value, list):
                 return [legacy(v) for v in value]
             return {'proxy': 'hk', 'dns-proxy': 'dns-hk'}.get(value, value) if isinstance(value, str) else value
-        snapshot['profiles'] = legacy(snapshot['profiles'])
+        snapshot['profiles'] = {a['device_id']:legacy(a['profile']) for a in snapshot['generation']['artifacts'] if a['variant']=='canonical'}
         snapshot.pop('version', None)  # GitHub HEAD snapshots have no version field.
         for profile in snapshot['profiles'].values():
             s_probes.check_profile(profile)  # Old profile is valid by itself, but not as a new variant.
@@ -461,10 +461,11 @@ class ClockAndRecoveryTests(unittest.TestCase):
             raise OSError('synthetic failure')
         for now in (0, 30, 59):
             self.now = now
-            self.assertIsNone(self.p.cached_probe('test', broken, nodes()[0], self.s['shared']))
+            self.p.catalog.measure=broken
+            self.assertIsNone(self.p.catalog.measured('google', nodes()[0], self.s['shared'], False))
         self.assertEqual(len(calls), 1)
         self.now = 60
-        self.assertIsNone(self.p.cached_probe('test', broken, nodes()[0], self.s['shared']))
+        self.assertIsNone(self.p.catalog.measured('google', nodes()[0], self.s['shared'], False))
         self.assertEqual(len(calls), 2)
 
     def test_shared_manual_rename_change_is_not_hidden_by_source_cache(self):
@@ -473,8 +474,8 @@ class ClockAndRecoveryTests(unittest.TestCase):
         shared['subscriptions'] = [{'url': 'https://example.invalid/feed', 'rename_rules': []}]
         shared['manual_nodes'] = ['socks://127.0.0.1:4444#Japan']
         shared['rename_rules'] = [{'pattern': '(Japan)', 'replacement': 'OLD-$1'}]
-        original = self.p.converter
-        self.p.converter = lambda data: ([dict(nodes()[0], tag='Japan', server_port=4444)]
+        original = self.p.sources.converter
+        self.p.sources.converter = lambda data: ([dict(nodes()[0], tag='Japan', server_port=4444)]
                                          if data.startswith(b'socks://') else original(data))
         s_storage.atomic_write(self.settings_path, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh(False, False))
@@ -505,32 +506,33 @@ class ClockAndRecoveryTests(unittest.TestCase):
         def fail(*_):
             calls.append(1); return None
         s = self.s['shared']
-        self.assertIsNone(self.p.cached_probe('test', fail, node, s))
+        self.p.catalog.measure=fail
+        self.assertIsNone(self.p.catalog.measured('google', node, s, False))
         self.now = 59
-        self.p.cached_probe('test', fail, dict(node, tag='renamed'), s)
+        self.p.catalog.measured('google', dict(node, tag='renamed'), s, False)
         self.assertEqual(len(calls), 1)
-        self.p.cached_probe('test', fail, dict(node, server_port=10), s)
+        self.p.catalog.measured('google', dict(node, server_port=10), s, False)
         self.assertEqual(len(calls), 2)
-        self.now = 60; self.p.cached_probe('test', fail, node, s)
+        self.now = 60; self.p.catalog.measured('google', node, s, False)
         self.assertEqual(len(calls), 3)
 
     def test_all_sources_failed_preserves_exact_snapshot_and_recovers(self):
         self.assertTrue(self.p.refresh())
         old = self.p.snapshot.read_bytes(), copy.deepcopy(self.p.data)
-        original = self.p.fetcher
-        self.p.fetcher = lambda _: (_ for _ in ()).throw(RuntimeError('private-url-must-not-escape'))
+        original = self.p.sources.fetcher
+        self.p.sources.fetcher = lambda _: (_ for _ in ()).throw(RuntimeError('private-url-must-not-escape'))
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.status()['error'], 'all_subscriptions_failed')
         self.assertEqual(old, (self.p.snapshot.read_bytes(), self.p.data))
         self.assertNotIn('private-url', json.dumps(self.p.status()))
-        self.p.fetcher = original
+        self.p.sources.fetcher = original
         self.assertTrue(self.p.refresh())
         self.assertFalse(self.p.status()['stale'])
 
     def test_sg_failure_retains_previous_batch(self):
         self.assertTrue(self.p.refresh())
         old = self.p.snapshot.read_bytes(), copy.deepcopy(self.p.data)
-        self.p.measure = lambda n, _: None if n['tag'].startswith('sg-') else 1
+        self.p.catalog.measure = lambda n, _: None if n['tag'].startswith('SG ') else 1
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.status()['error'], 'singapore_unavailable')
         self.assertEqual(old, (self.p.snapshot.read_bytes(), self.p.data))

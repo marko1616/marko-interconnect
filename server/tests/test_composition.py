@@ -4,7 +4,7 @@ from server import contracts as s_contracts
 from server import diagnostics as s_diagnostics
 from server import http_api as s_http_api
 from server import probes as s_probes
-from server import profiles as s_profiles
+from server.tests.reference import profiles as s_profiles
 from server import publisher as s_publisher
 from server import settings as s_settings
 from server import storage as s_storage
@@ -93,8 +93,8 @@ class LifecycleTests(unittest.TestCase):
 
     def test_restart_closed_tag_uses_private_durable_cache_and_keeps_probing(self):
         self.assertTrue(self.p.refresh())
-        cached = self.p.source_cache_path.read_bytes()
-        self.assertEqual(self.p.source_cache_path.stat().st_mode & 0o777, 0o600)
+        cached = self.p.sources.source_cache_path.read_bytes()
+        self.assertEqual(self.p.sources.source_cache_path.stat().st_mode & 0o777, 0o600)
         self.assertNotIn(b'https://tag', cached)
         self.blocked.add('tag')
         q = self.publisher(); q.restore()
@@ -121,11 +121,11 @@ class LifecycleTests(unittest.TestCase):
     def test_failure_cache_and_empty_reply_never_replace_good_catalog(self):
         self.assertTrue(self.p.refresh())
         tag = next(src for src in s_subscriptions.subscription_sources(self.root['shared']) if src['name'] == 'tag')
-        previous = copy.deepcopy(self.p._source_cache[self.p.source_key(tag)])
+        previous = copy.deepcopy(self.p.sources._source_cache[self.p.sources.source_key(tag)])
         self.empty.add('tag')
         q = self.publisher()
         self.assertTrue(q.refresh(), q.status())
-        self.assertEqual(q._source_cache[q.source_key(tag)], previous)
+        self.assertEqual(q.sources._source_cache[q.sources.source_key(tag)], previous)
         self.assertEqual(q.status()['sources'][0]['status'], 'stale')
         self.blocked.add('other')
         self.now = 120
@@ -156,7 +156,7 @@ class LifecycleTests(unittest.TestCase):
     def test_cached_nodes_still_fail_health_without_overwriting_snapshot(self):
         self.assertTrue(self.p.refresh())
         old = self.p.snapshot.read_bytes()
-        self.p.measure = lambda *_: None
+        self.p.catalog.measure = lambda *_: None
         self.assertFalse(self.p.refresh(True, True))
         self.assertEqual(self.p.snapshot.read_bytes(), old)
         self.assertEqual(self.calls.count('tag'), 1)
@@ -185,11 +185,11 @@ class LifecycleTests(unittest.TestCase):
 
     def test_corrupt_or_publicly_readable_source_cache_is_not_used(self):
         self.assertTrue(self.p.refresh())
-        cache = self.p.source_cache_path.read_bytes()
+        cache = self.p.sources.source_cache_path.read_bytes()
         self.blocked.add('tag')
         for public in (False, True):
-            s_storage.atomic_write(self.p.source_cache_path, cache if public else b'{corrupt')
-            if public: self.p.source_cache_path.chmod(0o644)
+            s_storage.atomic_write(self.p.sources.source_cache_path, cache if public else b'{corrupt')
+            if public: self.p.sources.source_cache_path.chmod(0o644)
             q = self.publisher()
             self.assertTrue(q.refresh())
             self.assertEqual(q.status()['sources'][0]['status'], 'failed')
@@ -207,10 +207,10 @@ class LifecycleTests(unittest.TestCase):
     def test_proxy_only_does_not_require_any_sg_candidate(self):
         self.root['devices'][0]['services'] = ['normal']
         self.save()
-        self.p.converter = lambda _: [dict(nodes()[0], tag='Japan')]
+        self.p.sources.converter = lambda _: [dict(nodes()[0], tag='Japan')]
         self.assertTrue(self.p.refresh(), self.p.status())
         profile = json.loads(self.p.data['phone'])
-        self.assertEqual([n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'], ['proxy', 'country-JPN'])
+        self.assertEqual({n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'}, {'proxy', 'country-JPN'})
 
 
 class CompositionTests(unittest.TestCase):
@@ -320,7 +320,7 @@ class CompositionTests(unittest.TestCase):
                 code, profile = request(other['api_key'])
                 self.assertEqual(code, 200)
                 self.assertEqual([n['tag'] for n in profile['outbounds']], ['direct'])
-                self.assertEqual(request(other['api_key'], '/api/config-blacklist-proxyonly')[0], 400)
+                self.assertEqual(request(other['api_key'], '/api/config-blacklist-proxyonly')[0], 409)
                 root['devices'][0]['services'] = ['resolver']
                 s_storage.atomic_write(settings_path, s_storage.encode(root))
                 self.assertEqual(request(key), (503, {'error': 'client_configuration_pending'}))

@@ -1,0 +1,499 @@
+{
+  "schema_version": 2,
+  "server": {},
+  "secrets_file": "secrets.example.json",
+  "catalog": {
+    "subscriptions": {
+      "tag": {
+        "url": {
+          "ref": "secret-0001"
+        },
+        "fetch": {
+          "method": "curl",
+          "user_agent": ""
+        },
+        "update": {
+          "policy": "startup"
+        },
+        "rename_rules": []
+      },
+      "other": {
+        "url": {
+          "ref": "secret-0002"
+        },
+        "fetch": {
+          "method": "curl",
+          "user_agent": ""
+        },
+        "update": {
+          "policy": "poll",
+          "interval_seconds": 120
+        },
+        "rename_rules": []
+      }
+    },
+    "static_nodes": {},
+    "health": {
+      "interval_seconds": 60,
+      "timeout_seconds": 10,
+      "workers": 4,
+      "max_candidates": 1000
+    },
+    "manual_nodes": [],
+    "rename_rules": [],
+    "ambiguity_patterns": [
+      "(?i)(\u9999\u6e2f|Hong.?Kong|\\bHK\\b|\ud83c\udded\ud83c\uddf0)",
+      "(?i)(\u65b0\u52a0\u5761|Singapore|\\bSG\\b|\ud83c\uddf8\ud83c\uddec)"
+    ]
+  },
+  "targets": {
+    "selectors": {
+      "proxy": {
+        "members": {
+          "healthy_only": true
+        },
+        "initial_preference": [
+          {
+            "country": "HK",
+            "origin": "subscription"
+          },
+          {
+            "any": true
+          }
+        ],
+        "include_country_groups": true
+      }
+    },
+    "countries": {
+      "enabled": true,
+      "label_format": "alpha3"
+    },
+    "chains": {}
+  },
+  "dns": {
+    "bootstrap": {
+      "server": "223.5.5.5",
+      "path": "/dns-query"
+    },
+    "upstream": {
+      "server": "1.1.1.1",
+      "path": "/dns-query"
+    },
+    "follow_route": true,
+    "hosts": {}
+  },
+  "routing": {
+    "rule_sets": {
+      "direct-v1": {
+        "type": "builtin",
+        "name": "direct-v1"
+      },
+      "geoip-cn": {
+        "type": "builtin",
+        "name": "geoip-cn",
+        "download_via": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "geosite-cn": {
+        "type": "builtin",
+        "name": "geosite-cn",
+        "download_via": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "geoip-foreign": {
+        "type": "builtin",
+        "name": "geoip-foreign",
+        "download_via": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "geosite-foreign": {
+        "type": "builtin",
+        "name": "geosite-foreign",
+        "download_via": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      }
+    },
+    "rules": {
+      "destination": {
+        "match": {
+          "any": [
+            {
+              "domain": [
+                "fixed.example.invalid"
+              ]
+            }
+          ]
+        },
+        "route": {
+          "kind": "country",
+          "code": "SG"
+        },
+        "strength": "normal"
+      },
+      "direct": {
+        "match": {
+          "any": [
+            {
+              "rule_set": "direct-v1"
+            }
+          ]
+        },
+        "route": {
+          "kind": "direct"
+        },
+        "strength": "normal",
+        "dns": "bootstrap"
+      },
+      "domestic": {
+        "match": {
+          "any": [
+            {
+              "rule_set": "geoip-cn"
+            },
+            {
+              "rule_set": "geosite-cn"
+            }
+          ]
+        },
+        "route": {
+          "kind": "direct"
+        },
+        "strength": "normal",
+        "dns": "bootstrap"
+      },
+      "foreign": {
+        "match": {
+          "any": [
+            {
+              "rule_set": "geoip-foreign"
+            },
+            {
+              "rule_set": "geosite-foreign"
+            }
+          ]
+        },
+        "route": {
+          "kind": "selector",
+          "name": "proxy"
+        },
+        "strength": "normal"
+      },
+      "network": {
+        "match": {
+          "any": [
+            {
+              "network_routes": "overlay"
+            }
+          ]
+        },
+        "route": {
+          "kind": "network",
+          "name": "overlay"
+        },
+        "strength": "normal"
+      }
+    },
+    "policies": {
+      "global": {
+        "rules": [
+          "destination",
+          "direct"
+        ],
+        "final": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "blacklist": {
+        "rules": [
+          "destination",
+          "direct",
+          "domestic"
+        ],
+        "final": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "whitelist": {
+        "rules": [
+          "destination",
+          "direct",
+          "domestic",
+          "foreign"
+        ],
+        "final": {
+          "kind": "direct"
+        }
+      },
+      "global-overlay": {
+        "rules": [
+          "destination",
+          "network",
+          "direct"
+        ],
+        "final": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "blacklist-overlay": {
+        "rules": [
+          "destination",
+          "network",
+          "direct",
+          "domestic"
+        ],
+        "final": {
+          "kind": "selector",
+          "name": "proxy"
+        }
+      },
+      "whitelist-overlay": {
+        "rules": [
+          "destination",
+          "network",
+          "direct",
+          "domestic",
+          "foreign"
+        ],
+        "final": {
+          "kind": "direct"
+        }
+      }
+    }
+  },
+  "networks": {
+    "overlay": {
+      "type": "wireguard",
+      "routes": [
+        "10.77.0.0/24"
+      ],
+      "peer": {
+        "public_key": {
+          "ref": "secret-0005"
+        },
+        "endpoint": "wg.example.invalid",
+        "port": 51820,
+        "strategy": "ipv6_only"
+      },
+      "mtu": 1280
+    }
+  },
+  "devices": {
+    "device-0": {
+      "api_key": {
+        "ref": "secret-0003"
+      },
+      "platform": "unspecified",
+      "ingress": "mixed",
+      "attachments": {},
+      "dns_enabled": true,
+      "dns_hosts": {},
+      "variants": {
+        "blacklist-proxyonly": {
+          "policy": "blacklist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "global-proxyonly": {
+          "policy": "global",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "whitelist-proxyonly": {
+          "policy": "whitelist",
+          "ingress": "mixed",
+          "attachments": []
+        }
+      },
+      "policy": "global"
+    },
+    "device-1": {
+      "api_key": {
+        "ref": "secret-0004"
+      },
+      "platform": "windows",
+      "ingress": "both",
+      "attachments": {
+        "overlay": {
+          "address": "10.77.0.2/32",
+          "private_key": {
+            "ref": "secret-0006"
+          },
+          "interface": {
+            "mode": "system",
+            "name": "wg0"
+          }
+        }
+      },
+      "dns_enabled": true,
+      "dns_hosts": {},
+      "variants": {
+        "blacklist-proxyonly": {
+          "policy": "blacklist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "blacklist-full": {
+          "policy": "blacklist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "global-proxyonly": {
+          "policy": "global",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "global-full": {
+          "policy": "global-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "whitelist-proxyonly": {
+          "policy": "whitelist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "whitelist-full": {
+          "policy": "whitelist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        }
+      },
+      "policy": "global-overlay"
+    },
+    "device-2": {
+      "api_key": {
+        "ref": "secret-0007"
+      },
+      "platform": "unspecified",
+      "ingress": "both",
+      "attachments": {
+        "overlay": {
+          "address": "10.77.0.3/32",
+          "private_key": {
+            "ref": "secret-0008"
+          },
+          "interface": {
+            "mode": "userspace"
+          }
+        }
+      },
+      "dns_enabled": true,
+      "dns_hosts": {},
+      "variants": {
+        "blacklist-proxyonly": {
+          "policy": "blacklist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "blacklist-full": {
+          "policy": "blacklist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "global-proxyonly": {
+          "policy": "global",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "global-full": {
+          "policy": "global-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "whitelist-proxyonly": {
+          "policy": "whitelist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "whitelist-full": {
+          "policy": "whitelist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        }
+      },
+      "policy": "global-overlay"
+    },
+    "device-3": {
+      "api_key": {
+        "ref": "secret-0009"
+      },
+      "platform": "unspecified",
+      "ingress": "both",
+      "attachments": {
+        "overlay": {
+          "address": "10.77.0.4/32",
+          "private_key": {
+            "ref": "secret-0010"
+          },
+          "interface": {
+            "mode": "userspace"
+          }
+        }
+      },
+      "dns_enabled": true,
+      "dns_hosts": {},
+      "variants": {
+        "blacklist-proxyonly": {
+          "policy": "blacklist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "blacklist-full": {
+          "policy": "blacklist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "global-proxyonly": {
+          "policy": "global",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "global-full": {
+          "policy": "global-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        },
+        "whitelist-proxyonly": {
+          "policy": "whitelist",
+          "ingress": "mixed",
+          "attachments": []
+        },
+        "whitelist-full": {
+          "policy": "whitelist-overlay",
+          "ingress": "both",
+          "attachments": [
+            "overlay"
+          ]
+        }
+      },
+      "policy": "global-overlay"
+    }
+  }
+}

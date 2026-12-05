@@ -1,4 +1,5 @@
 """Project ui responsibilities."""
+
 import os
 import subprocess
 import sys
@@ -7,24 +8,42 @@ from .client_build import build_clients
 from .paths import ROOT
 from .docker import DEPLOY_ACTIONS, deploy
 from .settings import initialize, render
+from .migration import migrate_v2
 from .messages import explain
 
 
 MENU = [
-    ("Initialize private settings template", "init",
-     "Create private-config/settings.json from the placeholder template? An existing file is never overwritten."),
-    ("Render private runtime settings", "render",
-     "Validate the private settings and refresh runtime/? No container is started."),
+    (
+        "Preview/migrate private settings to v2",
+        "migrate-v2",
+        "Preview the v2 migration? No deployment or container changes will be made.",
+    ),
+    (
+        "Initialize private settings template",
+        "init",
+        "Create private-config/settings.json from the placeholder template? An existing file is never overwritten.",
+    ),
+    (
+        "Render private runtime settings",
+        "render",
+        "Validate the private settings and refresh runtime/? No container is started.",
+    ),
     ("Build service image", "build", "Build the pinned image now?"),
     ("Start service", "up", "Start the Compose service now?"),
     ("Stop service", "down", "Stop and remove the Compose service now?"),
     ("Show service logs", "logs", "Show the last 100 log lines?"),
     ("Follow service logs", "logs-follow", "Stream logs until you press Ctrl+C?"),
     ("Show service status", "status", "Show Compose service status?"),
-    ("Show last refresh error detail", "diagnose",
-     "Print the container's recorded tool-failure detail? It can contain node names and endpoints."),
-    ("Build Linux and Windows Rust clients", "build-clients",
-     "Build client binaries locally? This does not start or deploy any service."),
+    (
+        "Show last refresh error detail",
+        "diagnose",
+        "Print the container's recorded tool-failure detail? It can contain node names and endpoints.",
+    ),
+    (
+        "Build Linux and Windows Rust clients",
+        "build-clients",
+        "Build client binaries locally? This does not start or deploy any service.",
+    ),
     ("Exit", None, None),
 ]
 
@@ -34,8 +53,10 @@ def menu():
         import questionary
         from rich.console import Console
     except ImportError:
-        print("The menu needs the optional dependencies in requirements-menu.txt "
-              "(install them in a virtual environment). Install requirements-menu.txt in a virtual environment.")
+        print(
+            "The menu needs the optional dependencies in requirements-menu.txt "
+            "(install them in a virtual environment). Install requirements-menu.txt in a virtual environment."
+        )
         return 1
     console = Console()
     while True:
@@ -48,25 +69,63 @@ def menu():
         if not questionary.confirm(prompt, default=True).ask():
             continue
         try:
-            if action in ("init", "render"):
+            if action == "migrate-v2":
+                migration_wizard(console, questionary)
+            elif action in ("init", "render"):
                 console.print(str(initialize() if action == "init" else render()))
-            elif action == 'build-clients':
-                platform = questionary.select("Target platform", choices=['all', 'linux', 'windows', 'native', 'Back']).ask()
-                if not platform or platform == 'Back':
+            elif action == "build-clients":
+                platform = questionary.select(
+                    "Target platform",
+                    choices=["all", "linux", "windows", "native", "Back"],
+                ).ask()
+                if not platform or platform == "Back":
                     continue
-                backend = questionary.select("Build backend", choices=['cargo', 'zig', 'cross', 'Back']).ask()
-                if not backend or backend == 'Back':
+                backend = questionary.select(
+                    "Build backend", choices=["cargo", "zig", "cross", "Back"]
+                ).ask()
+                if not backend or backend == "Back":
                     continue
-                install = backend != 'cross' and questionary.confirm("Install missing Rust target standard libraries with rustup?", default=True).ask()
+                install = (
+                    backend != "cross"
+                    and questionary.confirm(
+                        "Install missing Rust target standard libraries with rustup?",
+                        default=True,
+                    ).ask()
+                )
                 console.print(build_clients(ROOT, platform, backend, bool(install)))
             else:
                 deploy(action)  # Compose and the service print through inherited stdio.
         except FileExistsError:
-            console.print("[yellow]Private settings already exist; left untouched.[/yellow]")
+            console.print(
+                "[yellow]Private settings already exist; left untouched.[/yellow]"
+            )
         except Invalid as exc:
             console.print("[red]failed: " + explain(str(exc)) + "[/red]")
         except Exception:
-            console.print("[red]failed: operation_failed - check local files, JSON syntax and permissions[/red]")
+            console.print(
+                "[red]failed: operation_failed - check local files, JSON syntax and permissions[/red]"
+            )
+
+
+def migration_wizard(console, questionary, root=ROOT):
+    path = root / "private-config/settings.json"
+    report = migrate_v2(path)
+    console.print({k: v for k, v in report.items() if k != "digest"})
+    if not report["changed"]:
+        console.print("Already v2; nothing changed.")
+        return
+    console.print("Target: " + str(path), markup=False)
+    console.print(
+        "Stop other settings writers. Apply creates a private exact-byte backup and a separate secret file, then replaces settings atomically. No render/start is performed."
+    )
+    if not questionary.confirm("Apply this preview now?", default=False).ask():
+        console.print("Cancelled; no files changed.")
+        return
+    result = migrate_v2(path, apply=True, expected_digest=report["digest"])
+    console.print("Migrated. Backup: " + result["backup"], markup=False)
+    console.print(
+        "Next: review settings, then Render -> Build -> Start. To roll back, stop writers and restore the exact-byte backup; retained secret files are not deleted."
+    )
 
 
 def execute_action(action):
@@ -86,7 +145,10 @@ def execute_action(action):
         print("failed: private settings already exist; left untouched", file=sys.stderr)
         return 1
     except Exception:
-        print("failed: operation_failed - check local files, tools and permissions", file=sys.stderr)
+        print(
+            "failed: operation_failed - check local files, tools and permissions",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -97,10 +159,16 @@ def main():
         import typer
         from rich.console import Console
     except ImportError:
-        print("CLI dependencies are missing; use requirements-menu.txt in a virtual environment.", file=sys.stderr)
+        print(
+            "CLI dependencies are missing; use requirements-menu.txt in a virtual environment.",
+            file=sys.stderr,
+        )
         return 1
-    app = typer.Typer(help="marko-interconnect-dispatcher service and Rust client builds.",
-                      no_args_is_help=False, invoke_without_command=True)
+    app = typer.Typer(
+        help="marko-interconnect-dispatcher service and Rust client builds.",
+        no_args_is_help=False,
+        invoke_without_command=True,
+    )
 
     @app.callback()
     def entry(ctx: typer.Context):
@@ -110,23 +178,45 @@ def main():
     def command_for(action):
         def command():
             raise typer.Exit(execute_action(action))
+
         return command
 
-    for action in ('init', 'render', 'menu', *DEPLOY_ACTIONS):
+    for action in ("init", "render", "menu", *DEPLOY_ACTIONS):
         app.command(name=action)(command_for(action))
 
-    @app.command('build-clients')
-    def clients(platform: str = typer.Option('all', '--platform'),
-                backend: str = typer.Option('cargo', '--backend'),
-                install_targets: bool = typer.Option(False, '--install-targets')):
+    @app.command("migrate-v2")
+    def migrate():
+        """Preview counts, explicitly confirm, then migrate without deploying."""
+        import questionary
+
+        try:
+            migration_wizard(Console(), questionary)
+        except Invalid as exc:
+            Console(stderr=True).print("Migration stopped: " + str(exc), markup=False)
+            raise typer.Exit(1)
+        except (OSError, ValueError, KeyError, TypeError):
+            Console(stderr=True).print(
+                "Migration stopped: filesystem or encoding error. Retain any backup/secret recovery files; inspect settings before retrying."
+            )
+            raise typer.Exit(1)
+
+    @app.command("build-clients")
+    def clients(
+        platform: str = typer.Option("all", "--platform"),
+        backend: str = typer.Option("cargo", "--backend"),
+        install_targets: bool = typer.Option(False, "--install-targets"),
+    ):
         """Build Linux/Windows/native clients without private service settings."""
         try:
             Console().print(build_clients(ROOT, platform, backend, install_targets))
         except Invalid as exc:
-            Console(stderr=True).print('Build failed: ' + str(exc), markup=False)
+            Console(stderr=True).print("Build failed: " + str(exc), markup=False)
             raise typer.Exit(1)
         except (OSError, subprocess.CalledProcessError):
-            Console(stderr=True).print('Build failed: inspect Cargo/linker output; no artifact was published.')
+            Console(stderr=True).print(
+                "Build failed: inspect Cargo/linker output; no artifact was published."
+            )
             raise typer.Exit(1)
+
     app()
     return 0

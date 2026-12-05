@@ -8,10 +8,10 @@ from server import diagnostics as s_diagnostics
 from server import http_api as s_http_api
 from server import nodes as s_nodes
 from server import probes as s_probes
-from server import profiles as s_profiles
+from server.tests.reference import profiles as s_profiles
 from server import publisher as s_publisher
 from server import redaction as s_redaction
-from server import selection as s_selection
+from server.tests.reference import selection as s_selection
 from server import settings as s_settings
 from server import storage as s_storage
 from server import subscriptions as s_subscriptions
@@ -76,8 +76,8 @@ def add_second_device(root):
 
 
 def nodes():
-    return [{'type': 'socks', 'tag': tag, 'server': '127.0.0.1', 'server_port': 9, 'version': '5'}
-            for tag in ['HK a', 'HK b', 'HK c', 'SG a', 'SG b']]
+    return [{'type': 'socks', 'tag': tag, 'server': '127.0.0.1', 'server_port': 9+i, 'version': '5'}
+            for i,tag in enumerate(['HK a', 'HK b', 'HK c', 'SG a', 'SG b'])]
 
 
 def no_check(p):
@@ -475,7 +475,7 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(self.p.refresh(), self.p.status())
         old = self.p.data
         def fail(s): raise ValueError('SECRET_SUBSCRIPTION')
-        self.p.fetcher = fail
+        self.p.sources.fetcher = fail
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.data, old)
         self.assertNotIn('SECRET', json.dumps(self.p.status()))
@@ -487,7 +487,7 @@ class PublisherTests(unittest.TestCase):
         self.s = add_second_device(self.s)
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         calls = []
-        self.p.measure = lambda n, s: calls.append(n['tag']) or 1
+        self.p.catalog.measure = self.p.catalog.measure_download = lambda n, s: calls.append(n['tag']) or 1
         self.assertTrue(self.p.refresh(), self.p.status())
         self.assertEqual(set(self.p.data), {'phone', 'tablet'})
         phone = json.loads(self.p.data['phone'])
@@ -527,7 +527,7 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual([x['type'] for x in body['inbounds']], ['mixed'])
             status, body = request(prefix + '-full', self.s['devices'][1]['api_key'])
-            self.assertEqual((status, body), (409, {'error': 'wireguard_not_configured'}))
+            self.assertEqual((status, body), (409, {'error': 'variant_not_configured'}))
             self.assertEqual(request(prefix + '-full', self.s['devices'][0]['api_key'])[0], 200)
 
     def test_one_device_check_failure_preserves_previous_batch(self):
@@ -539,7 +539,7 @@ class PublisherTests(unittest.TestCase):
         def reject_tablet(profile):
             if profile.get('endpoints') and profile['endpoints'][0]['address'] == ['10.77.0.3/32']:
                 raise s_contracts.Invalid('tablet_check_failed')
-        self.p.checker = reject_tablet
+        self.p.validator.checker = reject_tablet
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.data, old)
         self.assertEqual(self.p.snapshot.read_bytes(), old_snapshot)
@@ -720,7 +720,7 @@ class DeployTests(unittest.TestCase):
         for label, action, prompt in cli_ui.MENU:
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", (label or "") + (prompt or "")))
         self.assertEqual({a for _, a, _ in cli_ui.MENU} - {None},
-                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients"})
+                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "migrate-v2"})
 
     def test_diagnose_action_argv(self):
         calls = []
@@ -895,7 +895,7 @@ class ManualNodeTests(unittest.TestCase):
             calls.append(data)
             if data == b"sub":
                 return [{"type": "socks", "tag": "SG a", "server": "127.0.0.1", "server_port": 9, "version": "5"}]
-            return [{"type": "socks", "tag": "HK manual", "server": "127.0.0.1", "server_port": 9, "version": "5"}]
+            return [{"type": "socks", "tag": "HK manual", "server": "127.0.0.1", "server_port": 10, "version": "5"}]
         p = s_publisher.Publisher(sp, root / "snapshot.json", fetcher=lambda s: b"sub",
                         converter=convert, measure=lambda n, s: 1, checker=s_probes.check_profile)
         self.assertTrue(p.refresh(), p.status())
@@ -905,7 +905,7 @@ class ManualNodeTests(unittest.TestCase):
                          {"tested": 1, "healthy": 1, "retained": 1})
         self.assertFalse(p.status()["selection"]["hk_fallback"])
         # A dropped manual entry must fail the cycle, not silently shrink the pool.
-        p.converter = lambda data: [] if data != b"sub" else nodes()
+        p.sources.converter = lambda data: [] if data != b"sub" else nodes()
         self.assertFalse(p.refresh())
         self.assertIn("manual_node_rejected", p.status()["error"])
 

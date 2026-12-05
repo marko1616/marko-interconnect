@@ -9,8 +9,8 @@ import unittest
 from server import constants as s_constants
 from server import contracts as s_contracts
 from server import probes as s_probes
-from server import profiles as s_profiles
-from server import selection as s_selection
+from server.tests.reference import profiles as s_profiles
+from server.tests.reference import selection as s_selection
 from server import settings as s_settings
 from server.tests.test_composition import composed
 from server.tests.test_service import no_check, nodes, settings

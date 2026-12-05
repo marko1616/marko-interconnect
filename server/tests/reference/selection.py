@@ -1,11 +1,13 @@
 """Dispatcher selection responsibilities."""
-from .countries import classify, reserved_tags
-from .constants import LOG
-from .nodes import node_endpoint, node_fingerprint, node_log_tag
-from .probes import bootstrap_dns, check_profile, probe, probe_cachefly
-from .settings import features
-from .subscriptions import rename_node
-from .validation import require
+from server.countries import classify, reserved_tags
+from server.constants import LOG
+from server.nodes import node_fingerprint, node_log_tag
+from server.redaction import scrub
+import json
+from server.probes import bootstrap_dns, check_profile, probe, probe_cachefly
+from server.settings import features
+from server.subscriptions import rename_node
+from server.validation import require
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import re
@@ -126,3 +128,8 @@ def select(nodes, s, measure=probe, checker=check_profile, measure_download=None
         kinds[kind or '未分类'] = kinds.get(kind or '未分类', 0) + 1
     return chosen, {'counts': counts, 'hk_fallback': fallback and own_healthy,
                     'own_hy2_healthy': own_healthy, 'display_types': kinds}
+
+def node_endpoint(node):
+    """One escaped, credential-free endpoint for local diagnostics."""
+    return json.dumps(scrub(str(node.get('server', ''))), ensure_ascii=True)
+

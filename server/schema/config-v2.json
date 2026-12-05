@@ -1,0 +1,2499 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "server": {
+      "type": "object",
+      "properties": {
+        "public_base_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "secrets_file": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "catalog": {
+      "type": "object",
+      "properties": {
+        "subscriptions": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Subscription"
+          },
+          "minProperties": 0,
+          "maxProperties": 32
+        },
+        "static_nodes": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/StaticNode"
+          },
+          "minProperties": 0,
+          "maxProperties": 200
+        },
+        "health": {
+          "type": "object",
+          "properties": {
+            "interval_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 86400
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 30
+            },
+            "workers": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
+            },
+            "max_candidates": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 5000
+            }
+          },
+          "required": [
+            "interval_seconds",
+            "timeout_seconds",
+            "workers",
+            "max_candidates"
+          ],
+          "additionalProperties": false
+        },
+        "manual_nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecretRef"
+          }
+        },
+        "rename_rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rename"
+          }
+        },
+        "ambiguity_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        }
+      },
+      "required": [
+        "subscriptions",
+        "static_nodes",
+        "health"
+      ],
+      "additionalProperties": false
+    },
+    "targets": {
+      "type": "object",
+      "properties": {
+        "selectors": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Selector"
+          },
+          "minProperties": 0,
+          "maxProperties": 64
+        },
+        "countries": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "const": true
+            },
+            "label_format": {
+              "type": "string",
+              "enum": [
+                "alpha2",
+                "alpha3",
+                "numeric"
+              ]
+            }
+          },
+          "required": [
+            "enabled",
+            "label_format"
+          ],
+          "additionalProperties": false
+        },
+        "chains": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Chain"
+          },
+          "minProperties": 0,
+          "maxProperties": 32
+        }
+      },
+      "required": [
+        "selectors",
+        "countries",
+        "chains"
+      ],
+      "additionalProperties": false
+    },
+    "dns": {
+      "type": "object",
+      "properties": {
+        "bootstrap": {
+          "$ref": "#/$defs/Doh"
+        },
+        "upstream": {
+          "$ref": "#/$defs/Doh"
+        },
+        "follow_route": {
+          "const": true
+        },
+        "hosts": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Domain"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Address"
+            },
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true
+          }
+        }
+      },
+      "required": [
+        "bootstrap",
+        "upstream",
+        "follow_route",
+        "hosts"
+      ],
+      "additionalProperties": false
+    },
+    "routing": {
+      "type": "object",
+      "properties": {
+        "rule_sets": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/RuleSet"
+          },
+          "minProperties": 0,
+          "maxProperties": 128
+        },
+        "rules": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Rule"
+          },
+          "minProperties": 0,
+          "maxProperties": 1024
+        },
+        "policies": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Policy"
+          },
+          "minProperties": 1,
+          "maxProperties": 64
+        }
+      },
+      "required": [
+        "rule_sets",
+        "rules",
+        "policies"
+      ],
+      "additionalProperties": false
+    },
+    "networks": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/Network"
+      },
+      "minProperties": 0,
+      "maxProperties": 16
+    },
+    "devices": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/Device"
+      },
+      "minProperties": 1,
+      "maxProperties": 64
+    }
+  },
+  "required": [
+    "schema_version",
+    "server",
+    "secrets_file",
+    "catalog",
+    "targets",
+    "dns",
+    "routing",
+    "networks",
+    "devices"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.example.invalid/dispatcher/config-v2.schema.json",
+  "title": "Dispatcher config v2",
+  "$defs": {
+    "Name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "SecretRef": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "additionalProperties": false,
+      "description": "Only a name in the private secret file; no credential is embedded here."
+    },
+    "CountryInput": {
+      "type": "string",
+      "enum": [
+        "004",
+        "008",
+        "010",
+        "012",
+        "016",
+        "020",
+        "024",
+        "028",
+        "031",
+        "032",
+        "036",
+        "040",
+        "044",
+        "048",
+        "050",
+        "051",
+        "052",
+        "056",
+        "060",
+        "064",
+        "068",
+        "070",
+        "072",
+        "074",
+        "076",
+        "084",
+        "086",
+        "090",
+        "092",
+        "096",
+        "100",
+        "104",
+        "108",
+        "112",
+        "116",
+        "120",
+        "124",
+        "132",
+        "136",
+        "140",
+        "144",
+        "148",
+        "152",
+        "156",
+        "158",
+        "162",
+        "166",
+        "170",
+        "174",
+        "175",
+        "178",
+        "180",
+        "184",
+        "188",
+        "191",
+        "192",
+        "196",
+        "203",
+        "204",
+        "208",
+        "212",
+        "214",
+        "218",
+        "222",
+        "226",
+        "231",
+        "232",
+        "233",
+        "234",
+        "238",
+        "239",
+        "242",
+        "246",
+        "248",
+        "250",
+        "254",
+        "258",
+        "260",
+        "262",
+        "266",
+        "268",
+        "270",
+        "275",
+        "276",
+        "288",
+        "292",
+        "296",
+        "300",
+        "304",
+        "308",
+        "312",
+        "316",
+        "320",
+        "324",
+        "328",
+        "332",
+        "334",
+        "336",
+        "340",
+        "344",
+        "348",
+        "352",
+        "356",
+        "360",
+        "364",
+        "368",
+        "372",
+        "376",
+        "380",
+        "384",
+        "388",
+        "392",
+        "398",
+        "400",
+        "404",
+        "408",
+        "410",
+        "414",
+        "417",
+        "418",
+        "422",
+        "426",
+        "428",
+        "430",
+        "434",
+        "438",
+        "440",
+        "442",
+        "446",
+        "450",
+        "454",
+        "458",
+        "462",
+        "466",
+        "470",
+        "474",
+        "478",
+        "480",
+        "484",
+        "492",
+        "496",
+        "498",
+        "499",
+        "500",
+        "504",
+        "508",
+        "512",
+        "516",
+        "520",
+        "524",
+        "528",
+        "531",
+        "533",
+        "534",
+        "535",
+        "540",
+        "548",
+        "554",
+        "558",
+        "562",
+        "566",
+        "570",
+        "574",
+        "578",
+        "580",
+        "581",
+        "583",
+        "584",
+        "585",
+        "586",
+        "591",
+        "598",
+        "600",
+        "604",
+        "608",
+        "612",
+        "616",
+        "620",
+        "624",
+        "626",
+        "630",
+        "634",
+        "638",
+        "642",
+        "643",
+        "646",
+        "652",
+        "654",
+        "659",
+        "660",
+        "662",
+        "663",
+        "666",
+        "670",
+        "674",
+        "678",
+        "682",
+        "686",
+        "688",
+        "690",
+        "694",
+        "702",
+        "703",
+        "704",
+        "705",
+        "706",
+        "710",
+        "716",
+        "724",
+        "728",
+        "729",
+        "732",
+        "740",
+        "744",
+        "748",
+        "752",
+        "756",
+        "760",
+        "762",
+        "764",
+        "768",
+        "772",
+        "776",
+        "780",
+        "784",
+        "788",
+        "792",
+        "795",
+        "796",
+        "798",
+        "800",
+        "804",
+        "807",
+        "818",
+        "826",
+        "831",
+        "832",
+        "833",
+        "834",
+        "840",
+        "850",
+        "854",
+        "858",
+        "860",
+        "862",
+        "876",
+        "882",
+        "887",
+        "894",
+        "ABW",
+        "AD",
+        "AE",
+        "AF",
+        "AFG",
+        "AG",
+        "AGO",
+        "AI",
+        "AIA",
+        "AL",
+        "ALA",
+        "ALB",
+        "AM",
+        "AND",
+        "AO",
+        "AQ",
+        "AR",
+        "ARE",
+        "ARG",
+        "ARM",
+        "AS",
+        "ASM",
+        "AT",
+        "ATA",
+        "ATF",
+        "ATG",
+        "AU",
+        "AUS",
+        "AUT",
+        "AW",
+        "AX",
+        "AZ",
+        "AZE",
+        "BA",
+        "BB",
+        "BD",
+        "BDI",
+        "BE",
+        "BEL",
+        "BEN",
+        "BES",
+        "BF",
+        "BFA",
+        "BG",
+        "BGD",
+        "BGR",
+        "BH",
+        "BHR",
+        "BHS",
+        "BI",
+        "BIH",
+        "BJ",
+        "BL",
+        "BLM",
+        "BLR",
+        "BLZ",
+        "BM",
+        "BMU",
+        "BN",
+        "BO",
+        "BOL",
+        "BQ",
+        "BR",
+        "BRA",
+        "BRB",
+        "BRN",
+        "BS",
+        "BT",
+        "BTN",
+        "BV",
+        "BVT",
+        "BW",
+        "BWA",
+        "BY",
+        "BZ",
+        "CA",
+        "CAF",
+        "CAN",
+        "CC",
+        "CCK",
+        "CD",
+        "CF",
+        "CG",
+        "CH",
+        "CHE",
+        "CHL",
+        "CHN",
+        "CI",
+        "CIV",
+        "CK",
+        "CL",
+        "CM",
+        "CMR",
+        "CN",
+        "CO",
+        "COD",
+        "COG",
+        "COK",
+        "COL",
+        "COM",
+        "CPV",
+        "CR",
+        "CRI",
+        "CU",
+        "CUB",
+        "CUW",
+        "CV",
+        "CW",
+        "CX",
+        "CXR",
+        "CY",
+        "CYM",
+        "CYP",
+        "CZ",
+        "CZE",
+        "DE",
+        "DEU",
+        "DJ",
+        "DJI",
+        "DK",
+        "DM",
+        "DMA",
+        "DNK",
+        "DO",
+        "DOM",
+        "DZ",
+        "DZA",
+        "EC",
+        "ECU",
+        "EE",
+        "EG",
+        "EGY",
+        "EH",
+        "ER",
+        "ERI",
+        "ES",
+        "ESH",
+        "ESP",
+        "EST",
+        "ET",
+        "ETH",
+        "FI",
+        "FIN",
+        "FJ",
+        "FJI",
+        "FK",
+        "FLK",
+        "FM",
+        "FO",
+        "FR",
+        "FRA",
+        "FRO",
+        "FSM",
+        "GA",
+        "GAB",
+        "GB",
+        "GBR",
+        "GD",
+        "GE",
+        "GEO",
+        "GF",
+        "GG",
+        "GGY",
+        "GH",
+        "GHA",
+        "GI",
+        "GIB",
+        "GIN",
+        "GL",
+        "GLP",
+        "GM",
+        "GMB",
+        "GN",
+        "GNB",
+        "GNQ",
+        "GP",
+        "GQ",
+        "GR",
+        "GRC",
+        "GRD",
+        "GRL",
+        "GS",
+        "GT",
+        "GTM",
+        "GU",
+        "GUF",
+        "GUM",
+        "GUY",
+        "GW",
+        "GY",
+        "HK",
+        "HKG",
+        "HM",
+        "HMD",
+        "HN",
+        "HND",
+        "HR",
+        "HRV",
+        "HT",
+        "HTI",
+        "HU",
+        "HUN",
+        "ID",
+        "IDN",
+        "IE",
+        "IL",
+        "IM",
+        "IMN",
+        "IN",
+        "IND",
+        "IO",
+        "IOT",
+        "IQ",
+        "IR",
+        "IRL",
+        "IRN",
+        "IRQ",
+        "IS",
+        "ISL",
+        "ISR",
+        "IT",
+        "ITA",
+        "JAM",
+        "JE",
+        "JEY",
+        "JM",
+        "JO",
+        "JOR",
+        "JP",
+        "JPN",
+        "KAZ",
+        "KE",
+        "KEN",
+        "KG",
+        "KGZ",
+        "KH",
+        "KHM",
+        "KI",
+        "KIR",
+        "KM",
+        "KN",
+        "KNA",
+        "KOR",
+        "KP",
+        "KR",
+        "KW",
+        "KWT",
+        "KY",
+        "KZ",
+        "LA",
+        "LAO",
+        "LB",
+        "LBN",
+        "LBR",
+        "LBY",
+        "LC",
+        "LCA",
+        "LI",
+        "LIE",
+        "LK",
+        "LKA",
+        "LR",
+        "LS",
+        "LSO",
+        "LT",
+        "LTU",
+        "LU",
+        "LUX",
+        "LV",
+        "LVA",
+        "LY",
+        "MA",
+        "MAC",
+        "MAF",
+        "MAR",
+        "MC",
+        "MCO",
+        "MD",
+        "MDA",
+        "MDG",
+        "MDV",
+        "ME",
+        "MEX",
+        "MF",
+        "MG",
+        "MH",
+        "MHL",
+        "MK",
+        "MKD",
+        "ML",
+        "MLI",
+        "MLT",
+        "MM",
+        "MMR",
+        "MN",
+        "MNE",
+        "MNG",
+        "MNP",
+        "MO",
+        "MOZ",
+        "MP",
+        "MQ",
+        "MR",
+        "MRT",
+        "MS",
+        "MSR",
+        "MT",
+        "MTQ",
+        "MU",
+        "MUS",
+        "MV",
+        "MW",
+        "MWI",
+        "MX",
+        "MY",
+        "MYS",
+        "MYT",
+        "MZ",
+        "NA",
+        "NAM",
+        "NC",
+        "NCL",
+        "NE",
+        "NER",
+        "NF",
+        "NFK",
+        "NG",
+        "NGA",
+        "NI",
+        "NIC",
+        "NIU",
+        "NL",
+        "NLD",
+        "NO",
+        "NOR",
+        "NP",
+        "NPL",
+        "NR",
+        "NRU",
+        "NU",
+        "NZ",
+        "NZL",
+        "OM",
+        "OMN",
+        "PA",
+        "PAK",
+        "PAN",
+        "PCN",
+        "PE",
+        "PER",
+        "PF",
+        "PG",
+        "PH",
+        "PHL",
+        "PK",
+        "PL",
+        "PLW",
+        "PM",
+        "PN",
+        "PNG",
+        "POL",
+        "PR",
+        "PRI",
+        "PRK",
+        "PRT",
+        "PRY",
+        "PS",
+        "PSE",
+        "PT",
+        "PW",
+        "PY",
+        "PYF",
+        "QA",
+        "QAT",
+        "RE",
+        "REU",
+        "RO",
+        "ROU",
+        "RS",
+        "RU",
+        "RUS",
+        "RW",
+        "RWA",
+        "SA",
+        "SAU",
+        "SB",
+        "SC",
+        "SD",
+        "SDN",
+        "SE",
+        "SEN",
+        "SG",
+        "SGP",
+        "SGS",
+        "SH",
+        "SHN",
+        "SI",
+        "SJ",
+        "SJM",
+        "SK",
+        "SL",
+        "SLB",
+        "SLE",
+        "SLV",
+        "SM",
+        "SMR",
+        "SN",
+        "SO",
+        "SOM",
+        "SPM",
+        "SR",
+        "SRB",
+        "SS",
+        "SSD",
+        "ST",
+        "STP",
+        "SUR",
+        "SV",
+        "SVK",
+        "SVN",
+        "SWE",
+        "SWZ",
+        "SX",
+        "SXM",
+        "SY",
+        "SYC",
+        "SYR",
+        "SZ",
+        "TC",
+        "TCA",
+        "TCD",
+        "TD",
+        "TF",
+        "TG",
+        "TGO",
+        "TH",
+        "THA",
+        "TJ",
+        "TJK",
+        "TK",
+        "TKL",
+        "TKM",
+        "TL",
+        "TLS",
+        "TM",
+        "TN",
+        "TO",
+        "TON",
+        "TR",
+        "TT",
+        "TTO",
+        "TUN",
+        "TUR",
+        "TUV",
+        "TV",
+        "TW",
+        "TWN",
+        "TZ",
+        "TZA",
+        "UA",
+        "UG",
+        "UGA",
+        "UKR",
+        "UM",
+        "UMI",
+        "URY",
+        "US",
+        "USA",
+        "UY",
+        "UZ",
+        "UZB",
+        "VA",
+        "VAT",
+        "VC",
+        "VCT",
+        "VE",
+        "VEN",
+        "VG",
+        "VGB",
+        "VI",
+        "VIR",
+        "VN",
+        "VNM",
+        "VU",
+        "VUT",
+        "WF",
+        "WLF",
+        "WS",
+        "WSM",
+        "YE",
+        "YEM",
+        "YT",
+        "ZA",
+        "ZAF",
+        "ZM",
+        "ZMB",
+        "ZW",
+        "ZWE",
+        "ukn"
+      ]
+    },
+    "CountryId": {
+      "type": "string",
+      "enum": [
+        "AD",
+        "AE",
+        "AF",
+        "AG",
+        "AI",
+        "AL",
+        "AM",
+        "AO",
+        "AQ",
+        "AR",
+        "AS",
+        "AT",
+        "AU",
+        "AW",
+        "AX",
+        "AZ",
+        "BA",
+        "BB",
+        "BD",
+        "BE",
+        "BF",
+        "BG",
+        "BH",
+        "BI",
+        "BJ",
+        "BL",
+        "BM",
+        "BN",
+        "BO",
+        "BQ",
+        "BR",
+        "BS",
+        "BT",
+        "BV",
+        "BW",
+        "BY",
+        "BZ",
+        "CA",
+        "CC",
+        "CD",
+        "CF",
+        "CG",
+        "CH",
+        "CI",
+        "CK",
+        "CL",
+        "CM",
+        "CN",
+        "CO",
+        "CR",
+        "CU",
+        "CV",
+        "CW",
+        "CX",
+        "CY",
+        "CZ",
+        "DE",
+        "DJ",
+        "DK",
+        "DM",
+        "DO",
+        "DZ",
+        "EC",
+        "EE",
+        "EG",
+        "EH",
+        "ER",
+        "ES",
+        "ET",
+        "FI",
+        "FJ",
+        "FK",
+        "FM",
+        "FO",
+        "FR",
+        "GA",
+        "GB",
+        "GD",
+        "GE",
+        "GF",
+        "GG",
+        "GH",
+        "GI",
+        "GL",
+        "GM",
+        "GN",
+        "GP",
+        "GQ",
+        "GR",
+        "GS",
+        "GT",
+        "GU",
+        "GW",
+        "GY",
+        "HK",
+        "HM",
+        "HN",
+        "HR",
+        "HT",
+        "HU",
+        "ID",
+        "IE",
+        "IL",
+        "IM",
+        "IN",
+        "IO",
+        "IQ",
+        "IR",
+        "IS",
+        "IT",
+        "JE",
+        "JM",
+        "JO",
+        "JP",
+        "KE",
+        "KG",
+        "KH",
+        "KI",
+        "KM",
+        "KN",
+        "KP",
+        "KR",
+        "KW",
+        "KY",
+        "KZ",
+        "LA",
+        "LB",
+        "LC",
+        "LI",
+        "LK",
+        "LR",
+        "LS",
+        "LT",
+        "LU",
+        "LV",
+        "LY",
+        "MA",
+        "MC",
+        "MD",
+        "ME",
+        "MF",
+        "MG",
+        "MH",
+        "MK",
+        "ML",
+        "MM",
+        "MN",
+        "MO",
+        "MP",
+        "MQ",
+        "MR",
+        "MS",
+        "MT",
+        "MU",
+        "MV",
+        "MW",
+        "MX",
+        "MY",
+        "MZ",
+        "NA",
+        "NC",
+        "NE",
+        "NF",
+        "NG",
+        "NI",
+        "NL",
+        "NO",
+        "NP",
+        "NR",
+        "NU",
+        "NZ",
+        "OM",
+        "PA",
+        "PE",
+        "PF",
+        "PG",
+        "PH",
+        "PK",
+        "PL",
+        "PM",
+        "PN",
+        "PR",
+        "PS",
+        "PT",
+        "PW",
+        "PY",
+        "QA",
+        "RE",
+        "RO",
+        "RS",
+        "RU",
+        "RW",
+        "SA",
+        "SB",
+        "SC",
+        "SD",
+        "SE",
+        "SG",
+        "SH",
+        "SI",
+        "SJ",
+        "SK",
+        "SL",
+        "SM",
+        "SN",
+        "SO",
+        "SR",
+        "SS",
+        "ST",
+        "SV",
+        "SX",
+        "SY",
+        "SZ",
+        "TC",
+        "TD",
+        "TF",
+        "TG",
+        "TH",
+        "TJ",
+        "TK",
+        "TL",
+        "TM",
+        "TN",
+        "TO",
+        "TR",
+        "TT",
+        "TV",
+        "TW",
+        "TZ",
+        "UA",
+        "UG",
+        "UM",
+        "US",
+        "UY",
+        "UZ",
+        "VA",
+        "VC",
+        "VE",
+        "VG",
+        "VI",
+        "VN",
+        "VU",
+        "WF",
+        "WS",
+        "YE",
+        "YT",
+        "ZA",
+        "ZM",
+        "ZW",
+        "ukn"
+      ]
+    },
+    "Host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[^\\s/@?#]+$"
+    },
+    "Domain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*\\.?$"
+    },
+    "CIDR": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9A-Fa-f:.]+/[0-9]{1,3}$",
+      "description": "Lexical shape only; real IP family/prefix/containment checked semantically."
+    },
+    "Address": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9A-Fa-f:.]+$"
+    },
+    "Rename": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "replacement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "capture_defaults": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]?$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 512
+          }
+        }
+      },
+      "required": [
+        "pattern",
+        "replacement"
+      ],
+      "additionalProperties": false
+    },
+    "Update": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "policy": {
+              "const": "startup"
+            }
+          },
+          "required": [
+            "policy"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "policy": {
+              "const": "poll"
+            },
+            "interval_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 86400
+            }
+          },
+          "required": [
+            "policy",
+            "interval_seconds"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Subscription": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "fetch": {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "enum": [
+                "curl",
+                "urllib"
+              ]
+            },
+            "user_agent": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "method",
+            "user_agent"
+          ],
+          "additionalProperties": false
+        },
+        "update": {
+          "$ref": "#/$defs/Update"
+        },
+        "rename_rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rename"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "url",
+        "fetch",
+        "update",
+        "rename_rules"
+      ],
+      "additionalProperties": false
+    },
+    "TLS": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "server_name": {
+          "$ref": "#/$defs/Host"
+        }
+      },
+      "required": [
+        "enabled",
+        "server_name"
+      ],
+      "additionalProperties": false
+    },
+    "Connection": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "hysteria2"
+            },
+            "server": {
+              "$ref": "#/$defs/Host"
+            },
+            "server_port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "password": {
+              "$ref": "#/$defs/SecretRef"
+            },
+            "tls": {
+              "$ref": "#/$defs/TLS"
+            }
+          },
+          "required": [
+            "type",
+            "server",
+            "server_port",
+            "password",
+            "tls"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "socks",
+                "http"
+              ]
+            },
+            "server": {
+              "$ref": "#/$defs/Host"
+            },
+            "server_port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "auth": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "$ref": "#/$defs/SecretRef"
+                },
+                "password": {
+                  "$ref": "#/$defs/SecretRef"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ],
+              "additionalProperties": false
+            },
+            "version": {
+              "enum": [
+                "4",
+                "4a",
+                "5"
+              ]
+            },
+            "tls": {
+              "type": "object"
+            },
+            "username": {
+              "$ref": "#/$defs/SecretRef"
+            },
+            "password": {
+              "$ref": "#/$defs/SecretRef"
+            }
+          },
+          "required": [
+            "type",
+            "server",
+            "server_port"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "shadowsocks",
+                "vmess",
+                "vless",
+                "trojan",
+                "hysteria",
+                "tuic",
+                "anytls"
+              ]
+            },
+            "server": {
+              "$ref": "#/$defs/Host"
+            },
+            "server_port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "type",
+            "server",
+            "server_port"
+          ],
+          "additionalProperties": true,
+          "$comment": "Core-owned protocol options; secrets extracted recursively; validate_chains rejects routing overrides; real pinned core checks all output."
+        }
+      ],
+      "description": "Explicit configured proxy transport, checked by the pinned sing-box core. Routing overrides are forbidden."
+    },
+    "StaticNode": {
+      "type": "object",
+      "properties": {
+        "country": {
+          "$ref": "#/$defs/CountryInput"
+        },
+        "connection": {
+          "$ref": "#/$defs/Connection"
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "country",
+        "connection"
+      ],
+      "additionalProperties": false
+    },
+    "NodeFilter": {
+      "type": "object",
+      "properties": {
+        "country": {
+          "$ref": "#/$defs/CountryInput"
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "subscription",
+            "static"
+          ]
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "Preference": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/NodeFilter"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "node": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any": {
+              "const": true
+            }
+          },
+          "required": [
+            "any"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Selector": {
+      "type": "object",
+      "properties": {
+        "members": {
+          "type": "object",
+          "properties": {
+            "healthy_only": {
+              "const": true
+            },
+            "filter": {
+              "$ref": "#/$defs/NodeFilter"
+            }
+          },
+          "required": [
+            "healthy_only"
+          ],
+          "additionalProperties": false
+        },
+        "initial_preference": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Preference"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        },
+        "include_country_groups": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "members",
+        "initial_preference"
+      ],
+      "additionalProperties": false
+    },
+    "Chain": {
+      "type": "object",
+      "properties": {
+        "hops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Connection"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "hops"
+      ],
+      "additionalProperties": false
+    },
+    "Target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "direct"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "reject"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "selector"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "country"
+            },
+            "code": {
+              "$ref": "#/$defs/CountryInput"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "node"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "chain"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "network"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "FinalTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "direct"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "reject"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "selector"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Atom": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "domain": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Domain"
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "domain"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "domain_suffix": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Domain"
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "domain_suffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "domain_regex": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "domain_regex"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ip_cidr": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/CIDR"
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "ip_cidr"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "process_name": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "process_name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "process_path": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "process_path"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "package_name": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "minItems": 1,
+              "maxItems": 10000,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "package_name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "rule_set": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "rule_set"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "network_routes": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "network_routes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Match": {
+      "type": "object",
+      "properties": {
+        "any": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Atom"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "any"
+      ],
+      "additionalProperties": false,
+      "description": "Atoms OR together, values inside each atom OR together. No implicit AND or general-purpose expression language."
+    },
+    "Rule": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "$ref": "#/$defs/Match"
+        },
+        "route": {
+          "$ref": "#/$defs/Target"
+        },
+        "dns": {
+          "type": "string",
+          "enum": [
+            "follow-route",
+            "bootstrap"
+          ]
+        },
+        "strength": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "mandatory"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "match",
+        "route"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "strength"
+            ],
+            "properties": {
+              "strength": {
+                "const": "mandatory"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "route": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "chain"
+                  },
+                  "name": {
+                    "$ref": "#/$defs/Name"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "additionalProperties": false
+              },
+              "dns": {
+                "const": "follow-route"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "dns"
+            ],
+            "properties": {
+              "dns": {
+                "const": "bootstrap"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "route": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "direct"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "route": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "reject"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "route"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "dns"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Policy": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 0,
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "final": {
+          "$ref": "#/$defs/FinalTarget"
+        }
+      },
+      "required": [
+        "rules",
+        "final"
+      ],
+      "additionalProperties": false
+    },
+    "RuleSet": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "builtin"
+            },
+            "name": {
+              "enum": [
+                "direct-v1",
+                "geoip-cn",
+                "geosite-cn",
+                "geosite-foreign",
+                "geoip-foreign"
+              ]
+            },
+            "download_via": {
+              "$ref": "#/$defs/FinalTarget"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "inline"
+            },
+            "match": {
+              "$ref": "#/$defs/Match"
+            }
+          },
+          "required": [
+            "type",
+            "match"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Doh": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "$ref": "#/$defs/Address"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^/"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "server",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "Network": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "wireguard"
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CIDR"
+          },
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "peer": {
+          "type": "object",
+          "properties": {
+            "public_key": {
+              "$ref": "#/$defs/SecretRef"
+            },
+            "endpoint": {
+              "$ref": "#/$defs/Host"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "strategy": {
+              "enum": [
+                "prefer_ipv4",
+                "prefer_ipv6",
+                "ipv4_only",
+                "ipv6_only"
+              ]
+            }
+          },
+          "required": [
+            "public_key",
+            "endpoint",
+            "port"
+          ],
+          "additionalProperties": false
+        },
+        "mtu": {
+          "type": "integer",
+          "minimum": 1280,
+          "maximum": 1420
+        }
+      },
+      "required": [
+        "type",
+        "routes",
+        "peer",
+        "mtu"
+      ],
+      "additionalProperties": false
+    },
+    "Interface": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "userspace"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "system"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 15,
+              "pattern": "^[A-Za-z0-9_-]{1,15}$"
+            }
+          },
+          "required": [
+            "mode",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Attachment": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/CIDR"
+        },
+        "private_key": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "interface": {
+          "$ref": "#/$defs/Interface"
+        }
+      },
+      "required": [
+        "address",
+        "private_key",
+        "interface"
+      ],
+      "additionalProperties": false
+    },
+    "Device": {
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "windows",
+            "android",
+            "unspecified"
+          ]
+        },
+        "ingress": {
+          "type": "string",
+          "enum": [
+            "mixed",
+            "tun",
+            "both"
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/Name"
+        },
+        "attachments": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "minProperties": 0,
+          "maxProperties": 16
+        },
+        "dns_enabled": {
+          "type": "boolean"
+        },
+        "variants": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "global-full",
+              "global-proxyonly",
+              "blacklist-full",
+              "blacklist-proxyonly",
+              "whitelist-full",
+              "whitelist-proxyonly"
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Variant"
+          }
+        },
+        "dns_hosts": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Domain"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Address"
+            },
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true
+          }
+        }
+      },
+      "required": [
+        "api_key",
+        "platform",
+        "ingress",
+        "policy",
+        "attachments"
+      ],
+      "additionalProperties": false
+    },
+    "Variant": {
+      "type": "object",
+      "properties": {
+        "policy": {
+          "$ref": "#/$defs/Name"
+        },
+        "ingress": {
+          "enum": [
+            "mixed",
+            "tun",
+            "both"
+          ]
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          }
+        }
+      },
+      "required": [
+        "policy",
+        "ingress",
+        "attachments"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
