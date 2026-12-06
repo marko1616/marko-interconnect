@@ -1,0 +1,27 @@
+{
+  "targets": {
+    "countries": {"enabled": true, "label_format": "alpha3"},
+    "selectors": {
+      "residential": {
+        "members": [{"expand": {"kind": "pool"}, "match": {"name_regex": "(家宽|住宅)"}}],
+        "default": {"strategy": "lowest_latency"},
+        "on_empty": "error"
+      },
+      "hk-residential": {
+        "members": [{"expand": {"kind": "country", "code": "HK"}, "match": {"name_regex": "(家宽|住宅)"}}],
+        "default": {"strategy": "lowest_latency"},
+        "on_empty": "error"
+      },
+      "proxy": {
+        "members": [
+          {"ref": {"kind": "selector", "name": "hk-residential"}},
+          {"ref": {"kind": "country", "code": "JP"}},
+          {"ref": {"kind": "country", "code": "SG"}}
+        ],
+        "default": {"strategy": "first"},
+        "on_empty": "error"
+      }
+    },
+    "chains": {}
+  }
+}

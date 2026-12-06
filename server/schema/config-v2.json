@@ -1665,45 +1665,14 @@
       ]
     },
     "Selector": {
-      "type": "object",
-      "properties": {
-        "members": {
-          "type": "object",
-          "properties": {
-            "healthy_only": {
-              "const": true
-            },
-            "filter": {
-              "$ref": "#/$defs/NodeFilter"
-            }
-          },
-          "required": [
-            "healthy_only"
-          ],
-          "additionalProperties": false
+      "oneOf": [
+        {
+          "$ref": "#/$defs/LegacySelector"
         },
-        "initial_preference": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Preference"
-          },
-          "minItems": 1,
-          "maxItems": 32
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 5000
-        },
-        "include_country_groups": {
-          "type": "boolean"
+        {
+          "$ref": "#/$defs/ComposedSelector"
         }
-      },
-      "required": [
-        "members",
-        "initial_preference"
-      ],
-      "additionalProperties": false
+      ]
     },
     "Chain": {
       "type": "object",
@@ -1869,6 +1838,22 @@
           "required": [
             "kind",
             "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "country"
+            },
+            "code": {
+              "$ref": "#/$defs/CountryInput"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
           ],
           "additionalProperties": false
         }
@@ -2492,6 +2477,210 @@
         "policy",
         "ingress",
         "attachments"
+      ],
+      "additionalProperties": false
+    },
+    "SelectorSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "pool"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "country"
+            },
+            "code": {
+              "$ref": "#/$defs/CountryInput"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "selector"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SelectorReference": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "country"
+            },
+            "code": {
+              "$ref": "#/$defs/CountryInput"
+            }
+          },
+          "required": [
+            "kind",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "selector"
+            },
+            "name": {
+              "$ref": "#/$defs/Name"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SelectorMember": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "expand": {
+              "$ref": "#/$defs/SelectorSource"
+            },
+            "match": {
+              "type": "object",
+              "properties": {
+                "name_regex": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "name_regex"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "expand"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "$ref": "#/$defs/SelectorReference"
+            }
+          },
+          "required": [
+            "ref"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LegacySelector": {
+      "type": "object",
+      "properties": {
+        "members": {
+          "type": "object",
+          "properties": {
+            "healthy_only": {
+              "const": true
+            },
+            "filter": {
+              "$ref": "#/$defs/NodeFilter"
+            }
+          },
+          "required": [
+            "healthy_only"
+          ],
+          "additionalProperties": false
+        },
+        "initial_preference": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Preference"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        },
+        "include_country_groups": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "members",
+        "initial_preference"
+      ],
+      "additionalProperties": false
+    },
+    "ComposedSelector": {
+      "type": "object",
+      "properties": {
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectorMember"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "default": {
+          "type": "object",
+          "properties": {
+            "strategy": {
+              "enum": [
+                "first",
+                "lowest_latency"
+              ]
+            }
+          },
+          "required": [
+            "strategy"
+          ],
+          "additionalProperties": false
+        },
+        "on_empty": {
+          "const": "error"
+        }
+      },
+      "required": [
+        "members",
+        "default",
+        "on_empty"
       ],
       "additionalProperties": false
     }

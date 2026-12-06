@@ -16,6 +16,7 @@ from .constants import (
 )
 from .countries import BY_CODE
 from .model import ConfigModel, DevicePlan, digest
+from .selector_graph import validate_selectors
 from .migration import migrate_document
 from .policy.validation import validate_chains
 from .redaction import register_secrets
@@ -36,7 +37,7 @@ REMOTE_SETS = {
 
 def resolve(value, secrets):
     if isinstance(value, dict):
-        if set(value) == {"ref"}:
+        if set(value) == {"ref"} and isinstance(value["ref"], str):
             require(value["ref"] in secrets, "missing_secret_ref")
             return secrets[value["ref"]]
         return {k: resolve(v, secrets) for k, v in value.items()}
@@ -156,7 +157,10 @@ def normalize(root, secrets=None, source_version="memory"):
         ),
         "reserved_selector_name",
     )
+    validate_selectors(root["targets"]["selectors"], country)
     for sel in root["targets"]["selectors"].values():
+        if isinstance(sel["members"], list):
+            continue
         for filt in [sel["members"].get("filter", {})] + sel["initial_preference"]:
             if "country" in filt:
                 filt["country"] = country(filt["country"])
@@ -175,6 +179,13 @@ def normalize(root, secrets=None, source_version="memory"):
     for r in root["routing"]["rules"].values():
         if r["route"]["kind"] == "country":
             r["route"]["code"] = country(r["route"]["code"])
+    for policy in root["routing"]["policies"].values():
+        if policy["final"]["kind"] == "country":
+            policy["final"]["code"] = country(policy["final"]["code"])
+    for resource in root["routing"]["rule_sets"].values():
+        target = resource.get("download_via", {})
+        if target.get("kind") == "country":
+            target["code"] = country(target["code"])
     for s in root["catalog"]["subscriptions"].values():
         validate_rename_rules(s["rename_rules"])
     validate_rename_rules(root["catalog"].get("rename_rules", []))

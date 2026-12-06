@@ -12,6 +12,7 @@ server/                      Python service package (python -m server)
   sources.py, subscriptions.py source cache, fetch clocks, acquisition/provenance
   catalog.py                 classification, identity and health selection
   compiler.py                single pure PolicyIR -> core artifact lowering
+  selector_graph.py          validated acyclic selector expansion and references
   model.py, publication.py    immutable values, validation evidence, control and disk
   explain.py, projection.py   same-IR explanation and bounded request options
   publisher.py               orchestration only

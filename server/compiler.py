@@ -8,6 +8,7 @@ import ipaddress
 from .countries import country_tag
 from .configuration import REMOTE_SETS, native_connection
 from .model import Artifact
+from .selector_graph import SelectorGraph
 from .storage import encode
 from .validation import require
 
@@ -48,6 +49,7 @@ def compile_artifact(plan, catalog):
     used = {}
     groups = {}
     endpoints = []
+    selection = SelectorGraph(targets["selectors"], nodes)
 
     def doh(tag, spec, detour=None):
         result = {
@@ -97,28 +99,38 @@ def compile_artifact(plan, catalog):
             if name in used:
                 return name
             sel = targets["selectors"][name]
-            members = [
-                n for n in nodes if matches_filter(n, sel["members"].get("filter", {}))
-            ][: sel.get("limit", 5000)]
-            require(
-                members,
-                "singapore_unavailable" if name == "sg" else "proxy_unavailable",
-            )
-            tags = [add_node(n) for n in members]
-            default = None
-            for preference in sel["initial_preference"]:
-                chosen = next(
-                    (n for n in members if matches_filter(n, preference)), None
+            if isinstance(sel["members"], list):
+                entries = selection.entries(name)
+                tags = [
+                    add_node(value) if kind == "node" else target(value)
+                    for kind, value in entries
+                ]
+                # A selector with refs cannot compare runtime selections by latency.
+                chosen = selection.default_entry(name)
+                default = (
+                    add_node(chosen[1]) if chosen[0] == "node" else target(chosen[1])
                 )
-                if chosen:
-                    default = chosen["display_name"]
-                    break
-            require(default is not None, "selector_default_unavailable")
-            if sel.get("include_country_groups"):
-                for code in sorted({n["country"] for n in members}):
-                    country_members = [n for n in nodes if n["country"] == code]
-                    if all(n in members for n in country_members):
-                        tags.append(group(code, country_members))
+            else:
+                members = selection.leaves(name)
+                require(
+                    members,
+                    "singapore_unavailable" if name == "sg" else "proxy_unavailable",
+                )
+                tags = [add_node(n) for n in members]
+                default = None
+                for preference in sel["initial_preference"]:
+                    chosen = next(
+                        (n for n in members if matches_filter(n, preference)), None
+                    )
+                    if chosen:
+                        default = chosen["display_name"]
+                        break
+                require(default is not None, "selector_default_unavailable")
+                if sel.get("include_country_groups"):
+                    for code in sorted({n["country"] for n in members}):
+                        country_members = [n for n in nodes if n["country"] == code]
+                        if all(n in members for n in country_members):
+                            tags.append(group(code, country_members))
             outbounds.append(
                 {"type": "selector", "tag": name, "outbounds": tags, "default": default}
             )

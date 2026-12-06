@@ -110,9 +110,13 @@ class Publisher:
                 stage = "subscriptions"
                 needs_catalog = any(
                     t["kind"] in ("country", "selector", "node")
-                    for p in plans
-                    for t in [p.document()["policy"]["final"]]
-                    + [r["route"] for r in p.document()["policy"]["rules"]]
+                    for doc in (p.document() for p in plans)
+                    for t in [doc["policy"]["final"]]
+                    + [r["route"] for r in doc["policy"]["rules"]]
+                    + [
+                        s.get("download_via", {"kind": "direct"})
+                        for s in doc["rule_sets"].values()
+                    ]
                 )
                 if not needs_catalog:
                     self.sources.source_status = []
