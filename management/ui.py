@@ -5,6 +5,7 @@ import subprocess
 import sys
 from server.contracts import Invalid
 from .client_build import build_capture, build_clients
+from .windows_release import build_windows_release
 from .paths import ROOT
 from .docker import DEPLOY_ACTIONS, deploy
 from .settings import initialize, render
@@ -39,8 +40,10 @@ MENU = [
         "diagnose",
         "Print the container's recorded tool-failure detail? It can contain node names and endpoints.",
     ),
+    ("Build complete Windows x64 package (ZIP)", "windows-release",
+     "Build all clients and download checksum-pinned runtime dependencies? No services or drivers are installed."),
     (
-        "Build Linux and Windows Rust clients",
+        "Build Rust clients only (development)",
         "build-clients",
         "Build client binaries locally? This does not start or deploy any service.",
     ),
@@ -75,6 +78,8 @@ def menu():
                 migration_wizard(console, questionary)
             elif action in ("init", "render"):
                 console.print(str(initialize() if action == "init" else render()))
+            elif action == "windows-release":
+                console.print(build_windows_release(ROOT), markup=False)
             elif action == "build-capture":
                 console.print(build_capture(ROOT), markup=False)
             elif action == "build-clients":
@@ -208,6 +213,15 @@ def main():
             Console(stderr=True).print(
                 "Migration stopped: filesystem or encoding error. Retain any backup/secret recovery files; inspect settings before retrying."
             )
+            raise typer.Exit(1)
+
+    @app.command("windows-release")
+    def windows_release():
+        """Build the complete portable Windows x64 package."""
+        try:
+            Console().print(build_windows_release(ROOT), markup=False)
+        except (Invalid, OSError, subprocess.CalledProcessError) as exc:
+            Console(stderr=True).print(f"Packaging failed: {exc}", markup=False)
             raise typer.Exit(1)
 
     @app.command("build-capture")

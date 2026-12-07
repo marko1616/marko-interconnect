@@ -23,13 +23,13 @@ are installed by this implementation.
   per its distribution). Use the official signed Wintun 0.14.1 archive:
   https://www.wintun.net/builds/wintun-0.14.1.zip
   Official ZIP SHA-256: `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`.
-  DLL/core are not bundled. Obtain the official Windows core, not the Linux test
-  binary. No driver was installed during development.
+  The complete ZIP bundles both dependencies; component-only builds do not. No driver was installed during development.
 
 ## Human operating path
 
-1. Extract the package to a stable local folder. Put trusted Windows sing-box and
-   Wintun dependencies there. Do not move EXEs after registering services.
+1. Build with the CLI menu **Build complete Windows x64 package (ZIP)** or
+   `python3 cli.py windows-release`. Extract **all** of `dist/marko-windows-x64.zip`
+   to a stable local folder. The complete ZIP needs no separate core or DLL download. Do not move EXEs after registering services.
 2. In Windows Network Connections, identify the actual Ethernet/Wi-Fi adapter name.
    In Notepad, save an uplink JSON (UTF-8 without BOM), for example:
 
@@ -46,7 +46,9 @@ are installed by this implementation.
    alternatively use the existing HTTPS profile/expected-device/token-file mode.
    Keep credentials in local files with appropriate Windows permissions; do not
    paste tokens into command arguments. WG projection is read only by WG.
-4. Create a shortcut to the client EXE in Explorer. In Properties, append
+4. Right-click `Setup.cmd` in the extracted folder and choose **Run as administrator**.
+   This opens the interactive setup; it does not automatically register or start services.
+   Alternatively create a shortcut to the client EXE in Explorer. In Properties, append
    `v1-setup` after the quoted executable target. Choose Advanced → Run as
    administrator. Open it to use the interactive menu (not a pasted shell script).
    First create the WG service with its own WG projection and uplink settings.
