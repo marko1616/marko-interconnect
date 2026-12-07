@@ -38,8 +38,19 @@ class CoreValidator:
             require(key not in seen, "duplicate_artifact")
             seen.add(key)
             self.checker(json.loads(artifact.profile))
+            require(
+                (artifact.v1_policy is None) == (artifact.v1_dial is None),
+                "v1_incomplete_pair",
+            )
+            if artifact.v1_dial is not None:
+                self.validate_dial(artifact.v1_dial)
         require(seen, "empty_batch")
         return _Validated(batch, self._issuer)
+
+    def validate_dial(self, body):
+        dial = json.loads(body)
+        dial.pop("format_version")
+        self.checker(dial)
 
     def unwrap(self, proof):
         require(
@@ -59,6 +70,11 @@ class SnapshotStore:
         for a in data["artifacts"]:
             for k in ("profile", "policy", "ir"):
                 a[k] = json.loads(a[k])
+            for k in ("v1_policy", "v1_dial"):
+                if a[k] is not None:
+                    a[k] = json.loads(a[k])
+                else:
+                    del a[k]
         raw = encode(
             {"version": SNAPSHOT_VERSION, "generation": data, "checksum": digest(data)}
         )
@@ -78,6 +94,10 @@ class SnapshotStore:
                     a["variant"],
                     a["contract"],
                     *(encode(a[k]) for k in ("profile", "policy", "ir")),
+                    *(
+                        encode(a[k]) if k in a else None
+                        for k in ("v1_policy", "v1_dial")
+                    ),
                 )
             )
         return PublishedGeneration(
@@ -102,12 +122,33 @@ class ControlState:
         self.model = None
         self.plans = {}
         self.generation = None
+        self.wireguard = {}
+        self.wg_contracts = {}
+        self.v1_plans = set()
 
     def sync(self):
         # Caller holds lock. A malformed replacement is an outage, not revocation.
         model = load_model(self.path)
         if self.model is None or self.model.version != model.version:
             self.plans = {(p.device_id, p.variant): p for p in bind_devices(model)}
+            self.wg_contracts = {}
+            self.v1_plans = set()
+            for key, plan in self.plans.items():
+                doc = plan.document()
+                if plan.variant == "canonical":
+                    self.wg_contracts[plan.device_id] = digest(
+                        {
+                            "networks": doc["networks"],
+                            "bootstrap": doc["dns"]["bootstrap"],
+                        }
+                    )
+                elif doc["platform"] == "windows":
+                    self.v1_plans.add(key)
+            self.wireguard = {
+                ident: entry
+                for ident, entry in self.wireguard.items()
+                if entry[0] == self.wg_contracts.get(ident)
+            }
         self.model = model
         return model
 

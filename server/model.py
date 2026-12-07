@@ -55,6 +55,8 @@ class Artifact:
     profile: bytes = field(repr=False)
     policy: bytes = field(repr=False)
     ir: bytes = field(repr=False)
+    v1_policy: bytes | None = field(default=None, repr=False)
+    v1_dial: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

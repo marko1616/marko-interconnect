@@ -3,6 +3,8 @@ from .constants import CORE, LOG, LOG_LEVELS, SETTINGS_PATH, SNAPSHOT_PATH
 from .diagnostics import diagnose_report
 from .http_api import handler_for
 from .publisher import Publisher
+from .rule_assets import RuleAssets
+from pathlib import Path
 from .transport import checked
 from .validation import require
 from http.server import ThreadingHTTPServer
@@ -35,7 +37,8 @@ def main():
     version = checked([CORE, 'version']).stdout.splitlines()[0].decode()
     require(version == 'sing-box version 1.14.2', 'core_version')
     LOG.info('starting: %s with %s', SETTINGS_PATH, version)
-    p = Publisher(SETTINGS_PATH, SNAPSHOT_PATH)
+    p = Publisher(SETTINGS_PATH, SNAPSHOT_PATH,
+                  rule_assets=RuleAssets(Path(SNAPSHOT_PATH).parent / "rule-assets"))
     p.restore()
     stop = threading.Event()
     threading.Thread(target=p.loop, args=(stop,), daemon=True).start()

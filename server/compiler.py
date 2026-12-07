@@ -36,6 +36,46 @@ def matches_filter(node, filt):
     )
 
 
+def wireguard_endpoints(networks):
+    endpoints = []
+    for name, network in networks.items():
+        a = network["attachment"]
+        system = a["interface"]["mode"] == "system"
+        address = ipaddress.ip_interface(a["address"])
+        if system:
+            subnet = next(
+                ipaddress.ip_network(n)
+                for n in network["routes"]
+                if address.ip in ipaddress.ip_network(n)
+            )
+            address = ipaddress.ip_interface(f"{address.ip}/{subnet.prefixlen}")
+        e = {
+            "type": "wireguard",
+            "tag": "net-" + name,
+            "system": system,
+            "address": [str(address)],
+            "private_key": a["private_key"],
+            "mtu": network["mtu"],
+            "domain_resolver": {
+                "server": "bootstrap",
+                "strategy": network["peer"].get("strategy", "prefer_ipv6"),
+            },
+            "peers": [
+                {
+                    "address": network["peer"]["endpoint"],
+                    "port": network["peer"]["port"],
+                    "public_key": network["peer"]["public_key"],
+                    "allowed_ips": network["routes"],
+                    "persistent_keepalive_interval": 25,
+                }
+            ],
+        }
+        if system:
+            e["name"] = a["interface"]["name"]
+        endpoints.append(e)
+    return endpoints
+
+
 def compile_artifact(plan, catalog):
     require(plan.config_version == catalog.config_version, "catalog_version_mismatch")
     d = plan.document()
@@ -48,7 +88,6 @@ def compile_artifact(plan, catalog):
     sets = {}
     used = {}
     groups = {}
-    endpoints = []
     selection = SelectorGraph(targets["selectors"], nodes)
 
     def doh(tag, spec, detour=None):
@@ -156,41 +195,7 @@ def compile_artifact(plan, catalog):
             return "net-" + name
         require(False, "unknown_target")
 
-    for name, network in d["networks"].items():
-        a = network["attachment"]
-        system = a["interface"]["mode"] == "system"
-        address = ipaddress.ip_interface(a["address"])
-        if system:
-            subnet = next(
-                ipaddress.ip_network(n)
-                for n in network["routes"]
-                if address.ip in ipaddress.ip_network(n)
-            )
-            address = ipaddress.ip_interface(f"{address.ip}/{subnet.prefixlen}")
-        e = {
-            "type": "wireguard",
-            "tag": "net-" + name,
-            "system": system,
-            "address": [str(address)],
-            "private_key": a["private_key"],
-            "mtu": network["mtu"],
-            "domain_resolver": {
-                "server": "bootstrap",
-                "strategy": network["peer"].get("strategy", "prefer_ipv6"),
-            },
-            "peers": [
-                {
-                    "address": network["peer"]["endpoint"],
-                    "port": network["peer"]["port"],
-                    "public_key": network["peer"]["public_key"],
-                    "allowed_ips": network["routes"],
-                    "persistent_keepalive_interval": 25,
-                }
-            ],
-        }
-        if system:
-            e["name"] = a["interface"]["name"]
-        endpoints.append(e)
+    endpoints = wireguard_endpoints(d["networks"])
     final = target(policy["final"])
     dns_final = "bootstrap"
     resolver_tags = set()

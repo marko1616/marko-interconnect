@@ -1,5 +1,6 @@
 """Orchestrates owners; contains no routing, country classification or HTTP logic."""
 
+from dataclasses import replace
 from pathlib import Path
 import copy
 import json
@@ -14,6 +15,8 @@ from .model import DraftBatch
 from .probes import check_profile, probe, probe_cachefly
 from .publication import ControlState, CoreValidator, SnapshotStore
 from .sources import SourceAdapters
+from .storage import encode
+from .v1_projection import project_forward, project_wireguard
 from .transport import fetch, convert
 from .validation import require
 
@@ -29,6 +32,7 @@ class Publisher:
         checker=check_profile,
         clock=time.monotonic,
         measure_download=None,
+        rule_assets=None,
     ):
         self.settings, self.snapshot = Path(settings), Path(snapshot)
         self.clock = clock
@@ -46,6 +50,7 @@ class Publisher:
         self.refresh_lock = threading.Lock()
         self.error = None
         self.stage = "startup"
+        self.rule_assets = rule_assets
 
     @property
     def data(self):
@@ -100,6 +105,78 @@ class Publisher:
         except Exception:
             pass  # A disk report cannot manufacture validation evidence.
 
+    def _refresh_wireguard(self, model, plans):
+        # Validate before subscriptions/probes. Publish only for the current binding.
+        for plan in plans:
+            if plan.variant != "canonical":
+                continue
+            with self.lock:
+                old = self.control.wireguard.get(plan.device_id)
+                contract = self.control.wg_contracts.get(plan.device_id)
+                if self.control.model.version != model.version:
+                    return
+                if old and old[0] == contract:
+                    continue
+            try:
+                doc = project_wireguard(plan)
+                if doc["configured"]:
+                    self.validator.checker(doc["sing_box_config"])
+                with self.lock:
+                    if self.control.sync().version == model.version:
+                        self.control.wireguard[plan.device_id] = (contract, encode(doc))
+            except Exception:
+                LOG.warning("v1 wireguard candidate unavailable")
+
+    def _compile(self, plans, catalog):
+        assets, failed_assets = {}, set()
+        for plan in plans:
+            artifact = compile_artifact(plan, catalog)
+            if (
+                self.rule_assets is None
+                or plan.variant == "canonical"
+                or plan.document()["platform"] != "windows"
+            ):
+                yield artifact
+                continue
+            try:
+                for resource in plan.document()["rule_sets"].values():
+                    name = resource["name"]
+                    if name not in assets and name not in failed_assets:
+                        try:
+                            assets[name] = self.rule_assets.read(name)
+                        except Exception:
+                            failed_assets.add(name)
+                require(
+                    not any(
+                        r["name"] in failed_assets
+                        for r in plan.document()["rule_sets"].values()
+                    ),
+                    "v1_srs_unavailable",
+                )
+                policy, dial = project_forward(plan, catalog, artifact, assets)
+                dial = encode(dial)
+                self.validator.validate_dial(dial)
+                yield replace(artifact, v1_policy=encode(policy), v1_dial=dial)
+            except Exception as exc:
+                # v0 remains independently publishable when a v1 input is unavailable.
+                LOG.warning(
+                    "v1 forward candidate unavailable: %s",
+                    str(exc) if isinstance(exc, Invalid) else type(exc).__name__,
+                )
+                with self.lock:
+                    g = self.control.generation
+                    old = g.lookup(plan.device_id, plan.variant) if g else None
+                # Never keep earlier forward credentials after a model change.
+                if (
+                    old
+                    and g.config_version == plan.config_version
+                    and old.contract == plan.contract
+                ):
+                    artifact = replace(
+                        artifact, v1_policy=old.v1_policy, v1_dial=old.v1_dial
+                    )
+                yield artifact
+
     def refresh(self, force_fetch=True, force_probe=True):
         with self.refresh_lock:
             stage = "settings"
@@ -107,6 +184,8 @@ class Publisher:
                 with self.lock:
                     model = self.control.sync()
                     plans = tuple(self.control.plans.values())
+                if self.rule_assets is not None:
+                    self._refresh_wireguard(model, plans)
                 stage = "subscriptions"
                 needs_catalog = any(
                     t["kind"] in ("country", "selector", "node")
@@ -132,7 +211,7 @@ class Publisher:
                     model.version,
                     catalog.version,
                     catalog.expires_at,
-                    tuple(compile_artifact(p, catalog) for p in plans),
+                    tuple(self._compile(plans, catalog)),
                 )
                 proof = self.validator.validate(batch)
                 stage = "publish"
