@@ -70,3 +70,11 @@ resolve reparse points and aliases using held handles. A distinct path only
 identifies a program and cannot grant privilege to one specific process
 using that image. BFE socket attribution and kernel WG attribution remain
 untested; the installer is still disabled.
+
+`identity_windows.c` provides the read-only AMD64 evidence diagnostic.
+It queries normalized path and volume/file ID from held handles, reads
+the file owner/DACL, and asks for the filename-derived App ID. An absent
+or NULL DACL is a rejection, not evidence of protection. The diagnostic
+cannot certify effective access to every ancestor or completeness of
+the instance inventory. These facts remain unknown; the diagnostic
+does not authorize an exception or open a filtering engine.

@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* This offline contract consumes observations, not user-declared trust flags.
- * No Windows evidence collector or allow-rule consumer currently exists. */
+ * The Windows diagnostic collects partial evidence; no allow-rule consumer exists. */
 enum proof { UNVERIFIED, VERIFIED, REFUTED };
 struct image_observation {
     const char *final_path; /* Stable, normalized path supplied by observer. */

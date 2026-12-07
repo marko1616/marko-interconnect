@@ -26,4 +26,10 @@ int main(void) {
     others[1]=wg;
     forward.admin_protected=UNVERIFIED;
     assert(identity_plan(forward,others,2,VERIFIED)==ID_INCOMPLETE);
+    /* Native evidence can include identity and a DACL yet still lack
+       verified effective access and authoritative instance inventory. */
+    forward.resolved_without_alias=UNVERIFIED;
+    assert(identity_plan(forward,others,2,UNVERIFIED)==ID_INCOMPLETE);
+    forward.admin_protected=REFUTED;
+    assert(identity_plan(forward,others,2,VERIFIED)==ID_INCOMPLETE);
 }
