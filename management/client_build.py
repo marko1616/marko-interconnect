@@ -97,3 +97,20 @@ def build_clients(root, platform='all', backend='cargo', install_targets=False, 
                           'bytes': destination.stat().st_size})
     (root / 'dist/build-manifest.json').write_text(json.dumps(artifacts, indent=2) + '\n')
     return artifacts
+
+
+def build_capture(root, run=subprocess.run):
+    """Cross-build the Windows amd64 Wintun worker; never install a driver."""
+    if not shutil.which('go'):
+        raise Invalid('capture_build_requires_go')
+    root = Path(root).resolve()
+    dest = root / 'dist' / TARGETS['windows'] / 'marko-capture.exe'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, GOOS='windows', GOARCH='amd64', CGO_ENABLED='0')
+    with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
+        candidate = Path(stage) / dest.name
+        run(['go', 'build', '-mod=readonly', '-trimpath', '-tags', 'with_gvisor',
+             '-o', str(candidate), './cmd/marko-capture'],
+            cwd=root / 'client/capture', env=env, check=True)
+        candidate.replace(dest)
+    return str(dest)

@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 from server.contracts import Invalid
-from .client_build import build_clients
+from .client_build import build_capture, build_clients
 from .paths import ROOT
 from .docker import DEPLOY_ACTIONS, deploy
 from .settings import initialize, render
@@ -44,6 +44,8 @@ MENU = [
         "build-clients",
         "Build client binaries locally? This does not start or deploy any service.",
     ),
+    ("Build Windows x64 Wintun capture helper (Go)", "build-capture",
+     "Build marko-capture.exe locally? Go may download modules; no driver is installed."),
     ("Exit", None, None),
 ]
 
@@ -73,6 +75,8 @@ def menu():
                 migration_wizard(console, questionary)
             elif action in ("init", "render"):
                 console.print(str(initialize() if action == "init" else render()))
+            elif action == "build-capture":
+                console.print(build_capture(ROOT), markup=False)
             elif action == "build-clients":
                 platform = questionary.select(
                     "Target platform",
@@ -88,13 +92,15 @@ def menu():
                 install = (
                     backend != "cross"
                     and questionary.confirm(
-                        "Install missing Rust target standard libraries with rustup?",
+                        "Run rustup target add before building? No skips rustup only; Cargo may still download crates.",
                         default=True,
                     ).ask()
                 )
                 console.print(build_clients(ROOT, platform, backend, bool(install)))
             else:
                 deploy(action)  # Compose and the service print through inherited stdio.
+        except subprocess.CalledProcessError as exc:
+            console.print(f"Command failed (exit {exc.returncode}); see tool output above.")
         except FileExistsError:
             console.print(
                 "[yellow]Private settings already exist; left untouched.[/yellow]"
@@ -198,6 +204,15 @@ def main():
             Console(stderr=True).print(
                 "Migration stopped: filesystem or encoding error. Retain any backup/secret recovery files; inspect settings before retrying."
             )
+            raise typer.Exit(1)
+
+    @app.command("build-capture")
+    def capture():
+        """Build the Windows x64 Wintun helper with Go."""
+        try:
+            Console().print(build_capture(ROOT), markup=False)
+        except (Invalid, OSError, subprocess.CalledProcessError) as exc:
+            Console(stderr=True).print(f"Build failed: {exc}", markup=False)
             raise typer.Exit(1)
 
     @app.command("build-clients")

@@ -77,3 +77,22 @@ class DockerRunnerTests(unittest.TestCase):
         with patch.object(shutil,'which',lambda _: '/tools/sudo'), patch.object(sys.stdin,'isatty',lambda:True), \
              patch.object(subprocess,'run',return_value=subprocess.CompletedProcess([],1)):
             with self.assertRaisesRegex(Invalid,'sudo_authentication_failed'): cli_docker._sudo_ready()
+
+
+class CaptureTests(unittest.TestCase):
+    def test_failed_rebuild_preserves_previous_helper(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b.shutil, 'which', return_value='/tools/go'):
+            root = Path(tmp)
+            def build(args, *, cwd, env, check):
+                self.assertEqual(cwd, root / 'client/capture')
+                self.assertEqual((env['GOOS'], env['GOARCH'], env['CGO_ENABLED']), ('windows', 'amd64', '0'))
+                self.assertEqual(args[args.index('-tags') + 1], 'with_gvisor')
+                self.assertTrue(check)
+                Path(args[args.index('-o') + 1]).write_bytes(b'previous')
+            dest = Path(b.build_capture(root, run=build))
+            def fail(args, **kwargs):
+                Path(args[args.index('-o') + 1]).write_bytes(b'partial')
+                raise subprocess.CalledProcessError(1, args)
+            with self.assertRaises(subprocess.CalledProcessError):
+                b.build_capture(root, run=fail)
+            self.assertEqual(dest.read_bytes(), b'previous')
