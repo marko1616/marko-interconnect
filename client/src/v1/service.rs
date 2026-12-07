@@ -21,7 +21,7 @@ use windows_service::{
     service_dispatcher,
 };
 
-const FORWARD: &str = "MarkoV1Forward";
+pub const FORWARD_SERVICE_NAME: &str = "MarkoV1Forward";
 const WG: &str = "MarkoV1WireGuard";
 
 define_windows_service!(forward_entry, forward_main);
@@ -31,7 +31,7 @@ pub fn dispatch_service(wg: bool) -> Result<(), &'static str> {
     if wg {
         service_dispatcher::start(WG, wg_entry)
     } else {
-        service_dispatcher::start(FORWARD, forward_entry)
+        service_dispatcher::start(FORWARD_SERVICE_NAME, forward_entry)
     }
     .map_err(|_| "Windows service dispatcher failed")
 }
@@ -47,7 +47,7 @@ fn service_main(wg: bool) {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     let Ok(status) = service_control_handler::register(
-        if wg { WG } else { FORWARD },
+        if wg { WG } else { FORWARD_SERVICE_NAME },
         move |event| match event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 signal.store(true, Ordering::Relaxed);

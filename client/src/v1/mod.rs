@@ -12,7 +12,7 @@ pub use forward::serve;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]
-pub use service::dispatch_service;
+pub use service::{dispatch_service, FORWARD_SERVICE_NAME};
 
 #[cfg(any(windows, test))]
 mod selection;

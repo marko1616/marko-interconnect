@@ -68,6 +68,7 @@ mod native {
             flags: u32,
             template: Handle,
         ) -> Handle;
+        fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
 
@@ -215,7 +216,10 @@ mod native {
             Ok(())
         }
     }
-    pub fn exchange(request: &[u8]) -> io::Result<Vec<u8>> {
+    pub fn exchange(
+        request: &[u8],
+        running_service_pid: impl FnOnce() -> io::Result<u32>,
+    ) -> io::Result<Vec<u8>> {
         use std::{
             fs::File,
             io::{Read, Write},
@@ -249,18 +253,24 @@ mod native {
         };
         // A single write preserves the request as one pipe message.
         let mut file = unsafe { File::from_raw_handle(handle) };
-        if file.write(request)? != request.len() {
-            return Err(io::ErrorKind::WriteZero.into());
+        let mut server_pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } == 0 {
+            return Err(io::Error::last_os_error());
         }
-        let mut length = [0; 4];
-        file.read_exact(&mut length)?;
-        let length = u32::from_le_bytes(length) as usize;
-        if length == 0 || length > 65536 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut reply = vec![0; length];
-        file.read_exact(&mut reply)?;
-        Ok(reply)
+        super::with_verified_peer(server_pid, running_service_pid, || {
+            if file.write(request)? != request.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            let mut length = [0; 4];
+            file.read_exact(&mut length)?;
+            let length = u32::from_le_bytes(length) as usize;
+            if length == 0 || length > 65536 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut reply = vec![0; length];
+            file.read_exact(&mut reply)?;
+            Ok(reply)
+        })
     }
 
     #[link(name = "user32")]
@@ -311,4 +321,33 @@ fn operator_sid_is_not_an_sddl_fragment() {
     ] {
         assert!(!valid_operator_sid(bad));
     }
+}
+
+#[cfg(any(windows, test))]
+fn with_verified_peer<T>(
+    peer: u32,
+    service_pid: impl FnOnce() -> std::io::Result<u32>,
+    send: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if peer == 0 || service_pid()? != peer {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    send()
+}
+
+#[cfg(test)]
+#[test]
+fn peer_verification_precedes_any_write() {
+    use std::{cell::Cell, io};
+    let sent = Cell::new(0);
+    let send = || {
+        sent.set(sent.get() + 1);
+        Ok(())
+    };
+    assert!(with_verified_peer(0, || Ok(0), send).is_err());
+    assert!(with_verified_peer(81, || Ok(82), send).is_err());
+    assert!(with_verified_peer(81, || Err(io::ErrorKind::NotFound.into()), send).is_err());
+    assert_eq!(sent.get(), 0);
+    assert!(with_verified_peer(81, || Ok(81), send).is_ok());
+    assert_eq!(sent.get(), 1);
 }

@@ -16,7 +16,7 @@ fn main() {
 #[cfg(windows)]
 mod gui {
     use marko_interconnect_dispatcher_client::v1::Member;
-    use marko_windows_selector_pipe::{dialog, exchange};
+    use marko_windows_selector_pipe::{dialog, exchange as pipe_exchange};
     use serde::Deserialize;
     use std::collections::BTreeMap;
 
@@ -50,6 +50,33 @@ mod gui {
             labels.join(" → ")
         }
     }
+    fn exchange(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        use std::io;
+        use windows_service::{
+            service::{ServiceAccess, ServiceState},
+            service_manager::{ServiceManager, ServiceManagerAccess},
+        };
+        pipe_exchange(bytes, || {
+            let denied = |_| io::Error::from(io::ErrorKind::PermissionDenied);
+            let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+                .map_err(denied)?;
+            let forward = scm
+                .open_service(
+                    marko_interconnect_dispatcher_client::v1::FORWARD_SERVICE_NAME,
+                    ServiceAccess::QUERY_STATUS,
+                )
+                .map_err(denied)?;
+            let status = forward.query_status().map_err(denied)?;
+            if status.current_state != ServiceState::Running {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            status
+                .process_id
+                .filter(|pid| *pid != 0)
+                .ok_or_else(|| io::ErrorKind::NotConnected.into())
+        })
+    }
+
     fn view() -> Result<View, &'static str> {
         let bytes = exchange(br#"{"op":"view"}"#).map_err(|_| {
             "Cannot read selector. Is the forward service running and your account authorized?"
