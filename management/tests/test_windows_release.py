@@ -34,7 +34,7 @@ class ReleaseTests(unittest.TestCase):
                 (release / name).write_bytes(name.encode())
             (root / 'dist').mkdir()
             (root / 'docs').mkdir()
-            (root / 'docs/windows-egress-runbook.md').write_text('test')
+            (root / 'docs/windows-desktop.md').write_text('test')
             upstream = root / 'upstream.zip'
             with ZipFile(upstream, 'w') as z:
                 for _, _, members in w.ASSETS:
@@ -45,12 +45,16 @@ class ReleaseTests(unittest.TestCase):
                     patch.object(w, 'build_clients') as rust, \
                     patch.object(w, 'build_capture', return_value=release / 'marko-capture.exe'):
                 package = Path(w.build_windows_release(root))
-                rust.assert_called_once_with(root, 'windows')
+                self.assertEqual(rust.call_count, 2)
                 original = package.read_bytes()
                 with ZipFile(package) as z:
-                    self.assertEqual(set(z.namelist()), {w.CLIENT, w.GUI, 'marko-capture.exe',
-                        'sing-box.exe', 'libcronet.dll', 'wintun.dll', 'licenses/sing-box.txt',
-                        'licenses/wintun.txt', 'Setup.cmd', 'START-HERE.md'})
+                    self.assertEqual(set(z.namelist()), {w.GUI, 'bin/'+w.CLIENT, 'bin/marko-capture.exe',
+                        'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll', 'licenses/sing-box.txt',
+                        'licenses/wintun.txt', 'bin/MANIFEST.json', 'START-HERE.md','SOURCE.txt','SHA256SUMS'})
+                    self.assertNotIn('not-for-release.key', z.namelist())
+                    for line in z.read('SHA256SUMS').decode().splitlines():
+                        digest, name = line.split('  ',1)
+                        self.assertEqual(digest,hashlib.sha256(z.read(name)).hexdigest())
                 (release / w.GUI).unlink()
                 with self.assertRaises(FileNotFoundError):
                     w.build_windows_release(root)
