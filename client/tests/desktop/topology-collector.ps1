@@ -9,10 +9,15 @@ function Get-NetAdapter {param([switch]$Physical,[switch]$IncludeHidden)
 }
 function Get-VMSwitch {param($SwitchType) if($global:MarkoFixtureDenied){throw 'Access denied to Hyper-V'};if($global:MarkoFixtureInternal){return @()};[pscustomobject]@{Id='bridge-id';NetAdapterInterfaceDescription='Physical WLAN';NetAdapterInterfaceDescriptions=@('Physical WLAN')}}
 function Get-VMNetworkAdapter {param([switch]$ManagementOS) [pscustomobject]@{SwitchId='bridge-id';MacAddress='661122334455'}}
-function Get-NetIPAddress {param($InterfaceIndex,$AddressFamily,$ErrorAction)
- if($InterfaceIndex -in @(9,20)){[pscustomobject]@{AddressState='Preferred';IPAddress=$(if($AddressFamily -eq 'IPv6'){'2001:db8::9'}else{'192.0.2.9'});InterfaceAlias='mock'}}
+$global:addressCalls=0;$global:routeCalls=0
+function Get-NetIPAddress {param($ErrorAction)
+ $global:addressCalls++
+ foreach($i in @(9,20)){foreach($f in @('IPv4','IPv6')){[pscustomobject]@{InterfaceIndex=$i;AddressFamily=$f;AddressState='Preferred';IPAddress=$(if($f -eq 'IPv6'){'2001:db8::9'}else{'192.0.2.9'});InterfaceAlias='mock'}}}
 }
-function Get-NetRoute {param($InterfaceIndex,$DestinationPrefix,$ErrorAction) if($InterfaceIndex -in @(9,20)){[pscustomobject]@{NextHop=$(if($DestinationPrefix -eq '::/0'){'fe80::1'}else{'192.0.2.1'});State='Alive'}}}
+function Get-NetRoute {param($ErrorAction)
+ $global:routeCalls++
+ foreach($i in @(9,20)){foreach($p in @('0.0.0.0/0','::/0')){[pscustomobject]@{InterfaceIndex=$i;DestinationPrefix=$p;NextHop=$(if($p -eq '::/0'){'fe80::1'}else{'192.0.2.1'});State='Alive'}}}
+}
 $p=Join-Path $PSScriptRoot '../../capture/cmd/marko-capture/topology.ps1'
 $r=(& $p)|ConvertFrom-Json
 $bridge=@($r.adapters|Where-Object name -eq 'vEthernet (Bridge)')[0]
@@ -27,3 +32,5 @@ if(@($r.adapters|Where-Object external).Count -or $r.warnings[0] -notlike '*Acce
 $global:MarkoFixtureDenied=$false;$r=(& $p)|ConvertFrom-Json
 if(@($r.adapters|Where-Object external).Count -ne 1){throw 'permission recovery did not restore association'}
 'permission denial / restored privileged read: preserved reason, no guessed bridge, recovery passed (mock native APIs)'
+
+if($global:addressCalls -ne 4 -or $global:routeCalls -ne 4){throw 'CIM inventory was not batched once per scan'}

@@ -1,6 +1,39 @@
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+
+// Read-only workers wait for stdin before doing work: assign containment first.
+public sealed class MarkoProbeJob : System.IDisposable {
+ [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] static extern System.IntPtr CreateJobObject(System.IntPtr a, string n);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(System.IntPtr j, int c, ref Limits l, uint size);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(System.IntPtr j, System.IntPtr p);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool CloseHandle(System.IntPtr h);
+ [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] struct Basic {
+  public long perProcess, perJob; public uint flags; public System.UIntPtr min, max; public uint active; public System.UIntPtr affinity; public uint priority, scheduling;
+ }
+ [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] struct Limits {
+  public Basic basic; public ulong r1,r2,r3,r4,r5,r6; public System.UIntPtr processMemory,jobMemory,peakProcess,peakJob;
+ }
+ System.IntPtr handle;
+ public MarkoProbeJob(System.Diagnostics.Process p) {
+  handle=CreateJobObject(System.IntPtr.Zero,null); var l=new Limits();l.basic.flags=0x2000;
+  if(handle==System.IntPtr.Zero || !SetInformationJobObject(handle,9,ref l,(uint)System.Runtime.InteropServices.Marshal.SizeOf(l)) || !AssignProcessToJobObject(handle,p.Handle)) {
+   int e=System.Runtime.InteropServices.Marshal.GetLastWin32Error(); Dispose(); throw new System.ComponentModel.Win32Exception(e,"Cannot contain read-only preflight; no scan started");
+  }
+ }
+ public void Dispose(){if(handle!=System.IntPtr.Zero){CloseHandle(handle);handle=System.IntPtr.Zero;}}
+}
+public sealed class MarkoProgress {
+ readonly object gate=new object(); string errors=""; string stage="啟動唯讀背景工作";
+ public string Errors {get {lock(gate){return errors;}}}
+ public string Stage {get {lock(gate){return stage;}}}
+ public void Attach(System.Diagnostics.Process p) {
+  p.ErrorDataReceived += (sender,e) => { if(e.Data!=null && e.Data.StartsWith("MARKO_STAGE:")){lock(gate){stage=e.Data.Substring(12);}} else if(e.Data!=null){lock(gate){if(errors.Length<4096) errors+=(e.Data+"\n");}} };
+  p.BeginErrorReadLine();
+ }
+}
+'@
 [Windows.Forms.Application]::EnableVisualStyles()
 $script:exe=$env:MARKO_GUI_EXE
 $script:job=$null;$script:preflight=$null;$script:connected=$false;$script:installed=$false;$script:suppress=$false;$script:nodes=$null;$script:lastRequest=$null;$script:dirty=$false;$script:lastPoll=[DateTime]::UtcNow
@@ -38,21 +71,51 @@ $settings=Button '更換憑證／更新元件' 306 672 240
 $adopt=New-Object Windows.Forms.CheckBox;$adopt.Text='接管先前註冊的 Marko 服務（需提升）';$adopt.SetBounds(24,248,620,30);$form.Controls.Add($adopt)
 $upgrade=Button '同步元件' 560 672 130
 $remove=Button '移除服務' 706 672 138
+$cancel=Button '取消預檢' 750 432 94;$cancel.Enabled=$false
 $recover=Button '恢復中斷安裝' 560 432 180
 $copy=Button '複製本機代理' 280 432 240
 foreach($c in @($profile,$mode,$uplink,$forward,$wg,$allStop,$apply,$group,$member,$settings)){$c.Enabled=$false}
-function ShowError($text){$detail.ForeColor=[Drawing.Color]::Firebrick;$detail.Text=$text+"`r`n可直接在本視窗重試、重新檢查網路或切換僅代理模式。不會安裝全機斷網規則。"}
+function ShowError($text){$script:pollPaused=$true;$detail.ForeColor=[Drawing.Color]::Firebrick;$detail.Text=$text+"`r`n可直接在本視窗重試、重新檢查網路或切換僅代理模式。不會安裝全機斷網規則。"}
 function BeginTask($action,$payload,$kind){
  if($script:job){return}
+ $script:pollPaused=$false
  if($kind -notin @('status','nodes')){$script:lastRequest=@{action=$action;payload=$payload;kind=$kind}}
  $p=New-Object Diagnostics.Process
  $p.StartInfo.FileName=$script:exe;$p.StartInfo.Arguments='--ui-task '+$action;$p.StartInfo.UseShellExecute=$false;$p.StartInfo.CreateNoWindow=$true
  $p.StartInfo.RedirectStandardInput=$true;$p.StartInfo.RedirectStandardOutput=$true;$p.StartInfo.RedirectStandardError=$true
  $p.StartInfo.StandardOutputEncoding=New-Object Text.UTF8Encoding($false)
  $p.StartInfo.StandardErrorEncoding=New-Object Text.UTF8Encoding($false)
- [void]$p.Start();$bytes=[Text.Encoding]::UTF8.GetBytes(($payload|ConvertTo-Json -Depth 20 -Compress));$p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length);$p.StandardInput.Close()
- $script:job=@{process=$p;stdout=$p.StandardOutput.ReadToEndAsync();stderr=$p.StandardError.ReadToEndAsync();kind=$kind}
+ $contain=$null
+ try {
+ [void]$p.Start()
+ # Only read-only preflight is killable. Never kill install/service operations.
+ if($action -eq 'preflight'){$contain=New-Object MarkoProbeJob($p)}
+ $progress=New-Object MarkoProgress;$progress.Attach($p)
+ $stdout=$p.StandardOutput.ReadToEndAsync()
+ $bytes=[Text.Encoding]::UTF8.GetBytes(($payload|ConvertTo-Json -Depth 20 -Compress));$p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length);$p.StandardInput.Close()
+ $script:job=@{process=$p;stdout=$stdout;progress=$progress;kind=$kind;action=$action;contain=$contain;clock=[Diagnostics.Stopwatch]::StartNew();exitedAt=$null;limit=$(if($action -eq 'preflight'){90}else{300})}
+ $cancel.Enabled=($action -eq 'preflight');$rescan.Enabled=$false;$retry.Enabled=$false
+ }catch{if($contain){$contain.Dispose()};try{if(-not $p.HasExited){$p.Kill()}}catch{};$p.Dispose();ShowError ('背景工作啟動失敗：'+$_.Exception.Message);return}
  $detail.ForeColor=[Drawing.Color]::FromArgb(45,55,70);$detail.Text='正在處理，請稍候…';$form.UseWaitCursor=$true
+}
+function WaitState($elapsed,$limit,$exited,$complete,$exitAge){
+ if($elapsed -ge $limit){return 'timeout'}
+ if(-not $exited){return 'running'}
+ if($complete){return 'ready'}
+ if($exitAge -ge 2){return 'eof-timeout'}
+ return 'draining'
+}
+function EndTask($j){
+ if($j.contain){$j.contain.Dispose()}
+ $j.process.Dispose();if($script:job -and $script:job -ne $j){return};$script:job=$null;$form.UseWaitCursor=$false
+ $cancel.Enabled=$false;$rescan.Enabled=$true;$retry.Enabled=$true
+}
+function CancelProbe(){
+ if($script:job -and $script:job.action -eq 'preflight'){
+  $j=$script:job;EndTask $j;$next.Enabled=$false
+  $network.Text='預檢已取消；未讀取憑證，未修改網路。可按重新檢查。'
+  ShowError '已取消唯讀預檢與其子工作。既有服務不受影響。'
+ }
 }
 function Control($p,$kind){BeginTask 'control' $p $kind}
 function Prefs(){return @{profile=[string]$profile.SelectedItem;mode=$(if($mode.SelectedIndex -eq 0){'capture'}else{'proxy'});uplink=$(if($uplink.SelectedIndex -ge 0){[string]$script:preflight.topology.candidates[$uplink.SelectedIndex].name}else{''})}}
@@ -95,12 +158,23 @@ function Dashboard($v){
 }
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=150
 $timer.Add_Tick({
- if(-not $script:job){if($script:installed -and -not $base.Visible -and ([DateTime]::UtcNow-$script:lastPoll).TotalSeconds -gt 8){$script:lastPoll=[DateTime]::UtcNow;Control @{op='status'} 'status'};return}
- $j=$script:job;if(-not $j.process.HasExited){return}
- if(-not $j.stdout.IsCompleted -or -not $j.stderr.IsCompleted){return}
+ try {
+ if(-not $script:job){if(-not $script:pollPaused -and $script:installed -and -not $base.Visible -and ([DateTime]::UtcNow-$script:lastPoll).TotalSeconds -gt 8){$script:lastPoll=[DateTime]::UtcNow;Control @{op='status'} 'status'};return}
+ $j=$script:job;$elapsed=$j.clock.Elapsed.TotalSeconds;$exited=$j.process.HasExited
+ if($exited -and $null -eq $j.exitedAt){$j.exitedAt=$elapsed}
+ $state=WaitState $elapsed $j.limit $exited $j.stdout.IsCompleted $(if($null -eq $j.exitedAt){0}else{$elapsed-$j.exitedAt})
+ if($j.kind -eq 'preflight'){$script:lastProbe=@{stage=$j.progress.Stage;elapsed_seconds=[int]$elapsed;state=$state;exited=$exited;pid=$j.process.Id};$network.Text=('網路預檢：'+$j.progress.Stage+' · '+[int]$elapsed+' / '+$j.limit+' 秒');$next.Enabled=$false}
+ if($state -in @('running','draining')){return}
+ if($state -in @('timeout','eof-timeout')){
+  $stage=$j.progress.Stage;$pidText=$j.process.Id;EndTask $j
+  if($j.action -ne 'preflight'){$script:lastRequest=$null;$retry.Enabled=$false}
+  $network.Text='預檢／背景工作未完成。'
+  ShowError ('等待已停止：'+$state+'；階段：'+$stage+'；PID '+$pidText+'。唯讀預檢可重新檢查；安裝或控制操作結果不明時請先重新讀取狀態／恢復中斷安裝，不要重複提交。')
+  return
+ }
  $script:job=$null;$form.UseWaitCursor=$false
  try{
-  $out=$j.stdout.Result;$err=$j.stderr.Result
+  $out=$j.stdout.GetAwaiter().GetResult();$err='最後階段：'+$j.progress.Stage+'；'+$j.progress.Errors
   if(-not $out){throw ('背景工作沒有回應。'+$err)}
   $r=$out|ConvertFrom-Json;if(-not $r.ok){throw $r.error};$v=$r.value
   $detail.ForeColor=[Drawing.Color]::FromArgb(45,55,70);$detail.Text='已完成。全系統接管不是 kill switch；停止後恢復一般網路。'
@@ -130,8 +204,10 @@ $timer.Add_Tick({
    default {$script:dirty=$false;$script:nodes=$null;Control @{op='status'} 'status'}
   }
  }catch{ShowError $_.Exception.Message}
- $j.process.Dispose()
+ EndTask $j
+ }catch{$failure=$_.Exception.Message;if($script:job){EndTask $script:job};ShowError ('背景工作監視失敗：'+$failure)}
 })
+$cancel.Add_Click({CancelProbe})
 $rescan.Add_Click({BeginTask 'preflight' @{} 'preflight'})
 $bridgeProbe.Add_Click({BeginTask 'preflight_admin' @{} 'preflight'})
 $next.Add_Click({BeginTask 'connect' @{base=$base.Text;token=$token.Text} 'connect'})
@@ -147,7 +223,7 @@ $settings.Add_Click({$script:connected=$false;foreach($c in @($base,$token,$base
 $export.Add_Click({
  try{Add-Type -AssemblyName System.IO.Compression.FileSystem;$dir=Join-Path (Split-Path $script:exe) 'data\diagnostics';[IO.Directory]::CreateDirectory($dir)|Out-Null;$tmp=Join-Path $dir ([Guid]::NewGuid().ToString());[IO.Directory]::CreateDirectory($tmp)|Out-Null
  # Explicit allowlist: no raw credentials, policies, node passwords, or arbitrary stderr.
- @{topology=$script:preflight.topology;summary=$summary.Text;no_kill_switch=$true}|ConvertTo-Json -Depth 15|Set-Content -LiteralPath (Join-Path $tmp 'diagnostic.json') -Encoding UTF8
+ @{topology=$script:preflight.topology;summary=$summary.Text;preflight_wait=$script:lastProbe;no_kill_switch=$true}|ConvertTo-Json -Depth 15|Set-Content -LiteralPath (Join-Path $tmp 'diagnostic.json') -Encoding UTF8
  $zip=Join-Path $dir ('marko-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.zip');[IO.Compression.ZipFile]::CreateFromDirectory($tmp,$zip);Remove-Item -LiteralPath $tmp -Recurse;$detail.Text='已匯出（不含憑證或配置原件）：'+$zip
  }catch{ShowError $_.Exception.Message}
 })
@@ -157,5 +233,5 @@ foreach($control in @($profile,$mode,$uplink)){$control.Add_SelectedIndexChanged
 $upgrade.Add_Click({BeginTask 'upgrade' @{} 'install'})
 $remove.Add_Click({if([Windows.Forms.MessageBox]::Show('停止兩個服務並清除本機受保護憑證？不會清理未知網卡或歷史路由。','移除 Marko','YesNo','Warning') -eq 'Yes'){BeginTask 'remove' @{} 'removed'}})
 $form.Add_Shown({$timer.Start();BeginTask 'preflight' @{} 'preflight'})
-$form.Add_FormClosed({$timer.Stop();if($script:job){$script:job.process.Dispose()}})
+$form.Add_FormClosed({$timer.Stop();if($script:job){if($script:job.action -eq 'preflight'){CancelProbe}else{$script:job.process.Dispose()}}})
 [void]$form.ShowDialog()

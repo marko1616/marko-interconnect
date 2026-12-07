@@ -1,5 +1,7 @@
 //! Desktop orchestration. Raw UI/pipe input never becomes a launch argument.
 mod contract;
+#[cfg(any(windows, test))]
+mod probe;
 pub use contract::{Credentials, Mode, Preferences, Request, VerifiedPreferences};
 #[cfg(windows)]
 mod native;

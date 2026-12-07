@@ -36,6 +36,8 @@ func powershell(script string, input any) ([]byte, error) {
 	defer cancel()
 	script = `[Console]::InputEncoding=New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); ` + script
 	c := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	// Bound pipe drain even if a descendant retains stdout/stderr after exit.
+	c.WaitDelay = 2 * time.Second
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	r, w := io.Pipe()
 	c.Stdin = r
@@ -43,6 +45,9 @@ func powershell(script string, input any) ([]byte, error) {
 	defer r.Close()
 	out, err := c.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("read-only topology query exceeded 30 seconds (including Hyper-V cold start): %w", ctx.Err())
+		}
 		if e, ok := err.(*exec.ExitError); ok {
 			return nil, fmt.Errorf("native topology operation failed: %s", string(e.Stderr))
 		}

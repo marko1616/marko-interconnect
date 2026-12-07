@@ -58,7 +58,11 @@ fn ps_script(input: Value, script: &str) -> Result<String, String> {
     .stderr(Stdio::piped());
     let mut c = c.spawn().map_err(error)?;
     serde_json::to_writer(c.stdin.take().ok_or("no native stdin")?, &input).map_err(error)?;
-    let out = c.wait_with_output().map_err(error)?;
+    let out = if matches!(input["op"].as_str(), Some("root" | "sid")) {
+        super::probe::collect(c, Duration::from_secs(15))?
+    } else {
+        c.wait_with_output().map_err(error)?
+    };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr)
             .chars()
@@ -113,11 +117,15 @@ fn bin(name: &str) -> Result<PathBuf, String> {
     Ok(root()?.join("bin").join(name))
 }
 fn topology(helper: &Path) -> Result<Value, String> {
-    let o = Command::new(helper)
+    let child = Command::new(helper)
         .arg("--topology")
         .creation_flags(0x08000000)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(error)?;
+    let o = super::probe::collect(child, Duration::from_secs(40))?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr)
             .chars()
@@ -433,6 +441,7 @@ fn inventory(manifest: &str) -> Result<Value, String> {
         return Err("請使用包含所有元件的完整 Windows ZIP".into());
     }
     for (n, h) in &files {
+        eprintln!("MARKO_STAGE:校驗元件 {n}");
         if n.contains(['/', '\\']) {
             return Err("invalid built-in manifest".into());
         }
@@ -443,9 +452,11 @@ fn inventory(manifest: &str) -> Result<Value, String> {
     }
     // After reboot the on-demand broker may be stopped. Starting the installed
     // broker is already granted to the operator and does not start either worker.
+    eprintln!("MARKO_STAGE:查詢管理服務狀態");
     if status(MANAGER).ok() == Some(ServiceState::Stopped) {
         start_service(MANAGER)?;
     }
+    eprintln!("MARKO_STAGE:讀取網卡、Hyper-V 橋接及雙棧路由（冷啟可能較慢）");
     let t = if status(MANAGER).ok() == Some(ServiceState::Running) {
         let b = marko_windows_selector_pipe::exchange_manager(br#"{"op":"topology"}"#, || {
             service_pid(MANAGER)
@@ -460,6 +471,7 @@ fn inventory(manifest: &str) -> Result<Value, String> {
     } else {
         topology(&app.join("bin/marko-capture.exe"))?
     };
+    eprintln!("MARKO_STAGE:整理拓撲與安裝狀態");
     inventory_value(t, manifest)
 }
 fn inventory_value(t: Value, manifest: &str) -> Result<Value, String> {
