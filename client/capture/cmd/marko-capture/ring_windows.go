@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -12,69 +13,104 @@ import (
 	"golang.org/x/sys/windows"
 	"io"
 	"marko.local/capture"
+	"marko.local/capture/topology"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 )
 
 // Scripts are fixed source. Operator values travel only through JSON stdin.
 func powershell(script string, input any) ([]byte, error) {
-	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	system, e := windows.GetSystemDirectory()
+	if e != nil {
+		return nil, e
+	}
+	exe := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	script = `[Console]::InputEncoding=New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); ` + script
 	c := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	r, w := io.Pipe()
 	c.Stdin = r
 	go func() { defer w.Close(); json.NewEncoder(w).Encode(input) }()
 	defer r.Close()
 	out, err := c.Output()
 	if err != nil {
+		if e, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("native topology operation failed: %s", string(e.Stderr))
+		}
 		return nil, fmt.Errorf("native topology operation failed: %w", err)
 	}
 	return out, nil
 }
 
-const probeScript = `$ErrorActionPreference='Stop'; $p=[Console]::In.ReadToEnd()|ConvertFrom-Json
-$a=@(Get-NetAdapter -Physical | Where-Object { $_.Name -ceq $p.Name -and $_.Status -eq 'Up' })
-if($a.Count -ne 1){throw 'physical uplink not confirmed'}
-$i=$a[0].ifIndex
-$v4=@(Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike '169.254.*'}).Count -gt 0
-$v6=@(Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {$_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike 'fe80:*'}).Count -gt 0
-$v4=$v4 -and (@(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object {$_.NextHop -ne '0.0.0.0' -and $_.State -ne 'Dead'}).Count -gt 0)
-$v6=$v6 -and (@(Get-NetRoute -InterfaceIndex $i -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object {$_.NextHop -ne '::' -and $_.State -ne 'Dead'}).Count -gt 0)
-if(-not ($v4 -or $v6)){throw 'no physical default route'}
-@{name=$a[0].Name; index=$i; guid=$a[0].InterfaceGuid.ToString(); ipv4=$v4; ipv6=$v6}|ConvertTo-Json -Compress`
+//go:embed topology.ps1
+var topologyScript string
 
-func probe(name string) ([]byte, error) {
-	data, err := powershell(probeScript, map[string]string{"Name": name})
+type topologyReport struct {
+	Adapters   []topology.Adapter   `json:"adapters"`
+	Candidates []topology.Candidate `json:"candidates"`
+	Stale      []string             `json:"stale"`
+	Collision  []string             `json:"collision"`
+	Warnings   []string             `json:"warnings"`
+}
+
+func discover() (*topologyReport, error) {
+	data, err := powershell(topologyScript, nil)
 	if err != nil {
 		return nil, err
 	}
-	var u uplink
-	if err = json.Unmarshal(data, &u); err != nil {
+	var r topologyReport
+	if err = json.Unmarshal(data, &r); err != nil {
 		return nil, err
 	}
-	// Match the core's Windows UDP control path, but do not swallow bind6 errors.
-	// No packets are sent and no routes or interface settings are changed.
-	if u.IPv4 {
-		u.IPv4 = confirmSocket(windows.AF_INET, u.Index) == nil
+	r.Candidates, err = topology.Candidates(r.Adapters)
+	if err != nil {
+		return nil, err
 	}
-	if u.IPv6 {
-		u.IPv6 = confirmSocket(windows.AF_INET6, u.Index) == nil
+	good := []topology.Candidate{}
+	for _, c := range r.Candidates {
+		if c.IPv4 {
+			c.IPv4 = confirmSocket(windows.AF_INET, c.Index) == nil
+		}
+		if c.IPv6 {
+			c.IPv6 = confirmSocket(windows.AF_INET6, c.Index) == nil
+		}
+		if c.IPv4 || c.IPv6 {
+			good = append(good, c)
+		}
 	}
-	if !u.IPv4 && !u.IPv6 {
-		return nil, fmt.Errorf("physical socket binding unavailable")
+	r.Candidates = good
+	return &r, nil
+}
+func probe(name string) ([]byte, error) {
+	r, err := discover()
+	if err != nil {
+		return nil, err
 	}
-	return json.Marshal(u)
+	for _, c := range r.Candidates {
+		if c.Name == name {
+			return json.Marshal(uplink{c.Name, c.Index, c.Guid, c.IPv4, c.IPv6})
+		}
+	}
+	return nil, fmt.Errorf("UPLINK_NO_ROUTE: verified physical or external-switch host uplink unavailable: %s", name)
 }
 
 func confirmSocket(family int, index uint32) error {
+	// --topology can run before net.Dial ever initializes Winsock.
+	var data windows.WSAData
+	if err := windows.WSAStartup(0x202, &data); err != nil {
+		return err
+	}
+	defer windows.WSACleanup()
+
 	s, err := windows.Socket(family, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
 	if err != nil {
 		return err

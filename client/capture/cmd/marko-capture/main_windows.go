@@ -78,6 +78,16 @@ func run(input *bufio.Reader) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--topology" {
+		r, e := discover()
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		json.NewEncoder(os.Stdout).Encode(r)
+		return
+	}
+
 	if len(os.Args) == 3 && os.Args[1] == "--probe" {
 		data, err := probe(os.Args[2])
 		if err != nil {
@@ -87,7 +97,8 @@ func main() {
 		os.Stdout.Write(data)
 		return
 	}
-	if run(bufio.NewReaderSize(os.Stdin, 65536)) != nil {
+	if err := run(bufio.NewReaderSize(os.Stdin, 65536)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }

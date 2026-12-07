@@ -1,0 +1,23 @@
+# Runs the production read-only collector with synthetic native API results.
+$ErrorActionPreference='Stop'
+function Get-NetAdapter {param([switch]$Physical,[switch]$IncludeHidden)
+ $a=@(
+ [pscustomobject]@{Name='WLAN';ifIndex=4;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000004';Status='Up';MacAddress='00-11-22-33-44-55';HardwareInterface=$true;InterfaceDescription='Physical WLAN'},
+ [pscustomobject]@{Name='vEthernet (Bridge)';ifIndex=9;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000009';Status='Up';MacAddress='66-11-22-33-44-55';HardwareInterface=$false;InterfaceDescription='Hyper-V Ethernet'},
+ [pscustomobject]@{Name='tun0';ifIndex=20;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000020';Status='Up';MacAddress='88-11-22-33-44-55';HardwareInterface=$false;InterfaceDescription='Wintun'})
+ if($Physical){return @($a|Where-Object HardwareInterface)};return $a
+}
+function Get-VMSwitch {param($SwitchType) if($global:MarkoFixtureInternal){return @()};[pscustomobject]@{Id='bridge-id';NetAdapterInterfaceDescription='Physical WLAN';NetAdapterInterfaceDescriptions=@('Physical WLAN')}}
+function Get-VMNetworkAdapter {param([switch]$ManagementOS) [pscustomobject]@{SwitchId='bridge-id';MacAddress='661122334455'}}
+function Get-NetIPAddress {param($InterfaceIndex,$AddressFamily,$ErrorAction)
+ if($InterfaceIndex -in @(9,20)){[pscustomobject]@{AddressState='Preferred';IPAddress=$(if($AddressFamily -eq 'IPv6'){'2001:db8::9'}else{'192.0.2.9'});InterfaceAlias='mock'}}
+}
+function Get-NetRoute {param($InterfaceIndex,$DestinationPrefix,$ErrorAction) if($InterfaceIndex -in @(9,20)){[pscustomobject]@{NextHop=$(if($DestinationPrefix -eq '::/0'){'fe80::1'}else{'192.0.2.1'});State='Alive'}}}
+$p=Join-Path $PSScriptRoot '../../capture/cmd/marko-capture/topology.ps1'
+$r=(& $p)|ConvertFrom-Json
+$bridge=@($r.adapters|Where-Object name -eq 'vEthernet (Bridge)')[0]
+if(-not $bridge.external -or -not $bridge.management_os -or $bridge.members[0] -ne 4 -or -not $bridge.ipv6){throw 'external management host not associated'}
+$tun=@($r.adapters|Where-Object name -eq 'tun0')[0];if($tun.external -or $tun.physical){throw 'tunnel accepted as uplink'}
+$global:MarkoFixtureInternal=$true;$r=(& $p)|ConvertFrom-Json
+if(@($r.adapters|Where-Object external).Count){throw 'internal switch accepted'}
+'production topology collector: external WLAN bridge / tun0 / internal switch passed (mock native APIs)'
