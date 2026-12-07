@@ -27,3 +27,34 @@ exact-schema removal remain available for earlier objects; no route cleanup is
 performed. The executable offline matrix models the predicate, not BFE traffic,
 filter precedence, or presence of interface metadata. A NO_MATCH is not proof
 of OS-level permission or bypass.
+
+## Dual-stack candidate boundary
+
+Microsoft's [layer condition table](https://learn.microsoft.com/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)
+lists ALE_APP_ID, ALE_USER_ID, IP_LOCAL_INTERFACE, local/remote address and
+transport tuple on both ALE_AUTH_CONNECT layers. Process ID is not listed
+as a filter condition. [FwpmGetAppIdFromFileName0](https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmgetappidfromfilename0)
+derives the identifier from a filename, not a service instance. Next-hop
+interface conditions also exist; they are not evidence that a given
+classified connection carries the expected interface value.
+
+The offline planner emits a block-on-non-TUN candidate for each family.
+It must not be installed alone: a direct connection from the allowed
+image and a required forward connection from that image can have the
+same ALE application identity, user, family, transport tuple and
+physical interface. Starting the same sing-box executable from a second
+SCM service does not give it a different application ID. The present
+configuration does not enforce distinct image paths, service-token
+identities or independently verified interface bindings. Kernel-originated
+traffic must not be classified as an allowed service solely by process
+absence, SYSTEM, or the physical interface. Whether such traffic reaches
+the selected ALE layer with useful metadata remains unverified.
+
+Minimum options: enforce distinct, administrator-protected executable
+paths or a demonstrably distinct token identity for the two userspace
+services; bind each outer socket to the appropriate physical interface;
+validate what BFE actually observes. If a WG transport is kernel-originated,
+it needs separate attribution at a suitable layer or a narrowly pinned
+and independently verified transport design. An address-only allowlist
+cannot distinguish direct use of that same destination. No allow rules
+are generated, and production installation remains disabled.
