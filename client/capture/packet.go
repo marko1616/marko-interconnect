@@ -1,0 +1,139 @@
+//go:build with_gvisor
+
+// Package capture connects raw IP packets to the forward service's loopback
+// SOCKS ingress. It does not install a TUN adapter, routes, or WFP policy.
+package capture
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"time"
+
+	"github.com/sagernet/gvisor/pkg/buffer"
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
+	"github.com/sagernet/gvisor/pkg/tcpip/header"
+	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+	"github.com/sagernet/gvisor/pkg/waiter"
+	tun "github.com/sagernet/sing-tun"
+	"golang.org/x/net/proxy"
+)
+
+// PacketPort is an in-memory endpoint for raw IP packets, also suitable as
+// the seam for an adapter that owns a Wintun ring.
+type PacketPort struct {
+	link  *channel.Endpoint
+	stack *stack.Stack
+}
+
+func New(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth, private []netip.Prefix) (*PacketPort, error) {
+	if !ingress.Addr().IsLoopback() || ingress.Port() == 0 {
+		return nil, fmt.Errorf("non-loopback forward ingress")
+	}
+	return newWithStack(ctx, ingress, auth, private, tun.NewGVisorStack)
+}
+
+func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth, private []netip.Prefix, newStack func(stack.LinkEndpoint) (*stack.Stack, error)) (*PacketPort, error) {
+	excluded := append([]netip.Prefix(nil), private...)
+	for _, p := range excluded {
+		if !p.IsValid() {
+			return nil, fmt.Errorf("invalid private prefix")
+		}
+	}
+	d, err := proxy.SOCKS5("tcp", ingress.String(), auth, &net.Dialer{Timeout: 3 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	cd, ok := d.(proxy.ContextDialer)
+	if !ok {
+		return nil, fmt.Errorf("forward ingress has no context dialer")
+	}
+	link := channel.New(128, 1500, "")
+	st, err := newStack(link)
+	if err != nil {
+		link.Close()
+		return nil, err
+	}
+	f := tcp.NewForwarder(st, 0, 32, func(r *tcp.ForwarderRequest) {
+		id := r.ID()
+		dest, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+		if !ok {
+			r.Complete(true)
+			return
+		}
+		dest = dest.Unmap()
+		for _, prefix := range excluded {
+			if prefix.Contains(dest) {
+				r.Complete(true)
+				return
+			}
+		}
+		var wait waiter.Queue
+		endpoint, e := r.CreateEndpoint(&wait)
+		if e != nil {
+			r.Complete(true)
+			return
+		}
+		r.Complete(false)
+		client := gonet.NewTCPConn(&wait, endpoint)
+		go func() {
+			defer client.Close()
+			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			uplink, err := cd.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dest, id.LocalPort).String())
+			cancel()
+			if err != nil {
+				return
+			} // No direct fallback.
+			defer uplink.Close()
+			stop := context.AfterFunc(ctx, func() { client.Close(); uplink.Close() })
+			defer stop()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				io.Copy(uplink, client)
+				if u, ok := uplink.(*net.TCPConn); ok {
+					u.CloseWrite()
+				}
+			}()
+			io.Copy(client, uplink)
+			client.Close()
+			uplink.Close()
+			<-done
+		}()
+	})
+	st.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
+	return &PacketPort{link, st}, nil
+}
+func (p *PacketPort) Inject(packet []byte) {
+	if len(packet) == 0 || len(packet) > 1500 {
+		return
+	}
+	var protocol tcpip.NetworkProtocolNumber
+	switch packet[0] >> 4 {
+	case 4:
+		protocol = header.IPv4ProtocolNumber
+	case 6:
+		protocol = header.IPv6ProtocolNumber
+	default:
+		return
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), packet...))})
+	defer pkt.DecRef()
+	p.link.InjectInbound(protocol, pkt)
+}
+func (p *PacketPort) Receive(ctx context.Context) []byte {
+	pkt := p.link.ReadContext(ctx)
+	if pkt == nil {
+		return nil
+	}
+	defer pkt.DecRef()
+	view := pkt.ToView()
+	defer view.Release()
+	return append([]byte(nil), view.AsSlice()...)
+}
+func (p *PacketPort) Close() { p.stack.Close(); p.stack.Wait(); p.link.Close() }
