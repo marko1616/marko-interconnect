@@ -243,6 +243,9 @@ pub(super) fn connect(
     core: SocketAddr,
 ) -> io::Result<TcpStream> {
     match route {
+        Route::Direct if dial.credentials("direct").is_some() => {
+            connect((Route::Node("direct".to_owned()), dest), dial, core)
+        }
         Route::Node(id) => {
             let (u, p) = dial.credentials(&id).ok_or_else(invalid)?;
             let mut flow = outbound_auth(core, u, p)?;
@@ -657,11 +660,38 @@ pub(super) fn supervise(
     exe: &Path,
     listen: NonZeroU16,
     auth: Option<IngressAuth>,
+    pipe: Option<SelectorPipe>,
+    capture_exe: Option<&Path>,
+    refresh: Option<(super::Source, String, String)>,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    supervise_bound(
+        pair,
+        exe,
+        listen,
+        auth,
+        pipe,
+        capture_exe,
+        refresh,
+        stop,
+        ready,
+        None,
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn supervise_bound(
+    pair: Pair,
+    exe: &Path,
+    listen: NonZeroU16,
+    auth: Option<IngressAuth>,
     mut pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
     refresh: Option<(super::Source, String, String)>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
+    binding: Option<super::egress::Binding>,
 ) -> Result<(), &'static str> {
     #[cfg(not(windows))]
     let _ = &mut pipe;
@@ -677,16 +707,26 @@ pub(super) fn supervise(
     ingress.set_nonblocking(true).map_err(error)?;
     let managed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
     managed.set_nonblocking(true).map_err(error)?;
+    #[cfg(windows)]
+    let _topology_guard = if binding.is_some() {
+        Some(marko_windows_selector_pipe::TakeoverGuard::acquire()?)
+    } else {
+        None
+    };
+    if let Some(b) = &binding {
+        b.check(&pair.policy().private_prefixes())?;
+    }
     let (mut core, mut addr, dial) = start_core(&pair, exe)?;
     let mut capture = if let Some(exe) = capture_exe {
         let password = auth
             .as_ref()
             .ok_or("capture requires authenticated ingress")?;
-        Some(super::capture::Capture::start(
+        Some(super::capture::Capture::start_bound(
             exe,
             listen.get(),
             std::str::from_utf8(&password.0).map_err(|_| "invalid capture password")?,
             pair.policy().private_prefixes(),
+            binding.as_ref().map(|b| b.name()).unwrap_or(""),
         )?)
     } else {
         None
@@ -734,7 +774,14 @@ pub(super) fn supervise(
         });
     }
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut last_topology = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if last_topology.elapsed() > Duration::from_secs(3) {
+            if let Some(b) = &binding {
+                b.check(&state.0.inspect(|p| p.private_prefixes()).map_err(error)?)?;
+            }
+            last_topology = Instant::now();
+        }
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
         }

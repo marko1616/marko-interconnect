@@ -295,6 +295,11 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     .unwrap();
     source.test_trust(trust.clone());
     let pair = source.ready_pair("device-1", "blacklist-full").unwrap();
+    let pair = if let Ok(name) = std::env::var("V1_TEST_EGRESS") {
+        pair.with_egress(&name).unwrap()
+    } else {
+        pair
+    };
     let identity = pair.dial_identity();
     let (core, addr, dial) = forward::start_core(&pair, &exe).unwrap();
     let dial = Arc::new(dial);
@@ -468,6 +473,11 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     // Exercise the actual forward supervisor (SCM adapter is Windows-only), including
     // its managed UDP bind and stop ownership. Host uses no capture helper or native pipe.
     let pair = source.ready_pair("device-1", "blacklist-full").unwrap();
+    let pair = if let Ok(name) = std::env::var("V1_TEST_EGRESS") {
+        pair.with_egress(&name).unwrap()
+    } else {
+        pair
+    };
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let front = reserved.local_addr().unwrap();
     drop(reserved);
@@ -504,10 +514,14 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     assert!(TcpStream::connect(front).is_err());
     // Same dial refresh keeps selection. Invalid changed-core candidate leaves old flow operational.
     state
-        .refresh(
-            identity,
-            source.ready_pair("device-1", "blacklist-full").unwrap(),
-        )
+        .refresh(identity, {
+            let p = source.ready_pair("device-1", "blacklist-full").unwrap();
+            if let Ok(name) = std::env::var("V1_TEST_EGRESS") {
+                p.with_egress(&name).unwrap()
+            } else {
+                p
+            }
+        })
         .unwrap();
     let before = bodies.lock().unwrap().2.clone();
     let mut broken: serde_json::Value = serde_json::from_slice(&before).unwrap();

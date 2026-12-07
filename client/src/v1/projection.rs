@@ -24,6 +24,7 @@ const NODE_TYPES: &[&str] = &[
 pub struct Pair {
     policy: Policy,
     projection: Value,
+    egress: Option<String>,
 }
 pub struct Dial {
     config: Value,
@@ -76,11 +77,20 @@ impl Pair {
         if !tags.remove("direct") || tags != expected {
             return Err("policy/dial node mismatch");
         }
-        Ok(Self { policy, projection })
+        Ok(Self {
+            policy,
+            projection,
+            egress: None,
+        })
     }
     #[cfg(any(windows, test))]
     pub(super) fn into_policy(self) -> Policy {
         self.policy
+    }
+    pub(super) fn with_egress(mut self, name: &str) -> Result<Self, &'static str> {
+        super::egress::bind_config(&mut self.projection, name)?;
+        self.egress = Some(name.to_owned());
+        Ok(self)
     }
     pub fn policy(&self) -> &Policy {
         &self.policy
@@ -106,6 +116,16 @@ impl Pair {
             rules.push(json!({"auth_user":[user],"action":"route","outbound":id}));
             wire_users.push(json!({"username":user,"password":password}));
             users.insert(id.to_owned(), (user, password));
+        }
+        if self.egress.is_some() {
+            let user = random_token()?;
+            let password = random_token()?;
+            rules.insert(
+                0,
+                json!({"auth_user":[user],"action":"route","outbound":"direct"}),
+            );
+            wire_users.push(json!({"username":user,"password":password}));
+            users.insert("direct".to_owned(), (user, password));
         }
         if wire_users.is_empty() {
             return Err("dial has no authenticated nodes");

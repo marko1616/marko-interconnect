@@ -14,11 +14,21 @@ pub(super) struct Capture {
     input: Option<ChildStdin>,
 }
 impl Capture {
+    #[cfg(test)]
     pub(super) fn start(
         exe: &Path,
         port: u16,
         password: &str,
         private: Vec<String>,
+    ) -> Result<Self, &'static str> {
+        Self::start_bound(exe, port, password, private, "")
+    }
+    pub(super) fn start_bound(
+        exe: &Path,
+        port: u16,
+        password: &str,
+        private: Vec<String>,
+        egress: &str,
     ) -> Result<Self, &'static str> {
         let mut child = Self {
             child: Command::new(exe)
@@ -37,6 +47,7 @@ impl Capture {
                 "Ingress": format!("{}:{port}", Ipv4Addr::LOCALHOST),
                 "Password": password,
                 "Private": private,
+                "Egress": egress,
             }),
         )
         .map_err(|_| "capture config write failed")?;
@@ -54,7 +65,7 @@ impl Capture {
                 reader.by_ref().take(7).read_until(b'\n', &mut line).is_ok() && line == b"ready\n";
             let _ = tx.send(ok);
         });
-        if rx.recv_timeout(Duration::from_secs(8)) != Ok(true) {
+        if rx.recv_timeout(Duration::from_secs(25)) != Ok(true) {
             return Err("capture ring did not become ready");
         }
         child.check()?;

@@ -1,3 +1,5 @@
+> Historical 18e452f acceptance snapshot. For the subsequent physical-binding/capture implementation and current evidence boundaries, read [the egress runbook](windows-egress-runbook.md).
+
 # Frozen-scope acceptance record
 
 Continuation input: signed 3d07aea9cd277fba2808160697a52dc0bb38c1a9.

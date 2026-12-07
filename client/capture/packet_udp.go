@@ -50,6 +50,10 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 		go func() {
 			defer func() { <-slots }()
 			defer client.Close()
+			if id.LocalPort == 53 && (dest == netip.MustParseAddr("172.31.255.2") || dest == netip.MustParseAddr("fd7a:6d61:726b:ffff::2")) {
+				relayManagedDNS(ctx, client, ingress)
+				return
+			}
 			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			uplink, err := udpAssociation(dialCtx, ingress, auth, netip.AddrPortFrom(dest, id.LocalPort))
 			cancel()
@@ -133,4 +137,34 @@ func udpAssociation(ctx context.Context, ingress netip.AddrPort, auth *proxy.Aut
 	tcp.SetDeadline(time.Time{})
 	success = true
 	return socks.NewAssociatePacketConn(socket, M.SocksaddrFromNetIP(target), tcp), nil
+}
+
+// This DNS address belongs only to the newly created capture interface.
+func relayManagedDNS(ctx context.Context, client net.Conn, ingress netip.AddrPort) {
+	upstream, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(ingress))
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() { client.Close(); upstream.Close() })
+	defer stop()
+	b := make([]byte, 4096)
+	for {
+		client.SetReadDeadline(time.Now().Add(30 * time.Second))
+		n, e := client.Read(b)
+		if e != nil {
+			return
+		}
+		upstream.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, e = upstream.Write(b[:n]); e != nil {
+			return
+		}
+		n, e = upstream.Read(b)
+		if e != nil {
+			return
+		}
+		if _, e = client.Write(b[:n]); e != nil {
+			return
+		}
+	}
 }

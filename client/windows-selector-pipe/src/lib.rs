@@ -72,6 +72,49 @@ mod native {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
+    #[link(name="kernel32")]
+    extern "system" {
+        fn CreateMutexW(attributes:Handle, owner:i32, name:*const u16)->Handle;
+        fn OpenMutexW(access:u32, inherit:i32, name:*const u16)->Handle;
+    }
+    #[link(name="advapi32")]
+    extern "system" {
+        fn RegisterEventSourceW(server:*const u16,source:*const u16)->Handle;
+        fn ReportEventW(handle:Handle,kind:u16,category:u16,id:u32,sid:Handle,count:u16,size:u32,strings:*const *const u16,data:Handle)->i32;
+        fn DeregisterEventSource(handle:Handle)->i32;
+    }
+    pub fn service_error(source:&str,message:&str) {
+        let text=wide(message);let messages=[text.as_ptr()];
+        unsafe {let h=RegisterEventSourceW(std::ptr::null(),wide(source).as_ptr());if !h.is_null(){ReportEventW(h,1,0,1,null_mut(),1,0,messages.as_ptr(),null_mut());DeregisterEventSource(h);}}
+    }
+    pub struct TakeoverGuard(Handle);
+    impl TakeoverGuard {
+        pub fn acquire()->Result<Self,&'static str>{
+            let h=unsafe{CreateMutexW(null_mut(),0,wide(r"Global\MarkoV1Takeover").as_ptr())};
+            if h.is_null(){return Err("cannot reserve capture topology")}
+            if io::Error::last_os_error().raw_os_error()==Some(183){unsafe{CloseHandle(h)};return Err("another capture activation exists")}
+            Ok(Self(h))
+        }
+    }
+    impl Drop for TakeoverGuard {fn drop(&mut self){unsafe{CloseHandle(self.0)};}}
+    pub fn takeover_active()->Result<bool,&'static str>{
+        let h=unsafe{OpenMutexW(0x00100000,0,wide(r"Global\MarkoV1Takeover").as_ptr())};
+        if !h.is_null(){unsafe{CloseHandle(h)};return Ok(true)}
+        if io::Error::last_os_error().raw_os_error()==Some(2){Ok(false)}else{Err("capture topology state unavailable")}
+    }
+    #[link(name="kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(pipe:Handle,buffer:Handle,size:u32,read:*mut u32,available:*mut u32,left:*mut u32)->i32;
+    }
+    fn wait_bytes(handle:Handle,required:u32,deadline:Instant)->io::Result<()> {
+        loop {
+            let mut available=0;
+            if unsafe{PeekNamedPipe(handle,null_mut(),0,null_mut(),&mut available,null_mut())}==0{return Err(io::Error::last_os_error())}
+            if available>=required{return Ok(())}
+            if Instant::now()>=deadline{return Err(io::ErrorKind::TimedOut.into())}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     pub struct Pipe {
         handle: Handle,
         connected: Option<Instant>,
@@ -94,9 +137,15 @@ mod native {
             if !valid_operator_sid(sid) {
                 return Err("invalid selector operator SID");
             }
+            Self::create(r"\\.\pipe\MarkoV1Selector", &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"))
+        }
+        pub fn wg_status() -> Result<Self,&'static str> {
+            Self::create(r"\\.\pipe\MarkoV1WGStatus", "D:P(A;;GA;;;SY)(A;;GA;;;BA)")
+        }
+        fn create(name: &str, acl: &str) -> Result<Self,&'static str> {
             // Avoid GENERIC_WRITE / FILE_APPEND_DATA: on pipes that bit grants
             // FILE_CREATE_PIPE_INSTANCE. The operator gets only read/write-data.
-            let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"));
+            let sddl = wide(acl);
             let mut descriptor = null_mut();
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -117,7 +166,7 @@ mod native {
             let handle = unsafe {
                 // DUPLEX | FIRST_INSTANCE; MESSAGE | READMODE_MESSAGE | NOWAIT | REJECT_REMOTE_CLIENTS
                 let result = CreateNamedPipeW(
-                    wide(r"\\.\pipe\MarkoV1Selector").as_ptr(),
+                    wide(name).as_ptr(),
                     0x0008_0003,
                     0x0f,
                     1,
@@ -220,6 +269,12 @@ mod native {
         request: &[u8],
         running_service_pid: impl FnOnce() -> io::Result<u32>,
     ) -> io::Result<Vec<u8>> {
+        exchange_named(r"\\.\pipe\MarkoV1Selector",request,running_service_pid)
+    }
+    pub fn exchange_wg(request:&[u8],running_service_pid:impl FnOnce()->io::Result<u32>)->io::Result<Vec<u8>> {
+        exchange_named(r"\\.\pipe\MarkoV1WGStatus",request,running_service_pid)
+    }
+    fn exchange_named(name:&str,request:&[u8],running_service_pid:impl FnOnce()->io::Result<u32>)->io::Result<Vec<u8>> {
         use std::{
             fs::File,
             io::{Read, Write},
@@ -233,7 +288,7 @@ mod native {
         let handle = loop {
             let handle = unsafe {
                 CreateFileW(
-                    wide(r"\\.\pipe\MarkoV1Selector").as_ptr(),
+                    wide(name).as_ptr(),
                     0x0010_0003,
                     0,
                     null_mut(),
@@ -261,12 +316,15 @@ mod native {
             if file.write(request)? != request.len() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
+            let deadline=Instant::now()+Duration::from_secs(12);
+            wait_bytes(handle,4,deadline)?;
             let mut length = [0; 4];
             file.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
             if length == 0 || length > 65536 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            wait_bytes(handle,length as u32,deadline)?;
             let mut reply = vec![0; length];
             file.read_exact(&mut reply)?;
             Ok(reply)
@@ -292,7 +350,7 @@ mod native {
     }
 }
 #[cfg(windows)]
-pub use native::{dialog, exchange, Pipe};
+pub use native::{dialog, exchange, exchange_wg, Pipe, TakeoverGuard, takeover_active, service_error};
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,
 // predefined broad trustees, or free-form security descriptors.

@@ -32,3 +32,10 @@ mod udp;
 
 #[cfg(test)]
 mod integration;
+
+mod egress;
+
+#[cfg(windows)]
+mod setup;
+#[cfg(windows)]
+pub use setup::setup;

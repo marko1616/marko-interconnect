@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 
-	tun "github.com/sagernet/sing-tun"
 	"golang.org/x/net/proxy"
 	"marko.local/capture"
 )
@@ -25,6 +24,7 @@ func run(input *bufio.Reader) error {
 		Ingress  netip.AddrPort
 		Password string
 		Private  []netip.Prefix
+		Egress   string
 	}
 	if err = json.Unmarshal(line, &config); err != nil {
 		return err
@@ -36,14 +36,11 @@ func run(input *bufio.Reader) error {
 		return err
 	}
 	defer port.Close()
-	ring, err := tun.New(tun.Options{Name: "MarkoV1ForwardTun", MTU: 1500, EXP_ExternalConfiguration: true})
+	ring, err := openRing(config.Egress, config.Private)
 	if err != nil {
 		return err
 	}
 	defer ring.Close()
-	if err = ring.Start(); err != nil {
-		return err
-	}
 	errs := make(chan error, 3)
 	go func() { _, err := io.Copy(io.Discard, input); errs <- err }()
 	go func() {
@@ -81,6 +78,15 @@ func run(input *bufio.Reader) error {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--probe" {
+		data, err := probe(os.Args[2])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Stdout.Write(data)
+		return
+	}
 	if run(bufio.NewReaderSize(os.Stdin, 65536)) != nil {
 		os.Exit(1)
 	}

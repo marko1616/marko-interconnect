@@ -1,3 +1,5 @@
+> Current route-capture implementation and operating instructions: [Windows egress runbook](windows-egress-runbook.md). The capture/physical-binding limitations below describe the retained 18e452f milestone, not the current opt-in `--takeover` path. WFP/kill-switch prerequisites were withdrawn by the user; none are installed by the new path.
+
 # Windows v1 forward client (explicit proxy usable; system takeover disabled)
 
 This is not a complete system-wide VPN or a verified Windows firewall. It keeps

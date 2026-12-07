@@ -87,6 +87,9 @@ pub(super) fn unpack(b: &[u8]) -> io::Result<(Target, &[u8])> {
 }
 impl Flow {
     fn open(route: &Route, dest: Target, dial: &Dial, core: SocketAddr) -> io::Result<Self> {
+        if *route == Route::Direct && dial.credentials("direct").is_some() {
+            return Self::open(&Route::Node("direct".to_owned()), dest, dial, core);
+        }
         let transport = match route {
             Route::Direct => {
                 let Host::Ip(ip) = dest.host else {

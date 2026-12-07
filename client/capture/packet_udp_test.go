@@ -207,3 +207,41 @@ func TestPacketUDPPrivateAndFailureNeverDirect(t *testing.T) {
 		}
 	})
 }
+
+func TestManagedDNSPacketUsesLoopbackResolver(t *testing.T) {
+	resolver, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resolver.Close()
+	done := make(chan error, 1)
+	go func() {
+		b := make([]byte, 100)
+		resolver.SetDeadline(time.Now().Add(3 * time.Second))
+		n, from, e := resolver.ReadFromUDP(b)
+		if e == nil && string(b[:n]) != "query" {
+			e = io.ErrUnexpectedEOF
+		}
+		if e == nil {
+			_, e = resolver.WriteToUDP([]byte("answer"), from)
+		}
+		done <- e
+	}()
+	c, e := udpSession(t, resolver.LocalAddr().(*net.UDPAddr).AddrPort(), netip.MustParseAddrPort("172.31.255.2:53"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, e = c.Write([]byte("query")); e != nil {
+		t.Fatal(e)
+	}
+	b := make([]byte, 100)
+	n, e := c.Read(b)
+	if e != nil || string(b[:n]) != "answer" {
+		t.Fatal(n, e)
+	}
+	if e = <-done; e != nil {
+		t.Fatal(e)
+	}
+}

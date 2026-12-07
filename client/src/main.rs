@@ -1,5 +1,13 @@
 fn main() {
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("v1-setup")) {
+        if let Err(e) = marko_interconnect_dispatcher_client::v1::setup() {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("v1-validate")) {
         let result = v1(false);
         match result {

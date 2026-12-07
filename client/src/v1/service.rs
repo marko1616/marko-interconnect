@@ -80,7 +80,7 @@ fn service_main(wg: bool) {
                     0
                 },
                 wait_hint: if state == ServiceState::StartPending {
-                    Duration::from_secs(30)
+                    Duration::from_secs(90)
                 } else {
                     Duration::ZERO
                 },
@@ -93,14 +93,30 @@ fn service_main(wg: bool) {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         let ready = || publish(ServiceState::Running, false);
         if wg {
-            let [config, exe] = args.as_slice() else {
+            let [config, exe, rest @ ..] = args.as_slice() else {
                 return Err("invalid WG service arguments");
             };
             let exe = absolute_file(exe)?;
-            // WG never loads forward policy, dial, or forward settings.
+            let binding = match rest {
+                [] => None,
+                [flag, path] if flag == "--egress" => {
+                    Some(super::egress::Binding::load(absolute_file(path)?)?)
+                }
+                _ => return Err("invalid WG uplink option"),
+            };
+            if binding.is_none() && marko_windows_selector_pipe::takeover_active()? {
+                return Err("stop forward takeover before starting unbound WG");
+            }
+            // WG owns its binding and never reads or changes forward state.
             match WireGuard::parse(&read(absolute_file(config)?)?)? {
                 WireGuard::NotConfigured => Ok(()),
-                WireGuard::Configured(config) => wg_process(exe, config.config(), stop, ready),
+                WireGuard::Configured(config) => {
+                    let mut config = config.config().clone();
+                    if let Some(b) = &binding {
+                        super::egress::bind_config(&mut config, b.name())?;
+                    }
+                    wg_process(exe, &config, binding, stop, ready)
+                }
             }
         } else {
             if let [mode, exe, addr, bits, luid] = args.as_slice() {
@@ -147,12 +163,25 @@ fn service_main(wg: bool) {
                 )?),
                 _ => return Err("invalid forward service arguments"),
             };
+            let binding = match rest {
+                [_, flag, path] if flag == "--takeover" => {
+                    Some(super::egress::Binding::load(absolute_file(path)?)?)
+                }
+                _ => None,
+            };
+            let helper = binding.as_ref().map(|b| b.helper().to_owned());
             let capture = match rest {
                 [_, flag, exe] if flag == "--capture-helper" => Some(absolute_file(exe)?),
+                [_, flag, _] if flag == "--takeover" => helper.as_deref(),
                 [_, _, _] => return Err("invalid capture option"),
                 _ => None,
             };
-            forward::supervise(
+            let pair = if let Some(b) = &binding {
+                pair.with_egress(b.name())?
+            } else {
+                pair
+            };
+            forward::supervise_bound(
                 pair,
                 absolute_file(exe)?,
                 port.to_str()
@@ -166,10 +195,15 @@ fn service_main(wg: bool) {
                 refresh,
                 stop,
                 ready,
+                binding,
             )
         }
     };
-    let _ = publish(ServiceState::Stopped, run().is_err());
+    let result = run();
+    if let Err(e) = result {
+        marko_windows_selector_pipe::service_error(if wg { WG } else { FORWARD_SERVICE_NAME }, e);
+    }
+    let _ = publish(ServiceState::Stopped, result.is_err());
 }
 
 fn absolute_file(path: &OsString) -> Result<&Path, &'static str> {
@@ -197,6 +231,7 @@ fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
 fn wg_process(
     exe: &Path,
     config: &serde_json::Value,
+    binding: Option<super::egress::Binding>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -239,8 +274,35 @@ fn wg_process(
         return Err("WG core exited during startup");
     }
     // Running here means only that the worker exists, not peer/route/SSH readiness.
+    let mut status_pipe = if binding.is_some() {
+        Some(marko_windows_selector_pipe::Pipe::wg_status()?)
+    } else {
+        None
+    };
+    let receipt = if let Some(b) = &binding {
+        b.check_local()?;
+        b.wg_status(config)?
+    } else {
+        Vec::new()
+    };
     ready()?;
+    let mut last_check = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if last_check.elapsed() > Duration::from_secs(3) {
+            if let Some(b) = &binding {
+                b.check_local()?;
+            }
+            last_check = Instant::now();
+        }
+        if let Some(pipe) = &mut status_pipe {
+            pipe.poll(|r| {
+                if r == b"status" {
+                    receipt.clone()
+                } else {
+                    b"rejected".to_vec()
+                }
+            })?;
+        }
         if child
             .0
             .try_wait()
