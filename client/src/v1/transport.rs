@@ -156,3 +156,93 @@ impl Catalog {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires actual fixture files and a loopback TLS fixture"]
+fn publisher_https_ready_pair() {
+    use rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::Arc,
+    };
+    let fixtures = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
+    let tls = std::path::PathBuf::from(std::env::var_os("V1_TEST_TLS").unwrap());
+    let der = |file| std::fs::read(tls.join(file)).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(der("ca.der"))).unwrap();
+    let client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der("server.der"))],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der("server-key.der"))),
+            )
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = [
+        ("/v1/profiles", "directory"),
+        ("/v1/profiles/policy/blacklist-full", "policy"),
+        ("/v1/profiles/sing-box/blacklist-full", "dial"),
+        ("/v1/profiles", "directory"),
+    ];
+    let server_thread = std::thread::spawn(move || {
+        for (endpoint, name) in routes {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(Arc::clone(&server)).unwrap(), tcp);
+            let mut lines = Vec::new();
+            {
+                let mut input = BufReader::new(&mut tls);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line.to_ascii_lowercase());
+                }
+            }
+            assert_eq!(lines[0], format!("get {endpoint} http/1.1\r\n"));
+            assert!(lines
+                .iter()
+                .any(|s| s == "authorization: bearer local-fixture\r\n"));
+            let body = std::fs::read(fixtures.join(format!("{name}.json"))).unwrap();
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            tls.write_all(&body).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+    let mut source = Source::new(
+        &format!("https://localhost:{}", address.port()),
+        "local-fixture".into(),
+    )
+    .unwrap();
+    source.http = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .tls_config(Arc::new(client))
+        .build();
+    assert!(source.ready_pair("device-1", "blacklist-full").is_ok());
+    assert_eq!(
+        source.ready_pair("wrong", "blacklist-full").err(),
+        Some("API device mismatch")
+    );
+    server_thread.join().unwrap();
+}
