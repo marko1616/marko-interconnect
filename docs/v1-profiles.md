@@ -36,3 +36,7 @@ the previous validated decode and retries after five minutes. With no cached
 decode, the affected v1 variant stays pending (or retains its last accepted
 pair for the same configuration); legacy publication remains available.
 Unsupported rule-set operators are rejected rather than silently dropped.
+
+Native bootstrap DNS in both sing-box projections uses a direct connection
+without an explicit outbound detour. The separate `direct` outbound stays
+available for client routing and still uses `bootstrap` to resolve names.

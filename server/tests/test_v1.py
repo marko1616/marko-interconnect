@@ -4,12 +4,16 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from server.constants import CORE
 from server.http_api import handler_for
 from server.publisher import Publisher
 from server.probes import check_profile
@@ -160,6 +164,71 @@ class V1Tests(unittest.TestCase):
             self.assertFalse(self.publisher.refresh())
         self.assertEqual(self.get("/v1/profiles/sing-box/wireguard")[0], 200)
         self.assertEqual(self.get("/v1/profiles/policy/global-full")[0], 503)
+
+    def test_native_dns_starts(self):
+        self.assertTrue(self.publisher.refresh(), self.publisher.status())
+        root = "/v1/profiles/sing-box/"
+        status, body = self.get(root + "blacklist-full")
+        self.assertEqual(status, 200, body)
+        dial = json.loads(body)
+        dial.pop("format_version")
+        status, body = self.get(root + "wireguard")
+        self.assertEqual(status, 200, body)
+        wg = json.loads(body)["sing_box_config"]
+        # Check the full configuration, but start only its DNS/outbounds:
+        # this test must never create a real system WireGuard interface.
+        check_profile(wg)
+        wg.pop("endpoints")
+        for name, config in (("dial", dial), ("wireguard DNS", wg)):
+            with self.subTest(config=name):
+                (bootstrap,) = config["dns"]["servers"]
+                self.assertNotIn("detour", bootstrap)
+                self.assert_native_ready(config)
+
+    def assert_native_ready(self, config):
+        with socket.socket() as doh:
+            doh.bind(("127.0.0.1", 0))
+            doh.listen()
+            doh.settimeout(3)
+            self.assert_native_bootstrap(config, doh)
+
+    def assert_native_bootstrap(self, config, doh):
+        # Replace only the remote address. A SOCKS hostname forces bootstrap
+        # to dial; some cores defer detour validation until that first lookup.
+        (bootstrap,) = config["dns"]["servers"]
+        bootstrap.update(server="127.0.0.1", server_port=doh.getsockname()[1])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        path = self.path / "native-start.json"
+        path.write_bytes(encode(dict(
+            config,
+            log={"level": "info"},
+            route={"final": "direct"},
+            inbounds=[{"type": "socks", "listen": "127.0.0.1", "listen_port": port}],
+        )))
+        # Wait for final startup as well as the listener: bind alone can
+        # succeed before all DNS transports have started.
+        log_path = self.path / "native-start.log"
+        with log_path.open("wb") as log, subprocess.Popen(
+            [CORE, "run", "-c", str(path)], stdout=log, stderr=subprocess.STDOUT,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 5
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if b"sing-box started" in log_path.read_bytes():
+                        with socket.create_connection(("127.0.0.1", port), timeout=1):
+                            return
+                    time.sleep(.02)
+                self.fail(log_path.read_text(errors="replace"))
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
 
     def test_failed_srs_preserves_legacy(self):
         from unittest.mock import patch

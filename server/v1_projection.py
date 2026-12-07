@@ -28,8 +28,10 @@ def bootstrap(dns):
 
 
 def dial_base(dns):
+    # Bootstrap uses the native direct dialer, independent of route.final.
+    # An explicit detour can be rejected for an empty direct outbound.
     return {
-        "dns": {"servers": [dict(bootstrap(dns), tag="bootstrap", detour="direct")]},
+        "dns": {"servers": [dict(bootstrap(dns), tag="bootstrap")]},
         "outbounds": [
             {"type": "direct", "tag": "direct", "domain_resolver": "bootstrap"}
         ],
