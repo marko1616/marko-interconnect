@@ -13,3 +13,6 @@ pub use forward::serve;
 mod service;
 #[cfg(windows)]
 pub use service::dispatch_service;
+
+#[cfg(any(windows, test))]
+mod selection;

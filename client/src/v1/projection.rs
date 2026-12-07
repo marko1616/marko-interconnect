@@ -78,6 +78,10 @@ impl Pair {
         }
         Ok(Self { policy, projection })
     }
+    #[cfg(any(windows, test))]
+    pub(super) fn into_policy(self) -> Policy {
+        self.policy
+    }
     pub fn policy(&self) -> &Policy {
         &self.policy
     }

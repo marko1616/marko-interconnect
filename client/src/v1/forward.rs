@@ -1,4 +1,4 @@
-use super::{Context, Decision, Dial, Pair, Route};
+use super::{Context, Decision, Dial, Pair, Policy, Route};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
@@ -121,15 +121,15 @@ fn outbound_connect(stream: &mut TcpStream, target: &Target) -> io::Result<()> {
     read_n::<2>(stream)?;
     Ok(())
 }
-fn route(pair: &Pair, dial: &Dial, core: SocketAddr, mut dest: Target) -> io::Result<TcpStream> {
+fn plan(policy: &Policy, mut dest: Target) -> io::Result<(Route, Target)> {
     let (domain, ip) = match &dest.host {
         Host::Ip(ip) => (None, Some(*ip)),
         Host::Domain(domain) => (
             Some(domain.as_str()),
-            pair.policy().hosts(domain).and_then(|v| v.first()).copied(),
+            policy.hosts(domain).and_then(|v| v.first()).copied(),
         ),
     };
-    let Decision::Route { route, address, .. } = pair.policy().decide(
+    let Decision::Route { route, address, .. } = policy.decide(
         Context {
             domain,
             ip,
@@ -143,6 +143,9 @@ fn route(pair: &Pair, dial: &Dial, core: SocketAddr, mut dest: Target) -> io::Re
     if let Some(ip) = address {
         dest.host = Host::Ip(ip);
     }
+    Ok((route, dest))
+}
+fn connect((route, dest): (Route, Target), dial: &Dial, core: SocketAddr) -> io::Result<TcpStream> {
     match route {
         Route::Node(id) => {
             let (u, p) = dial.credentials(&id).ok_or_else(invalid)?;
@@ -217,10 +220,10 @@ impl IngressAuth {
 
 fn handle(
     mut stream: TcpStream,
-    pair: &Pair,
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
+    choose: impl FnOnce(Target) -> io::Result<(Route, Target)>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
@@ -256,7 +259,7 @@ fn handle(
     if dest.port == 0 {
         return Err(invalid());
     }
-    let egress = match route(pair, dial, core, dest) {
+    let egress = match choose(dest).and_then(|planned| connect(planned, dial, core)) {
         Ok(egress) => egress,
         Err(e) => {
             stream.write_all(&FAILURE)?;
@@ -350,7 +353,8 @@ pub(super) fn supervise(
     }
     ready()?;
     eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
-    let state = Arc::new((pair, dial, auth));
+    let policy = super::selection::Selection::new(pair.into_policy());
+    let state = Arc::new((policy, dial, auth));
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
@@ -363,7 +367,9 @@ pub(super) fn supervise(
                 count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let _ = handle(stream, &state.0, &state.1, addr, state.2.as_ref());
+                        let _ = handle(stream, &state.1, addr, state.2.as_ref(), |dest| {
+                            state.0.inspect(|policy| plan(policy, dest))?
+                        });
                         counter.fetch_sub(1, Ordering::Relaxed);
                     })
                     .is_err()
@@ -389,17 +395,21 @@ mod tests {
     fn fixture(socks_port: Option<u16>) -> (Pair, String) {
         use serde_json::json;
         let id = "a".repeat(64);
+        let alternate = "b".repeat(64);
         let policy = json!({
             "format_version":1,"device_id":"test","profile_key":"global-full",
-            "nodes":{(&id):{"display_name":"test-node"}},
-            "groups":{"proxy":{"members":[{"node":id}],"default":{"node":id}}},
+            "nodes":{(&id):{"display_name":"test-node"},(&alternate):{"display_name":"alternate"}},
+            "groups":{
+                "proxy":{"members":[{"node":id},{"group":"nested"}],"default":{"node":id}},
+                "nested":{"members":[{"node":alternate}],"default":{"node":alternate}}
+            },
             "rules":[],"final":{"group":"proxy"},
             "dns":{"hosts":{},"bootstrap":{"type":"https","server":"192.0.2.1","path":"/dns-query"},
             "upstream":{"type":"https","server":"192.0.2.2","path":"/dns-query"},
             "fake_ip":{"ipv4_pool":"198.18.0.0/15","ipv6_pool":"fd00:198:18::/48"}}
         });
         let mut projection = json!({"format_version":1,"dns":{"servers":[{"type":"https","tag":"bootstrap","server":"127.0.0.1"}]},"outbounds":[{"tag":"direct","type":"direct"},
-            {"tag":id,"type":"socks"}]});
+            {"tag":id,"type":"socks"},{"tag":alternate,"type":"socks","server":"127.0.0.1","server_port":1}]});
         if let Some(port) = socks_port {
             projection["outbounds"][1]["server"] = json!("127.0.0.1");
             projection["outbounds"][1]["server_port"] = json!(port);
@@ -412,6 +422,38 @@ mod tests {
         )
         .unwrap();
         (pair, id)
+    }
+
+    #[test]
+    fn selector_switches_new_plans_and_rejects_invalid_operations() {
+        let (pair, id) = fixture(None);
+        let state = super::super::selection::Selection::new(pair.into_policy());
+        let pick = || {
+            state
+                .inspect(|policy| {
+                    plan(
+                        policy,
+                        Target {
+                            host: Host::Ip("192.0.2.12".parse().unwrap()),
+                            port: 80,
+                        },
+                    )
+                    .unwrap()
+                    .0
+                })
+                .unwrap()
+        };
+        let old = pick();
+        assert!(state
+            .dispatch(br#"{"op":"select","group":"proxy","member":{"group":"nested"}}"#)
+            .is_ok());
+        assert!(state
+            .dispatch(br#"{"op":"select","group":"proxy","member":{"group":"wg"}}"#)
+            .is_err());
+        assert!(state.dispatch(br#"{"op":"start_wireguard"}"#).is_err());
+        assert!(state.dispatch(&[0; 4097]).is_err());
+        assert_eq!(old, Route::Node(id));
+        assert_eq!(pick(), Route::Node("b".repeat(64)));
     }
 
     #[test]
@@ -532,7 +574,10 @@ mod tests {
             });
             scope.spawn(|| {
                 let (stream, _) = client_side.accept().unwrap();
-                handle(stream, &pair, &dial, address, None).unwrap();
+                handle(stream, &dial, address, None, |dest| {
+                    plan(pair.policy(), dest)
+                })
+                .unwrap();
             });
             let mut client = TcpStream::connect(inbound).unwrap();
             client.set_read_timeout(Some(WAIT)).unwrap();
@@ -549,14 +594,17 @@ mod tests {
         // Even when a direct echo endpoint exists, a failed proxy must return an error.
         let local = TcpListener::bind("127.0.0.1:0").unwrap();
         let direct = local.local_addr().unwrap();
-        assert!(route(
-            &pair,
+        assert!(connect(
+            plan(
+                pair.policy(),
+                Target {
+                    host: Host::Ip(direct.ip()),
+                    port: direct.port()
+                }
+            )
+            .unwrap(),
             &dial,
             address,
-            Target {
-                host: Host::Ip(direct.ip()),
-                port: direct.port()
-            }
         )
         .is_err());
     }
