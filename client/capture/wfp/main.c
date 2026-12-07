@@ -103,10 +103,11 @@ static bool decimal(const char *s) {
     return true;
 }
 int main(int argc,char **argv) {
-    if (argc!=5 || (strcmp(argv[1],"install") && strcmp(argv[1],"remove"))) {
+    if (argc!=5 || (strcmp(argv[1],"install") && strcmp(argv[1],"remove") && strcmp(argv[1],"inspect"))) {
         fputs("explicit operation, network IPv4 address, prefix length, and TUN LUID required\n",stderr);
         return 2;
     }
+    const bool inspect_only=!strcmp(argv[1],"inspect");
     enum operation op=!strcmp(argv[1],"install") ? INSTALL : REMOVE;
     IN_ADDR addr;
     if (!decimal(argv[3]) || strlen(argv[3])>2 || !decimal(argv[4]) ||
@@ -121,9 +122,12 @@ int main(int argc,char **argv) {
     HANDLE engine=NULL;
     DWORD rc=FwpmEngineOpen0(NULL,RPC_C_AUTHN_WINNT,NULL,NULL,&engine);
     if (rc) goto out;
-    rc=FwpmTransactionBegin0(engine,0);
+    rc=FwpmTransactionBegin0(engine,inspect_only ? 1u : 0u); /* FWPM_TXN_READ_ONLY */
     if (rc) goto out;
-    switch (decide(op,inspect_layer(engine),inspect_filter(engine,net,luid))) {
+    if (inspect_only) {
+        rc=(inspect_layer(engine)==OWNED && inspect_filter(engine,net,luid)==OWNED)
+            ? 0 : ERROR_ACCESS_DENIED;
+    } else switch (decide(op,inspect_layer(engine),inspect_filter(engine,net,luid))) {
     case DENY: rc=ERROR_ACCESS_DENIED; break;
     case NOOP: break;
     case ADD:

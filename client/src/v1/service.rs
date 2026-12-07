@@ -103,6 +103,11 @@ fn service_main(wg: bool) {
                 WireGuard::Configured(config) => wg_process(exe, config.config(), stop, ready),
             }
         } else {
+            if let [mode, exe, addr, bits, luid] = args.as_slice() {
+                if mode == "--wfp-inspect" {
+                    return super::wfp_inspect::inspect(absolute_file(exe)?, [addr, bits, luid]);
+                }
+            }
             let [device, profile, policy, dial, exe, port, password_file, rest @ ..] =
                 args.as_slice()
             else {

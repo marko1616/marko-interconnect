@@ -19,3 +19,6 @@ mod selection;
 
 #[cfg(any(windows, all(test, unix)))]
 mod capture;
+
+#[cfg(any(windows, all(unix, test)))]
+mod wfp_inspect;
