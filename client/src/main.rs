@@ -22,7 +22,7 @@ fn main() {
     #[cfg(windows)]
     if let Some(mode) = std::env::args().nth(1) {
         let wg = match mode.as_str() {
-            "v1-forward-service" => Some(false),
+            "v1-forward-service" | "v1-forward-api-service" => Some(false),
             "v1-wireguard-service" => Some(true),
             _ => None,
         };

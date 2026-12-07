@@ -108,17 +108,32 @@ fn service_main(wg: bool) {
                     return super::wfp_inspect::inspect(absolute_file(exe)?, [addr, bits, luid]);
                 }
             }
-            let [device, profile, policy, dial, exe, port, password_file, rest @ ..] =
+            let [first, profile, third, fourth, exe, port, password_file, rest @ ..] =
                 args.as_slice()
             else {
                 return Err("invalid forward service arguments");
             };
-            let pair = Pair::parse(
-                &read(absolute_file(policy)?)?,
-                &read(absolute_file(dial)?)?,
-                device.to_str().ok_or("invalid device")?,
-                profile.to_str().ok_or("invalid profile")?,
-            )?;
+            let profile = profile.to_str().ok_or("invalid profile")?;
+            let pair = if std::env::args_os().nth(1).as_deref()
+                == Some(std::ffi::OsStr::new("v1-forward-api-service"))
+            {
+                // BASE PROFILE EXPECTED_DEVICE TOKEN_FILE. Credentials never travel
+                // on the command line or survive as a downloaded disk projection.
+                let key = String::from_utf8(read(absolute_file(fourth)?)?)
+                    .map_err(|_| "invalid bearer token file")?;
+                let source = super::Source::new(
+                    first.to_str().ok_or("invalid API base")?,
+                    key.trim_end_matches(['\r', '\n']).to_owned(),
+                )?;
+                source.ready_pair(third.to_str().ok_or("invalid expected device")?, profile)?
+            } else {
+                Pair::parse(
+                    &read(absolute_file(third)?)?,
+                    &read(absolute_file(fourth)?)?,
+                    first.to_str().ok_or("invalid device")?,
+                    profile,
+                )?
+            };
             let pipe = match rest {
                 [] => None,
                 [sid] | [sid, _, _] => Some(marko_windows_selector_pipe::Pipe::new(

@@ -137,6 +137,9 @@ fn publisher_http_responses() {
     let root = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
     let read = |name: &str| std::fs::read(root.join(format!("{name}.json"))).unwrap();
     let dir = Catalog::parse(&read("directory")).unwrap();
+    assert!(dir.require_ready(&dir.device_id, "blacklist-full").is_ok());
+    assert!(dir.require_ready("other-device", "blacklist-full").is_err());
+    assert!(dir.require_ready(&dir.device_id, "unknown").is_err());
     let p = read("policy");
     let d = read("dial");
     let body: Value = serde_json::from_slice(&p).unwrap();

@@ -95,6 +95,10 @@ impl Catalog {
     }
 }
 impl Source {
+    pub fn ready_pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
+        self.catalog()?.require_ready(device, profile)?;
+        self.pair(device, profile)
+    }
     pub fn pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
         if !PROFILES.contains(&profile) {
             return Err("unknown profile");
@@ -135,4 +139,20 @@ pub enum Status {
     Ready,
     Pending,
     NotConfigured,
+}
+
+impl Catalog {
+    pub fn require_ready(&self, device: &str, profile: &str) -> Result<(), &'static str> {
+        if self.device_id != device {
+            return Err("API device mismatch");
+        }
+        if !self
+            .profiles
+            .iter()
+            .any(|p| p.key == profile && matches!(p.status, Status::Ready))
+        {
+            return Err("API profile not ready");
+        }
+        Ok(())
+    }
 }
