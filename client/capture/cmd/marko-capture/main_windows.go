@@ -1,0 +1,93 @@
+//go:build with_gvisor
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+
+	"golang.org/x/net/proxy"
+	"marko.local/capture"
+)
+
+func run(input *bufio.Reader) error {
+	line, err := input.ReadSlice('\n')
+	if err != nil {
+		return err
+	}
+	var config struct {
+		Ingress  netip.AddrPort
+		Password string
+		Private  []netip.Prefix
+		Egress   string
+	}
+	if err = json.Unmarshal(line, &config); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port, err := capture.New(ctx, config.Ingress, &proxy.Auth{User: "marko", Password: config.Password}, config.Private)
+	if err != nil {
+		return err
+	}
+	defer port.Close()
+	ring, err := openRing(config.Egress, config.Private)
+	if err != nil {
+		return err
+	}
+	defer ring.Close()
+	errs := make(chan error, 3)
+	go func() { _, err := io.Copy(io.Discard, input); errs <- err }()
+	go func() {
+		packet := make([]byte, 65536)
+		for {
+			n, err := ring.Read(packet)
+			if err != nil {
+				errs <- err
+				return
+			}
+			port.Inject(packet[:n])
+		}
+	}()
+	go func() {
+		for {
+			packet := port.Receive(ctx)
+			if packet == nil {
+				return
+			}
+			n, err := ring.Write(packet)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if n != 0 && n != len(packet) {
+				errs <- io.ErrShortWrite
+				return
+			}
+		}
+	}()
+	if _, err = fmt.Fprintln(os.Stdout, "ready"); err != nil {
+		return err
+	}
+	return <-errs
+}
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--probe" {
+		data, err := probe(os.Args[2])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Stdout.Write(data)
+		return
+	}
+	if run(bufio.NewReaderSize(os.Stdin, 65536)) != nil {
+		os.Exit(1)
+	}
+}

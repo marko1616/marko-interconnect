@@ -3,3 +3,5 @@
 pub mod application;
 pub mod cli;
 pub mod contracts;
+
+pub mod v1;

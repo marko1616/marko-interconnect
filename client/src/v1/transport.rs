@@ -1,0 +1,256 @@
+use super::{Pair, WireGuard};
+use std::{io::Read, time::Duration};
+use url::Url;
+
+pub const PROFILES: [&str; 6] = [
+    "global-full",
+    "global-proxyonly",
+    "blacklist-full",
+    "blacklist-proxyonly",
+    "whitelist-full",
+    "whitelist-proxyonly",
+];
+
+pub struct Source {
+    base: Url,
+    key: String,
+    http: ureq::Agent,
+}
+impl Source {
+    #[cfg(test)]
+    pub(super) fn test_trust(&mut self, tls: std::sync::Arc<rustls::ClientConfig>) {
+        self.http = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(5))
+            .tls_config(tls)
+            .build();
+    }
+    pub fn new(base: &str, key: String) -> Result<Self, &'static str> {
+        let mut base = Url::parse(base).map_err(|_| "invalid API URL")?;
+        if base.scheme() != "https"
+            || base.host().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err("HTTPS API base required");
+        }
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid bearer token");
+        }
+        let path = base.path().trim_end_matches('/');
+        let path = if path.ends_with("/v1") {
+            format!("{path}/")
+        } else {
+            format!("{path}/v1/")
+        };
+        base.set_path(&path);
+        Ok(Self {
+            base,
+            key,
+            http: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout(Duration::from_secs(30))
+                .build(),
+        })
+    }
+    fn get(&self, suffix: &str) -> Result<Vec<u8>, &'static str> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let url = self.base.join(suffix).map_err(|_| "invalid endpoint")?;
+        let response = self
+            .http
+            .get(url.as_str())
+            .set("Authorization", &format!("Bearer {}", self.key))
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(401 | 403, _) => "API access denied",
+                _ => "API request failed",
+            })?;
+        if response.status() != 200 {
+            return Err("unexpected API status");
+        }
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(LIMIT + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| "response read failed")?;
+        if body.len() as u64 > LIMIT {
+            return Err("response too large");
+        }
+        Ok(body)
+    }
+    pub fn catalog(&self) -> Result<Catalog, &'static str> {
+        Catalog::parse(&self.get("profiles")?)
+    }
+}
+impl Catalog {
+    pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let catalog: Catalog =
+            serde_json::from_slice(bytes).map_err(|_| "invalid profile directory")?;
+        let unique: std::collections::BTreeSet<_> =
+            catalog.profiles.iter().map(|p| p.key.as_str()).collect();
+        if catalog.device_id.is_empty()
+            || catalog.profiles.len() != PROFILES.len()
+            || unique.iter().copied().ne(PROFILES
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>())
+        {
+            return Err("invalid profile directory");
+        }
+        Ok(catalog)
+    }
+}
+impl Source {
+    pub fn ready_pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
+        self.catalog()?.require_ready(device, profile)?;
+        self.pair(device, profile)
+    }
+    pub fn pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
+        if !PROFILES.contains(&profile) {
+            return Err("unknown profile");
+        }
+        let fetch = || {
+            Pair::parse(
+                &self.get(&format!("profiles/policy/{profile}"))?,
+                &self.get(&format!("profiles/sing-box/{profile}"))?,
+                device,
+                profile,
+            )
+        };
+        match fetch() {
+            Err("policy/dial node mismatch") => {
+                std::thread::sleep(Duration::from_millis(350));
+                fetch()
+            }
+            result => result,
+        }
+    }
+    pub fn wireguard(&self) -> Result<WireGuard, &'static str> {
+        WireGuard::parse(&self.get("profiles/sing-box/wireguard")?)
+    }
+}
+#[derive(serde::Deserialize)]
+pub struct Catalog {
+    pub device_id: String,
+    pub profiles: Vec<Entry>,
+}
+#[derive(serde::Deserialize)]
+pub struct Entry {
+    pub key: String,
+    pub status: Status,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Ready,
+    Pending,
+    NotConfigured,
+}
+
+impl Catalog {
+    pub fn require_ready(&self, device: &str, profile: &str) -> Result<(), &'static str> {
+        if self.device_id != device {
+            return Err("API device mismatch");
+        }
+        if !self
+            .profiles
+            .iter()
+            .any(|p| p.key == profile && matches!(p.status, Status::Ready))
+        {
+            return Err("API profile not ready");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires actual fixture files and a loopback TLS fixture"]
+fn publisher_https_ready_pair() {
+    use rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::Arc,
+    };
+    let fixtures = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
+    let tls = std::path::PathBuf::from(std::env::var_os("V1_TEST_TLS").unwrap());
+    let der = |file| std::fs::read(tls.join(file)).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(der("ca.der"))).unwrap();
+    let client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der("server.der"))],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der("server-key.der"))),
+            )
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = [
+        ("/v1/profiles", "directory"),
+        ("/v1/profiles/policy/blacklist-full", "policy"),
+        ("/v1/profiles/sing-box/blacklist-full", "dial"),
+        ("/v1/profiles", "directory"),
+    ];
+    let server_thread = std::thread::spawn(move || {
+        for (endpoint, name) in routes {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(Arc::clone(&server)).unwrap(), tcp);
+            let mut lines = Vec::new();
+            {
+                let mut input = BufReader::new(&mut tls);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line.to_ascii_lowercase());
+                }
+            }
+            assert_eq!(lines[0], format!("get {endpoint} http/1.1\r\n"));
+            assert!(lines
+                .iter()
+                .any(|s| s == "authorization: bearer local-fixture\r\n"));
+            let body = std::fs::read(fixtures.join(format!("{name}.json"))).unwrap();
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            tls.write_all(&body).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+    let mut source = Source::new(
+        &format!("https://localhost:{}", address.port()),
+        "local-fixture".into(),
+    )
+    .unwrap();
+    source.http = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .tls_config(Arc::new(client))
+        .build();
+    assert!(source.ready_pair("device-1", "blacklist-full").is_ok());
+    assert_eq!(
+        source.ready_pair("wrong", "blacklist-full").err(),
+        Some("API device mismatch")
+    );
+    server_thread.join().unwrap();
+}
