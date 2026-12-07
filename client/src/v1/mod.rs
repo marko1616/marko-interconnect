@@ -1,0 +1,11 @@
+//! V1 Windows policy consumer. Wire documents never confer dialing authority.
+mod policy;
+pub use policy::{Action, Context, Decision, Dns, Member, Policy, Route};
+mod projection;
+pub use projection::{Dial, Pair, WireGuard};
+mod transport;
+pub use transport::{Catalog, Entry, Source, Status};
+#[cfg(any(windows, test))]
+mod forward;
+#[cfg(windows)]
+pub use forward::serve;

@@ -1,0 +1,407 @@
+use super::{Context, Decision, Dial, Pair, Route};
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
+    time::Duration,
+};
+#[cfg(windows)]
+use std::{
+    net::TcpListener,
+    num::NonZeroU16,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+
+const WAIT: Duration = Duration::from_secs(5);
+const FAILURE: [u8; 10] = [5, 2, 0, 1, 0, 0, 0, 0, 0, 0];
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+enum Host {
+    Ip(IpAddr),
+    Domain(String),
+}
+struct Target {
+    host: Host,
+    port: u16,
+}
+fn read_n<const N: usize>(io: &mut TcpStream) -> io::Result<[u8; N]> {
+    let mut data = [0; N];
+    io.read_exact(&mut data)?;
+    Ok(data)
+}
+fn target(io: &mut TcpStream, kind: u8) -> io::Result<Target> {
+    let host = match kind {
+        1 => Host::Ip(Ipv4Addr::from(read_n::<4>(io)?).into()),
+        4 => Host::Ip(Ipv6Addr::from(read_n::<16>(io)?).into()),
+        3 => {
+            let [n] = read_n(io)?;
+            let mut bytes = vec![0; n as usize];
+            io.read_exact(&mut bytes)?;
+            let s = String::from_utf8(bytes).map_err(|_| invalid())?;
+            if s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            {
+                return Err(invalid());
+            }
+            match s.parse() {
+                Ok(ip) => Host::Ip(ip),
+                Err(_) => Host::Domain(s),
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Target {
+        host,
+        port: u16::from_be_bytes(read_n(io)?),
+    })
+}
+fn outbound_auth(address: SocketAddr, user: &str, password: &str) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&address, WAIT)?;
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    stream.write_all(&[5, 1, 2])?;
+    if read_n::<2>(&mut stream)? != [5, 2] {
+        return Err(invalid());
+    }
+    let mut buf = vec![1, user.len() as u8];
+    buf.extend(user.bytes());
+    buf.push(password.len() as u8);
+    buf.extend(password.bytes());
+    stream.write_all(&buf)?;
+    if read_n::<2>(&mut stream)? != [1, 0] {
+        return Err(invalid());
+    }
+    Ok(stream)
+}
+fn outbound_connect(stream: &mut TcpStream, target: &Target) -> io::Result<()> {
+    let mut buf = vec![5, 1, 0];
+    match &target.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            buf.push(1);
+            buf.extend(ip.octets());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            buf.push(4);
+            buf.extend(ip.octets());
+        }
+        Host::Domain(name) => {
+            buf.extend([3, name.len() as u8]);
+            buf.extend(name.bytes());
+        }
+    }
+    buf.extend(target.port.to_be_bytes());
+    stream.write_all(&buf)?;
+    let [5, 0, 0, kind] = read_n(stream)? else {
+        return Err(invalid());
+    };
+    // BND.ADDR is informational and never reused as a destination.
+    match kind {
+        1 => {
+            read_n::<4>(stream)?;
+        }
+        4 => {
+            read_n::<16>(stream)?;
+        }
+        3 => {
+            let [n] = read_n(stream)?;
+            stream.read_exact(&mut vec![0; n as usize])?;
+        }
+        _ => return Err(invalid()),
+    }
+    read_n::<2>(stream)?;
+    Ok(())
+}
+fn route(pair: &Pair, dial: &Dial, core: SocketAddr, mut dest: Target) -> io::Result<TcpStream> {
+    let (domain, ip) = match &dest.host {
+        Host::Ip(ip) => (None, Some(*ip)),
+        Host::Domain(domain) => (
+            Some(domain.as_str()),
+            pair.policy().hosts(domain).and_then(|v| v.first()).copied(),
+        ),
+    };
+    let Decision::Route { route, address, .. } = pair.policy().decide(
+        Context {
+            domain,
+            ip,
+            ..Context::default()
+        },
+        false,
+    ) else {
+        // No system resolver fallback if policy requires its DoH second pass.
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
+    if let Some(ip) = address {
+        dest.host = Host::Ip(ip);
+    }
+    match route {
+        Route::Node(id) => {
+            let (u, p) = dial.credentials(&id).ok_or_else(invalid)?;
+            let mut flow = outbound_auth(core, u, p)?;
+            outbound_connect(&mut flow, &dest)?;
+            Ok(flow)
+        }
+        Route::Direct => match dest.host {
+            Host::Ip(ip) => TcpStream::connect_timeout(&SocketAddr::new(ip, dest.port), WAIT),
+            Host::Domain(_) => Err(io::ErrorKind::PermissionDenied.into()),
+        },
+        _ => Err(io::ErrorKind::PermissionDenied.into()),
+    }
+}
+fn relay(mut ingress: TcpStream, mut egress: TcpStream) -> io::Result<()> {
+    for s in [&ingress, &egress] {
+        s.set_read_timeout(Some(Duration::from_secs(300)))?;
+        s.set_write_timeout(Some(WAIT))?;
+    }
+    let mut a = ingress.try_clone()?;
+    let mut b = egress.try_clone()?;
+    std::thread::scope(|scope| {
+        let up = scope.spawn(|| {
+            let result = io::copy(&mut a, &mut b);
+            let _ = b.shutdown(if result.is_ok() {
+                Shutdown::Write
+            } else {
+                Shutdown::Both
+            });
+            result
+        });
+        let down = io::copy(&mut egress, &mut ingress);
+        let _ = ingress.shutdown(if down.is_ok() {
+            Shutdown::Write
+        } else {
+            Shutdown::Both
+        });
+        let _ = up.join().map_err(|_| invalid())??;
+        down.map(|_| ())
+    })
+}
+fn handle(mut stream: TcpStream, pair: &Pair, dial: &Dial, core: SocketAddr) -> io::Result<()> {
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    let [5, n] = read_n(&mut stream)? else {
+        return Err(invalid());
+    };
+    let mut methods = vec![0; n as usize];
+    stream.read_exact(&mut methods)?;
+    if !methods.contains(&0) {
+        stream.write_all(&[5, 255])?;
+        return Err(invalid());
+    }
+    stream.write_all(&[5, 0])?;
+    let [5, 1, 0, kind] = read_n(&mut stream)? else {
+        stream.write_all(&FAILURE)?;
+        return Err(invalid());
+    };
+    let dest = target(&mut stream, kind)?;
+    if dest.port == 0 {
+        return Err(invalid());
+    }
+    let egress = match route(pair, dial, core, dest) {
+        Ok(egress) => egress,
+        Err(e) => {
+            stream.write_all(&FAILURE)?;
+            return Err(e);
+        }
+    };
+    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    relay(stream, egress)
+}
+
+#[cfg(windows)]
+struct Running(Child);
+#[cfg(windows)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(windows)]
+pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static str> {
+    let error = |_| "forward runtime failed";
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || stop_signal.store(true, Ordering::Relaxed))
+        .map_err(|_| "cannot register stop handler")?;
+    let ingress = TcpListener::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+    ingress.set_nonblocking(true).map_err(error)?;
+    let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
+    let addr = candidate.local_addr().map_err(error)?;
+    let dial = pair.prepare_dial(addr.port().try_into().map_err(|_| "invalid core port")?)?;
+    // Config is passed over stdin, never written to a shared temporary pathname.
+    let run = |action| -> Result<Running, &'static str> {
+        let mut core = Running(
+            Command::new(exe)
+                .args([action, "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(error)?,
+        );
+        serde_json::to_writer(
+            core.0.stdin.take().ok_or("core stdin unavailable")?,
+            dial.config(),
+        )
+        .map_err(|_| "core configuration write failed")?;
+        Ok(core)
+    };
+    let mut check = run("check")?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = check.0.try_wait().map_err(error)? {
+            if !status.success() {
+                return Err("core rejected config");
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("core check timeout");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    drop(candidate);
+    let mut core = run("run")?;
+    let (u, p) = pair
+        .policy()
+        .names()
+        .next()
+        .and_then(|(id, _)| dial.credentials(id))
+        .ok_or("no core credentials")?;
+    let deadline = Instant::now() + WAIT;
+    while outbound_auth(addr, u, p).is_err() {
+        if core.0.try_wait().map_err(error)?.is_some() || Instant::now() >= deadline {
+            return Err("core readiness failed");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
+    let state = Arc::new((pair, dial));
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    while !stop.load(Ordering::Relaxed) {
+        if core.0.try_wait().map_err(error)?.is_some() {
+            return Err("forward core exited");
+        }
+        match ingress.accept() {
+            Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
+                let state = Arc::clone(&state);
+                let counter = Arc::clone(&count);
+                count.fetch_add(1, Ordering::Relaxed);
+                if std::thread::Builder::new()
+                    .spawn(move || {
+                        let _ = handle(stream, &state.0, &state.1, addr);
+                        counter.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    count.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            Err(_) => return Err("forward accept failed"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn loopback_tcp_relay_through_authenticated_node_and_no_direct_fallback() {
+        use serde_json::json;
+        let id = "a".repeat(64);
+        let policy = json!({
+            "format_version":1,"device_id":"test","profile_key":"global-full",
+            "nodes":{(&id):{"display_name":"test-node"}},
+            "groups":{"proxy":{"members":[{"node":id}],"default":{"node":id}}},
+            "rules":[],"final":{"group":"proxy"},
+            "dns":{"hosts":{},"bootstrap":{"type":"https","server":"192.0.2.1","path":"/dns-query"},
+            "upstream":{"type":"https","server":"192.0.2.2","path":"/dns-query"},
+            "fake_ip":{"ipv4_pool":"198.18.0.0/15","ipv6_pool":"fd00:198:18::/48"}}
+        });
+        let projection = json!({"format_version":1,"outbounds":[{"tag":"direct","type":"direct"},
+            {"tag":id,"type":"socks"}]});
+        let pair = Pair::parse(
+            &serde_json::to_vec(&policy).unwrap(),
+            &serde_json::to_vec(&projection).unwrap(),
+            "test",
+            "global-full",
+        )
+        .unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = upstream.local_addr().unwrap();
+        let dial = pair
+            .prepare_dial(address.port().try_into().unwrap())
+            .unwrap();
+        let client_side = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inbound = client_side.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = upstream.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                assert_eq!(read_n::<3>(&mut stream).unwrap(), [5, 1, 2]);
+                stream.write_all(&[5, 2]).unwrap();
+                let (u, p) = dial.credentials(&id).unwrap();
+                let mut expected = vec![1, u.len() as u8];
+                expected.extend(u.bytes());
+                expected.push(p.len() as u8);
+                expected.extend(p.bytes());
+                let mut actual = vec![0; expected.len()];
+                stream.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, expected);
+                stream.write_all(&[1, 0]).unwrap();
+                assert_eq!(
+                    read_n::<10>(&mut stream).unwrap(),
+                    [5, 1, 0, 1, 192, 0, 2, 12, 0, 80]
+                );
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                assert_eq!(read_n::<4>(&mut stream).unwrap(), *b"ping");
+                stream.write_all(b"pong").unwrap();
+            });
+            scope.spawn(|| {
+                let (stream, _) = client_side.accept().unwrap();
+                handle(stream, &pair, &dial, address).unwrap();
+            });
+            let mut client = TcpStream::connect(inbound).unwrap();
+            client.set_read_timeout(Some(WAIT)).unwrap();
+            client.write_all(&[5, 1, 0]).unwrap();
+            assert_eq!(read_n::<2>(&mut client).unwrap(), [5, 0]);
+            client
+                .write_all(&[5, 1, 0, 1, 192, 0, 2, 12, 0, 80])
+                .unwrap();
+            assert_eq!(read_n::<10>(&mut client).unwrap()[1], 0);
+            client.write_all(b"ping").unwrap();
+            assert_eq!(read_n::<4>(&mut client).unwrap(), *b"pong");
+        });
+        drop(upstream);
+        // Even when a direct echo endpoint exists, a failed proxy must return an error.
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct = local.local_addr().unwrap();
+        assert!(route(
+            &pair,
+            &dial,
+            address,
+            Target {
+                host: Host::Ip(direct.ip()),
+                port: direct.port()
+            }
+        )
+        .is_err());
+    }
+}
