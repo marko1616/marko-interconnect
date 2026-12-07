@@ -58,3 +58,15 @@ it needs separate attribution at a suitable layer or a narrowly pinned
 and independently verified transport design. An address-only allowlist
 cannot distinguish direct use of that same destination. No allow rules
 are generated, and production installation remains disabled.
+
+The offline identity contract rejects incomplete inventory, missing App ID,
+shared image identity and unresolved path aliases. It also compares volume
+and file identity, so distinct spellings or even distinct App IDs are not
+enough to approve a hard-link alias. Offline observations are synthetic;
+there is no command-line or configuration flag that provides trusted
+evidence. A Windows collector would need to prove the final path, protect
+the executable and parent path from unprivileged writes/replacement, and
+resolve reparse points and aliases using held handles. A distinct path only
+identifies a program and cannot grant privilege to one specific process
+using that image. BFE socket attribution and kernel WG attribution remain
+untested; the installer is still disabled.
