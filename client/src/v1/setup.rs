@@ -1,4 +1,6 @@
 //! Interactive operator entry. Never runs during build or ordinary service startup.
+mod choices;
+use choices::*;
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -12,27 +14,47 @@ fn input(label: &str) -> Result<String, String> {
     print!("{label}: ");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut s = String::new();
-    io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+    if io::stdin().read_line(&mut s).map_err(|e| e.to_string())? == 0 {
+        return Err("Input closed; cancelled".into());
+    }
     Ok(s.trim().to_owned())
+}
+fn choose<T: Copy>(prompt: &str, allowed: &[(&str, T)]) -> Result<T, String> {
+    loop {
+        let raw = input(prompt)?;
+        if raw.eq_ignore_ascii_case("q") {
+            return Err("Cancelled".into());
+        }
+        if let Some(value) = parse(&raw, allowed) {
+            return Ok(value);
+        }
+        println!("Unknown choice. Select a listed option or q to cancel.");
+    }
 }
 fn file(label: &str) -> Result<OsString, String> {
     let s = input(label)?;
-    let p = PathBuf::from(&s);
+    let s = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(&s);
+    let p = PathBuf::from(s);
     if !p.is_absolute() || !p.is_file() {
         return Err("An existing absolute file path is required".into());
     };
     Ok(s.into())
 }
 pub fn setup() -> Result<(), String> {
-    println!("Marko Windows services — run elevated. No firewall/kill switch is installed.\n1 Create forward (files)\n2 Create forward (HTTPS)\n3 Create independent WG\n4 Start existing service\n5 Stop existing service\n6 Inspect existing service\n7 Remove stopped service\nEnter anything else to cancel.");
+    println!("Marko Windows services — run elevated. No firewall/kill switch is installed.\n1 Create forward service (Wintun TUN or explicit proxy)\n3 Create independent WG\n4 Start existing service\n5 Stop existing service\n6 Inspect existing service\n7 Remove stopped service\nEnter anything else to cancel.");
     let mode = input("Choice")?;
-    let wg = mode == "3"
-        || (["4", "5", "6", "7"].contains(&mode.as_str())
-            && input("Service: forward or wg")? == "wg");
-    let name = if wg {
-        "MarkoV1WireGuard"
-    } else {
-        "MarkoV1Forward"
+    let target = match mode.as_str() {
+        "1" => Target::Forward,
+        "3" => Target::WireGuard,
+        "4" | "5" | "6" | "7" => choose("Target service: forward or wg (q cancels)", TARGET)?,
+        _ => return Ok(()),
+    };
+    let name = match target {
+        Target::WireGuard => "MarkoV1WireGuard",
+        Target::Forward => "MarkoV1Forward",
     };
     if ["4", "5", "6", "7"].contains(&mode.as_str()) {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -84,19 +106,24 @@ pub fn setup() -> Result<(), String> {
         }
         return Ok(());
     }
-    if !["1", "2", "3"].contains(&mode.as_str()) {
-        return Ok(());
-    }
     let mut args: Vec<OsString> = vec![];
-    if wg {
+    if target == Target::WireGuard {
         args.push("v1-wireguard-service".into());
         args.push(file("WG projection JSON")?);
         args.push(file("sing-box.exe")?);
         args.push("--egress".into());
         args.push(file("Physical uplink settings JSON")?);
     } else {
+        let traffic = choose(
+            "Traffic mode: 1 Wintun TUN route capture / 2 Explicit proxy only (q cancels)",
+            TRAFFIC,
+        )?;
+        let source = choose(
+            "Configuration source: 1 HTTPS API / 2 Local JSON files (q cancels)",
+            SOURCE,
+        )?;
         args.push(
-            if mode == "2" {
+            if source == Source::Https {
                 "v1-forward-api-service"
             } else {
                 "v1-forward-service"
@@ -104,7 +131,7 @@ pub fn setup() -> Result<(), String> {
             .into(),
         );
         args.push(
-            input(if mode == "2" {
+            input(if source == Source::Https {
                 "HTTPS base URL"
             } else {
                 "Device ID"
@@ -112,7 +139,7 @@ pub fn setup() -> Result<(), String> {
             .into(),
         );
         args.push(input("Profile ID")?.into());
-        if mode == "2" {
+        if source == Source::Https {
             args.push(input("Expected device ID")?.into());
             args.push(file("API token file (not the token)")?)
         } else {
@@ -120,14 +147,29 @@ pub fn setup() -> Result<(), String> {
             args.push(file("Dial JSON")?)
         }
         args.push(file("sing-box.exe")?);
-        args.push(input("Local mixed/DNS port (e.g. 17890)")?.into());
+        let port = input("Local mixed/DNS port (e.g. 17890)")?
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| "Invalid port (1-65535)")?;
+        args.push(port.to_string().into());
         args.push(file("Ingress password file")?);
         args.push(input("Operator user SID (for GUI access)")?.into());
-        if input("Enable route capture? Type TAKEOVER; otherwise explicit proxy only")?
-            == "TAKEOVER"
-        {
+        if traffic == Traffic::Wintun {
             args.push("--takeover".into());
             args.push(file("Physical uplink settings JSON")?);
+        }
+        let source_label = match source {
+            Source::Https => "HTTPS API",
+            Source::Files => "local JSON files",
+        };
+        let traffic_label = match traffic {
+            Traffic::Wintun => "Wintun TUN route capture",
+            Traffic::Explicit => "explicit proxy only",
+        };
+        println!(
+            "Summary: {name} | {traffic_label} | configuration from {source_label} | port {port}"
+        );
+        if traffic == Traffic::Wintun && source == Source::Https {
+            println!("HTTPS configuration is fetched before capture; hot refresh is disabled during capture.");
         }
     }
     println!("Creates {name} as LocalSystem, manual start, using this executable. Existing services are never replaced. No service is started by this action. WG must be started independently before capture when private networks exist.");

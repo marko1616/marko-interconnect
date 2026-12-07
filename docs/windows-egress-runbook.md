@@ -53,12 +53,13 @@ are installed by this implementation.
    administrator. Open it to use the interactive menu (not a pasted shell script).
    First create the WG service with its own WG projection and uplink settings.
    Creation does not start it. Start it separately using the same menu or Services.
-5. Create forward in the menu. Select file or HTTPS mode, a free loopback port,
-   ingress password file and operator SID for GUI access. `whoami /user` is a
-   read-only way to view the SID. Type TAKEOVER only when opting into routes;
-   otherwise the existing explicit mixed proxy remains available. Supply the uplink
-   settings file. Start forward only after the bound WG is running if policy has
-   private networks. Run the selector GUI as the configured operator.
+5. Choose **1 Create forward service**. First choose **1 Wintun TUN route capture**
+   or **2 Explicit proxy only**, then independently choose **1 HTTPS API** or
+   **2 Local JSON files**. Only TUN asks for physical uplink settings. HTTPS is
+   a configuration source, not a traffic mode. Enter the port, password file
+   and operator SID (see `whoami /user`); review the displayed mode, source and
+   port before typing CREATE. Start forward only after the bound WG is running
+   if policy has private networks. Run the GUI as the configured operator.
 6. Stop **MarkoV1Forward** in the menu or Windows Services. It closes its capture
    worker and core, not **MarkoV1WireGuard**. Stop WG only as a separate operator
    action. Existing explicit-proxy clients retain the previous usage contract.
