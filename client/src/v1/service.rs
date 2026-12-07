@@ -1,0 +1,212 @@
+use super::{forward, Pair, WireGuard};
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_service::{
+    define_windows_service,
+    service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    },
+    service_control_handler::{self, ServiceControlHandlerResult},
+    service_dispatcher,
+};
+
+const FORWARD: &str = "MarkoV1Forward";
+const WG: &str = "MarkoV1WireGuard";
+
+define_windows_service!(forward_entry, forward_main);
+define_windows_service!(wg_entry, wg_main);
+
+pub fn dispatch_service(wg: bool) -> Result<(), &'static str> {
+    if wg {
+        service_dispatcher::start(WG, wg_entry)
+    } else {
+        service_dispatcher::start(FORWARD, forward_entry)
+    }
+    .map_err(|_| "Windows service dispatcher failed")
+}
+
+fn forward_main(_: Vec<OsString>) {
+    service_main(false);
+}
+fn wg_main(_: Vec<OsString>) {
+    service_main(true);
+}
+
+fn service_main(wg: bool) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&stop);
+    let Ok(status) = service_control_handler::register(
+        if wg { WG } else { FORWARD },
+        move |event| match event {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                signal.store(true, Ordering::Relaxed);
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        },
+    ) else {
+        return;
+    };
+    let publish = |state, failed| {
+        status
+            .set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: state,
+                controls_accepted: if state == ServiceState::Running {
+                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+                } else {
+                    ServiceControlAccept::empty()
+                },
+                exit_code: if failed {
+                    ServiceExitCode::ServiceSpecific(1)
+                } else {
+                    ServiceExitCode::Win32(0)
+                },
+                checkpoint: if state == ServiceState::StartPending {
+                    1
+                } else {
+                    0
+                },
+                wait_hint: if state == ServiceState::StartPending {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::ZERO
+                },
+                process_id: None,
+            })
+            .map_err(|_| "Windows service status unavailable")
+    };
+    let run = || {
+        publish(ServiceState::StartPending, false)?;
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        let ready = || publish(ServiceState::Running, false);
+        if wg {
+            let [config, exe] = args.as_slice() else {
+                return Err("invalid WG service arguments");
+            };
+            let exe = absolute_file(exe)?;
+            // WG never loads forward policy, dial, or forward settings.
+            match WireGuard::parse(&read(absolute_file(config)?)?)? {
+                WireGuard::NotConfigured => Ok(()),
+                WireGuard::Configured(config) => wg_process(exe, config.config(), stop, ready),
+            }
+        } else {
+            let [device, profile, policy, dial, exe, port, password_file] = args.as_slice() else {
+                return Err("invalid forward service arguments");
+            };
+            let pair = Pair::parse(
+                &read(absolute_file(policy)?)?,
+                &read(absolute_file(dial)?)?,
+                device.to_str().ok_or("invalid device")?,
+                profile.to_str().ok_or("invalid profile")?,
+            )?;
+            forward::supervise(
+                pair,
+                absolute_file(exe)?,
+                port.to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("invalid forward port")?,
+                Some(forward::IngressAuth::parse(&read(absolute_file(
+                    password_file,
+                )?)?)?),
+                stop,
+                ready,
+            )
+        }
+    };
+    let _ = publish(ServiceState::Stopped, run().is_err());
+}
+
+fn absolute_file(path: &OsString) -> Result<&Path, &'static str> {
+    let path = Path::new(path);
+    if path.is_absolute() && path.is_file() {
+        Ok(path)
+    } else {
+        Err("absolute local file required")
+    }
+}
+fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let mut result = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| "cannot open projection")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut result)
+        .map_err(|_| "cannot read projection")?;
+    if result.len() as u64 > LIMIT {
+        return Err("projection too large");
+    }
+    Ok(result)
+}
+
+fn wg_process(
+    exe: &Path,
+    config: &serde_json::Value,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let spawn = |action| -> Result<forward::Running, &'static str> {
+        let mut child = forward::Running(
+            Command::new(exe)
+                .args([action, "-c", "stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "WG core unavailable")?,
+        );
+        serde_json::to_writer(child.0.stdin.take().ok_or("WG core has no stdin")?, config)
+            .map_err(|_| "WG config input failed")?;
+        Ok(child)
+    };
+    let mut check = spawn("check")?;
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(exit) = check.0.try_wait().map_err(|_| "WG core status failed")? {
+            if !exit.success() {
+                return Err("WG core configuration rejected");
+            }
+            break;
+        }
+        if Instant::now() >= limit {
+            return Err("WG core check timed out");
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let mut child = spawn("run")?;
+    thread::sleep(Duration::from_secs(1));
+    if child
+        .0
+        .try_wait()
+        .map_err(|_| "WG core status failed")?
+        .is_some()
+    {
+        return Err("WG core exited during startup");
+    }
+    // Running here means only that the worker exists, not peer/route/SSH readiness.
+    ready()?;
+    while !stop.load(Ordering::Relaxed) {
+        if child
+            .0
+            .try_wait()
+            .map_err(|_| "WG core status failed")?
+            .is_some()
+        {
+            return Err("WG core exited");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}

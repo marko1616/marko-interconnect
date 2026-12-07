@@ -27,8 +27,8 @@ but the foreground forwarder does not yet perform those queries.
 
 HTTPS projection fetching is available in the library, not wired to a
 refreshing Windows service. WG configuration is parsed separately; the
-forward process neither changes WG nor offers a WG lifecycle command.
-Not implemented: SCM services/GUI/IPC, hot refresh/rollback, authenticated
+forward process does not change WG.
+Not implemented: GUI/IPC, hot refresh/rollback, authenticated
 mixed ingress, TUN/WFP, UDP/QUIC, managed DNS/FakeIP, process/sniffed identities,
 or physical interface binding. No system-wide fail-closed claim is made.
 
@@ -36,3 +36,26 @@ Host tests exercise synthetic policies and a real TCP relay with a local
 SOCKS test peer; the opt-in publisher test consumes the original four
 synthetic HTTP bodies, and can check assembled config via sing-box stdin.
 The Windows PE must still be exercised on Windows.
+
+## SCM preview
+
+The binary additionally supports these SCM image argument tails:
+
+- `v1-forward-service DEVICE PROFILE POLICY_JSON DIAL_JSON SING_BOX_EXE LISTEN_PORT PASSWORD_FILE`
+  for **MarkoV1Forward**. The loopback SOCKS5 listener requires username
+  `marko` and the 48 lowercase hex characters in PASSWORD_FILE. Credentials
+  are not put in the command line.
+- `v1-wireguard-service WG_JSON SING_BOX_EXE` for **MarkoV1WireGuard**.
+  Its independent child is configured exclusively from the WG projection.
+  `configured:false` exits cleanly without spawning anything.
+
+SCM registration, account choice, automatic start policy, recovery policy and
+ACL provisioning are not performed by this preview. Use service-specific
+accounts and restrict configuration, executable and password files to
+trusted writers before registration. Absolute path checking is not ACL
+verification. Do not register either service against mutable user directories.
+The forward listener reports Running only after core SOCKS authentication.
+WG Running reports a surviving child process, not an established tunnel.
+A normal SCM stop terminates only the corresponding service's core. Forced
+termination, race-free core port ownership and Windows WG platform support
+still need separate implementation or validation.

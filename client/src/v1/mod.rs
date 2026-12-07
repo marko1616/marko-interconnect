@@ -9,3 +9,7 @@ pub use transport::{Catalog, Entry, Source, Status};
 mod forward;
 #[cfg(windows)]
 pub use forward::serve;
+#[cfg(windows)]
+mod service;
+#[cfg(windows)]
+pub use service::dispatch_service;

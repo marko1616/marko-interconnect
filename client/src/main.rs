@@ -19,6 +19,21 @@ fn main() {
         }
         return;
     }
+    #[cfg(windows)]
+    if let Some(mode) = std::env::args().nth(1) {
+        let wg = match mode.as_str() {
+            "v1-forward-service" => Some(false),
+            "v1-wireguard-service" => Some(true),
+            _ => None,
+        };
+        if let Some(wg) = wg {
+            if let Err(error) = marko_interconnect_dispatcher_client::v1::dispatch_service(wg) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
+    }
     std::process::exit(marko_interconnect_dispatcher_client::cli::main());
 }
 
