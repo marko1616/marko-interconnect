@@ -59,6 +59,15 @@ mod native {
             count: *mut u32,
             overlapped: Handle,
         ) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: Handle,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
     }
 
@@ -111,7 +120,7 @@ mod native {
                     0x0008_0003,
                     0x0f,
                     1,
-                    4096,
+                    65540,
                     4096,
                     0,
                     &mut attributes,
@@ -137,7 +146,7 @@ mod native {
             self.replied = false;
         }
 
-        pub fn poll(&mut self, decide: impl FnOnce(&[u8]) -> bool) -> Result<(), &'static str> {
+        pub fn poll(&mut self, decide: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<(), &'static str> {
             if self.connected.is_none() {
                 if unsafe { ConnectNamedPipe(self.handle, null_mut()) } == 0 {
                     match io::Error::last_os_error().raw_os_error() {
@@ -180,22 +189,24 @@ mod native {
                 self.disconnect();
                 return Ok(());
             }
-            let reply: &[u8] = if decide(&buffer[..count as usize]) {
-                b"ok"
-            } else {
-                b"rejected"
-            };
+            let reply = decide(&buffer[..count as usize]);
+            if reply.is_empty() || reply.len() > 65536 {
+                self.disconnect();
+                return Ok(());
+            }
+            let mut frame = (reply.len() as u32).to_le_bytes().to_vec();
+            frame.extend(reply);
             let mut written = 0;
             if unsafe {
                 WriteFile(
                     self.handle,
-                    reply.as_ptr().cast(),
-                    reply.len() as u32,
+                    frame.as_ptr().cast(),
+                    frame.len() as u32,
                     &mut written,
                     null_mut(),
                 )
             } == 0
-                || written != reply.len() as u32
+                || written != frame.len() as u32
             {
                 self.disconnect();
             } else {
@@ -204,9 +215,74 @@ mod native {
             Ok(())
         }
     }
+    pub fn exchange(request: &[u8]) -> io::Result<Vec<u8>> {
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::windows::io::FromRawHandle,
+        };
+        if request.is_empty() || request.len() > 4096 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Exact data rights, and prevent an impersonating server from adopting our token.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let handle = loop {
+            let handle = unsafe {
+                CreateFileW(
+                    wide(r"\\.\pipe\MarkoV1Selector").as_ptr(),
+                    0x0010_0003,
+                    0,
+                    null_mut(),
+                    3,
+                    0x0011_0000,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID {
+                break handle;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(231) || Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        // A single write preserves the request as one pipe message.
+        let mut file = unsafe { File::from_raw_handle(handle) };
+        if file.write(request)? != request.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let mut length = [0; 4];
+        file.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length == 0 || length > 65536 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut reply = vec![0; length];
+        file.read_exact(&mut reply)?;
+        Ok(reply)
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, style: u32) -> i32;
+    }
+
+    pub fn dialog(text: &str, choose: bool) -> i32 {
+        // Replace embedded NUL from a displayed label rather than silently truncating.
+        let text = wide(&text.replace('\0', "�"));
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                wide("Marko — Forward Proxy").as_ptr(),
+                if choose { 0x23 } else { 0 },
+            )
+        }
+    }
 }
 #[cfg(windows)]
-pub use native::Pipe;
+pub use native::{dialog, exchange, Pipe};
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,
 // predefined broad trustees, or free-form security descriptors.

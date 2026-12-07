@@ -2,6 +2,7 @@
 name = "marko-interconnect-dispatcher-client"
 version = "0.1.0"
 edition = "2021"
+default-run = "marko-interconnect-dispatcher-client"
 rust-version = "1.85"
 description = "Linux and Windows agent for marko-interconnect-dispatcher"
 

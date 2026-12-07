@@ -8,6 +8,7 @@ pub(super) struct Selection(RwLock<Policy>);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    View {},
     Select { group: String, member: Member },
 }
 
@@ -22,16 +23,78 @@ impl Selection {
     }
 
     // Transport must authenticate the peer before dispatching. This is not an IPC endpoint.
-    pub(super) fn dispatch(&self, bytes: &[u8]) -> Result<(), &'static str> {
+    pub(super) fn dispatch(&self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         if bytes.len() > 4096 {
             return Err("selector request too large");
         }
         match serde_json::from_slice(bytes).map_err(|_| "invalid selector request")? {
+            Request::View {} => {
+                let view = self
+                    .inspect(Policy::selector_view)
+                    .map_err(|_| "selector unavailable")?;
+                let bytes = serde_json::to_vec(&view).map_err(|_| "selector view unavailable")?;
+                if bytes.len() > 65536 {
+                    return Err("selector view too large");
+                }
+                Ok(bytes)
+            }
             Request::Select { group, member } => self
                 .0
                 .write()
                 .map_err(|_| "selector unavailable")?
-                .select(&group, member),
+                .select(&group, member)
+                .map(|_| b"ok".to_vec()),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires V1_PUBLISHER_FIXTURES"]
+fn publisher_gui_protocol_round_trip() {
+    use super::{Catalog, Pair};
+    let root = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
+    let read = |name: &str| std::fs::read(root.join(format!("{name}.json"))).unwrap();
+    let catalog = Catalog::parse(&read("directory")).unwrap();
+    let pair = Pair::parse(
+        &read("policy"),
+        &read("dial"),
+        &catalog.device_id,
+        "blacklist-full",
+    )
+    .unwrap();
+    let selector = Selection::new(pair.into_policy());
+    let view = || {
+        let bytes = selector.dispatch(br#"{"op":"view"}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2);
+        v
+    };
+    let before = view();
+    assert_eq!(
+        before["groups"]["proxy"]["selected"]["group"],
+        "hk-residential"
+    );
+    assert!(before["names"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v == "香港-家宽"));
+    assert_eq!(
+        selector
+            .dispatch(br#"{"op":"select","group":"proxy","member":{"group":"country-SGP"}}"#)
+            .unwrap(),
+        b"ok"
+    );
+    assert!(selector
+        .dispatch(br#"{"op":"select","group":"proxy","member":{"group":"wireguard"}}"#)
+        .is_err());
+    assert!(selector.dispatch(br#"{"op":"stop_wireguard"}"#).is_err());
+    let after = view();
+    assert_eq!(after["groups"]["proxy"]["selected"]["group"], "country-SGP");
+    assert!(after["names"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v == "新加坡-住宅"));
 }

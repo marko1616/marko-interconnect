@@ -362,7 +362,12 @@ pub(super) fn supervise(
             return Err("forward core exited");
         }
         if let Some(pipe) = &mut pipe {
-            pipe.poll(|request| state.0.dispatch(request).is_ok())?;
+            pipe.poll(|request| {
+                state
+                    .0
+                    .dispatch(request)
+                    .unwrap_or_else(|_| b"rejected".to_vec())
+            })?;
         }
         match ingress.accept() {
             Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {

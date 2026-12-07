@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, net::IpAddr};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Member {
     Node(String),
@@ -311,6 +311,25 @@ impl Policy {
         }
         done.insert(name);
         Ok(())
+    }
+    #[cfg(any(windows, test))]
+    pub(super) fn selector_view(&self) -> serde_json::Value {
+        let groups: BTreeMap<_, _> = self
+            .raw
+            .groups
+            .iter()
+            .map(|(id, group)| {
+                (
+                    id,
+                    serde_json::json!({
+                        "members": group.members,
+                        "selected": self.selected.get(id).unwrap_or(&group.default)
+                    }),
+                )
+            })
+            .collect();
+        let names: BTreeMap<_, _> = self.names().collect();
+        serde_json::json!({"groups":groups,"names":names})
     }
     pub fn select(&mut self, group: &str, member: Member) -> Result<(), &'static str> {
         if !self
