@@ -1,5 +1,11 @@
 fn main() {
     #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("v1-manager-service") {
+        let _ = marko_interconnect_dispatcher_client::v1::desktop::manager_dispatch();
+        return;
+    }
+
+    #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("v1-setup")) {
         if let Err(e) = marko_interconnect_dispatcher_client::v1::setup() {
             eprintln!("{e}");
@@ -30,8 +36,10 @@ fn main() {
     #[cfg(windows)]
     if let Some(mode) = std::env::args().nth(1) {
         let wg = match mode.as_str() {
-            "v1-forward-service" | "v1-forward-api-service" => Some(false),
-            "v1-wireguard-service" => Some(true),
+            "v1-forward-service" | "v1-forward-api-service" | "v1-desktop-forward-service" => {
+                Some(false)
+            }
+            "v1-wireguard-service" | "v1-desktop-wg-service" => Some(true),
             _ => None,
         };
         if let Some(wg) = wg {

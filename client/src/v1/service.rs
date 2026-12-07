@@ -90,6 +90,12 @@ fn service_main(wg: bool) {
     };
     let run = || {
         publish(ServiceState::StartPending, false)?;
+        if std::env::args()
+            .nth(1)
+            .is_some_and(|m| m.starts_with("v1-desktop-"))
+        {
+            return super::desktop::service_run(wg, stop, || publish(ServiceState::Running, false));
+        }
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         let ready = || publish(ServiceState::Running, false);
         if wg {
@@ -201,6 +207,10 @@ fn service_main(wg: bool) {
     };
     let result = run();
     if let Err(e) = result {
+        super::desktop::record_failure(
+            if wg { WG } else { FORWARD_SERVICE_NAME },
+            &format!("{e}\n{}", super::diagnostics::snapshot()),
+        );
         marko_windows_selector_pipe::service_error(if wg { WG } else { FORWARD_SERVICE_NAME }, e);
     }
     let _ = publish(ServiceState::Stopped, result.is_err());
@@ -228,7 +238,7 @@ fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     Ok(result)
 }
 
-fn wg_process(
+pub(super) fn wg_process(
     exe: &Path,
     config: &serde_json::Value,
     binding: Option<super::egress::Binding>,
@@ -241,10 +251,13 @@ fn wg_process(
                 .args([action, "-c", "stdin"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|_| "WG core unavailable")?,
         );
+        if let Some(stderr) = child.0.stderr.take() {
+            super::diagnostics::capture(stderr, super::diagnostics::secrets(config), "WG core");
+        }
         serde_json::to_writer(child.0.stdin.take().ok_or("WG core has no stdin")?, config)
             .map_err(|_| "WG config input failed")?;
         Ok(child)

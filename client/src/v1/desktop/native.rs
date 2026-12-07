@@ -1,0 +1,675 @@
+#[path = "installer.rs"]
+mod installer;
+use super::{contract::Installation, Credentials, Mode, Preferences, Request, VerifiedPreferences};
+use crate::v1::{Source, WireGuard};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use installer::{install, uninstall};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::os::windows::process::CommandExt;
+use std::{
+    ffi::OsString,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_service::{
+    define_windows_service,
+    service::{
+        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    },
+    service_control_handler::{self, ServiceControlHandlerResult},
+    service_dispatcher,
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
+const MANAGER: &str = "MarkoManager";
+const FORWARD: &str = "MarkoV1Forward";
+const WG: &str = "MarkoV1WireGuard";
+const CLIENT: &str = "marko-interconnect-dispatcher-client.exe";
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn ps(input: Value) -> Result<String, String> {
+    ps_script(input, include_str!("system.ps1"))
+}
+fn ps_script(input: Value, script: &str) -> Result<String, String> {
+    let mut c = Command::new(
+        marko_windows_selector_pipe::system_directory()
+            .map_err(error)?
+            .join("WindowsPowerShell/v1.0/powershell.exe"),
+    );
+    c.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ])
+    .creation_flags(0x08000000)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut c = c.spawn().map_err(error)?;
+    serde_json::to_writer(c.stdin.take().ok_or("no native stdin")?, &input).map_err(error)?;
+    let out = c.wait_with_output().map_err(error)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .chars()
+            .take(4096)
+            .collect());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+fn root() -> Result<PathBuf, String> {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = ROOT.get() {
+        return Ok(p.clone());
+    }
+    let p = PathBuf::from(ps(json!({"op":"root"}))?);
+    let _ = ROOT.set(p.clone());
+    Ok(p)
+}
+fn crypto(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    B64.decode(ps(
+        json!({"op":if encrypt{"protect"}else{"unprotect"},"data":B64.encode(data)}),
+    )?)
+    .map_err(error)
+}
+fn load() -> Result<Installation, String> {
+    ps(json!({"op":"verify"}))?;
+    let i: Installation =
+        serde_json::from_slice(&std::fs::read(root()?.join("private/config.json")).map_err(error)?)
+            .map_err(error)?;
+    if !marko_windows_selector_pipe::valid_operator_sid(&i.operator_sid) {
+        return Err("invalid saved operator".into());
+    }
+    Source::new(&i.base, "validation-only".into()).map_err(error)?;
+    if !crate::v1::transport::PROFILES.contains(&i.preferences.profile.as_str()) {
+        return Err("invalid saved profile".into());
+    }
+    Ok(i)
+}
+fn save(i: &Installation) -> Result<(), String> {
+    let path = root()?.join("private/config.json");
+    let temp = path.with_extension("new");
+    std::fs::write(&temp, serde_json::to_vec(i).map_err(error)?).map_err(error)?;
+    std::fs::rename(temp, path).map_err(error)
+}
+fn source(i: &Installation) -> Result<Source, String> {
+    Source::new(
+        &i.base,
+        String::from_utf8(crypto(&i.token, false)?).map_err(error)?,
+    )
+    .map_err(error)
+}
+fn bin(name: &str) -> Result<PathBuf, String> {
+    Ok(root()?.join("bin").join(name))
+}
+fn topology(helper: &Path) -> Result<Value, String> {
+    let o = Command::new(helper)
+        .arg("--topology")
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(error)?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr)
+            .chars()
+            .take(8192)
+            .collect());
+    }
+    if o.stdout.len() > 1024 * 1024 {
+        return Err("topology output too large".into());
+    }
+    serde_json::from_slice(&o.stdout).map_err(error)
+}
+fn candidates(t: &Value) -> Vec<String> {
+    t["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["name"].as_str().map(str::to_owned))
+        .collect()
+}
+fn scm() -> Result<ServiceManager, String> {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(error)
+}
+fn status(name: &str) -> Result<ServiceState, String> {
+    scm()?
+        .open_service(name, ServiceAccess::QUERY_STATUS)
+        .map_err(error)?
+        .query_status()
+        .map(|s| s.current_state)
+        .map_err(error)
+}
+fn stop_service(name: &str) -> Result<(), String> {
+    let s = scm()?
+        .open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
+        .map_err(error)?;
+    if s.query_status().map_err(error)?.current_state != ServiceState::Stopped {
+        s.stop().map_err(error)?;
+    }
+    let until = Instant::now() + Duration::from_secs(45);
+    while s.query_status().map_err(error)?.current_state != ServiceState::Stopped {
+        if Instant::now() > until {
+            return Err(format!(
+                "{name}: stop timed out; no further service changed"
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+fn start_service(name: &str) -> Result<(), String> {
+    let s = scm()?
+        .open_service(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)
+        .map_err(error)?;
+    if s.query_status().map_err(error)?.current_state == ServiceState::Running {
+        return Ok(());
+    }
+    if let Ok(r) = root() {
+        let _ = std::fs::write(r.join("public").join(format!("{name}.error")), "");
+    }
+    if let Ok(r) = root() {
+        let _ = std::fs::write(r.join("public").join(format!("{name}.error")), "");
+    }
+    s.start::<&str>(&[]).map_err(error)?;
+    let until = Instant::now() + Duration::from_secs(85);
+    loop {
+        match s.query_status().map_err(error)?.current_state {
+            ServiceState::Running => return Ok(()),
+            ServiceState::Stopped => return Err(read_failure(name)),
+            _ => (),
+        };
+        if Instant::now() > until {
+            return Err(format!("{name}: startup timed out"));
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+fn service_pid(name: &str) -> std::io::Result<u32> {
+    let s = scm()
+        .map_err(std::io::Error::other)?
+        .open_service(name, ServiceAccess::QUERY_STATUS)
+        .map_err(std::io::Error::other)?
+        .query_status()
+        .map_err(std::io::Error::other)?;
+    if s.current_state != ServiceState::Running {
+        return Err(std::io::ErrorKind::NotConnected.into());
+    }
+    s.process_id.ok_or(std::io::ErrorKind::NotConnected.into())
+}
+fn selector(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    marko_windows_selector_pipe::exchange(bytes, || service_pid(FORWARD)).map_err(error)
+}
+fn binding(i: &Installation) -> Result<crate::v1::egress::Binding, &'static str> {
+    crate::v1::egress::Binding::from_helper(
+        bin("marko-capture.exe").map_err(|_| "protected helper unavailable")?,
+        &i.preferences.uplink,
+    )
+}
+pub fn service_run(
+    wg: bool,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let i = load().map_err(|_| "protected installation could not be read")?;
+    let source = source(&i).map_err(|_| "device credential unavailable")?;
+    let exe = bin("sing-box.exe").map_err(|_| "protected core unavailable")?;
+    if wg {
+        if source.catalog()?.device_id != i.device {
+            return Err("API device mismatch");
+        }
+        match source.wireguard()? {
+            WireGuard::NotConfigured => Ok(()),
+            WireGuard::Configured(c) => {
+                let b = binding(&i)?;
+                let mut c = c.config().clone();
+                crate::v1::egress::bind_config(&mut c, b.name())?;
+                crate::v1::service::wg_process(&exe, &c, Some(b), stop, ready)
+            }
+        }
+    } else {
+        let mut pair = source.ready_pair(&i.device, &i.preferences.profile)?;
+        let b = if i.preferences.mode == Mode::Capture {
+            Some(binding(&i)?)
+        } else {
+            None
+        };
+        if let Some(b) = &b {
+            pair = pair.with_egress(b.name())?;
+        }
+        let helper = b.as_ref().map(|b| b.helper().to_owned());
+        let password = crypto(&i.password, false).map_err(|_| "local credential unavailable")?;
+        let pipe = marko_windows_selector_pipe::Pipe::new(&i.operator_sid)?;
+        crate::v1::forward::supervise_bound(
+            pair,
+            &exe,
+            std::num::NonZeroU16::new(i.port).ok_or("invalid local port")?,
+            Some(crate::v1::forward::IngressAuth::parse(&password)?),
+            Some(pipe),
+            helper.as_deref(),
+            Some((source, i.device, i.preferences.profile)),
+            stop,
+            ready,
+            b,
+        )
+    }
+}
+pub fn record_failure(name: &str, message: &str) {
+    if let Ok(r) = root() {
+        let _ = std::fs::write(r.join("public").join(format!("{name}.error")), message);
+    }
+}
+fn last_failure(name: &str) -> String {
+    root()
+        .ok()
+        .and_then(|r| std::fs::read_to_string(r.join("public").join(format!("{name}.error"))).ok())
+        .unwrap_or_default()
+}
+fn read_failure(name: &str) -> String {
+    root()
+        .ok()
+        .and_then(|r| std::fs::read_to_string(r.join("public").join(format!("{name}.error"))).ok())
+        .unwrap_or_else(|| format!("{name}: service stopped before becoming ready"))
+}
+fn request(req: Request) -> Result<Value, String> {
+    let mut i = load()?;
+    match req {
+        Request::Status => Ok(
+            json!({"forward":format!("{:?}",status(FORWARD)?),"wg":format!("{:?}",status(WG)?),"wg_configured":i.wg,"preferences":i.preferences,"device":i.device,"port":i.port,"forward_error":last_failure(FORWARD),"wg_error":last_failure(WG)}),
+        ),
+        Request::Topology => topology(&bin("marko-capture.exe")?),
+        Request::StopForward => {
+            super::lifecycle::stop(
+                &mut NativeControl {
+                    installation: &mut i,
+                },
+                false,
+            )?;
+            Ok(json!("Forward 已停止；WG 保持原狀"))
+        }
+        Request::StopAll | Request::StopWg => {
+            super::lifecycle::stop(
+                &mut NativeControl {
+                    installation: &mut i,
+                },
+                true,
+            )?;
+            Ok(json!("Forward 與 WG 已停止"))
+        }
+        Request::StartWg => {
+            if !i.wg {
+                return Err("此設備未設定 WireGuard".into());
+            }
+            start_service(WG)?;
+            Ok(json!("WireGuard 核心已就緒"))
+        }
+        Request::Start => {
+            let wg = i.wg;
+            super::lifecycle::start(
+                &mut NativeControl {
+                    installation: &mut i,
+                },
+                wg,
+            )?;
+            Ok(json!("本機服務已就緒；無 kill switch"))
+        }
+        Request::Configure { preferences } => {
+            let t = topology(&bin("marko-capture.exe")?)?;
+            let v = VerifiedPreferences::validate(preferences, &candidates(&t)).map_err(error)?;
+            source(&i)?
+                .ready_pair(&i.device, &v.0.profile)
+                .map_err(error)?;
+            let f = status(FORWARD)? == ServiceState::Running;
+            let w = status(WG)? == ServiceState::Running;
+            let old = i.preferences.clone();
+            super::lifecycle::configure(
+                &mut NativeControl {
+                    installation: &mut i,
+                },
+                old,
+                v,
+                f,
+                w,
+            )?;
+            Ok(json!({"preferences":i.preferences,"message":"設定已套用；換核可能中斷既有連線"}))
+        }
+        Request::ProxyAccess => {
+            let password = String::from_utf8(crypto(&i.password, false)?).map_err(error)?;
+            Ok(
+                json!({"socks":format!("socks5://marko:{password}@127.0.0.1:{}",i.port),"http":format!("http://marko:{password}@127.0.0.1:{}",i.port)}),
+            )
+        }
+        Request::Nodes => serde_json::from_slice(&selector(br#"{"op":"view"}"#)?).map_err(error),
+        Request::Select { group, member } => {
+            let r = serde_json::to_vec(&json!({"op":"select","group":group,"member":member}))
+                .map_err(error)?;
+            if selector(&r)? != b"ok" {
+                return Err("節點選擇被拒絕".into());
+            }
+            let after: Value =
+                serde_json::from_slice(&selector(br#"{"op":"view"}"#)?).map_err(error)?;
+            if after["groups"][&group]["selected"]
+                != serde_json::to_value(&member).map_err(error)?
+            {
+                return Err("選擇讀回不一致，未確認成功".into());
+            }
+            Ok(after)
+        }
+    }
+}
+define_windows_service!(manager_entry, manager_main);
+pub fn manager_dispatch() -> Result<(), String> {
+    service_dispatcher::start(MANAGER, manager_entry).map_err(error)
+}
+fn manager_main(_: Vec<OsString>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let Ok(h) = service_control_handler::register(MANAGER, move |e| match e {
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            signal.store(true, Ordering::Relaxed);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    }) else {
+        return;
+    };
+    let publish = |state, failed| {
+        h.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            exit_code: ServiceExitCode::Win32(if failed { 1 } else { 0 }),
+            checkpoint: 0,
+            wait_hint: Duration::ZERO,
+            process_id: None,
+        })
+    };
+    let result = (|| {
+        let i = load()?;
+        let mut pipe =
+            marko_windows_selector_pipe::Pipe::manager(&i.operator_sid).map_err(error)?;
+        publish(ServiceState::Running, false).map_err(error)?;
+        while !stop.load(Ordering::Relaxed) {
+            pipe.poll(|raw| {
+                let r = super::parse_request(raw).map_err(error).and_then(|r| {
+                    if !matches!(r, Request::Status | Request::Topology)
+                        && marko_windows_selector_pipe::installation_active().map_err(error)?
+                    {
+                        return Err("安裝或恢復正在進行，請稍候再操作".into());
+                    }
+                    request(r)
+                });
+                serde_json::to_vec(&match r {
+                    Ok(v) => json!({"ok":true,"value":v}),
+                    Err(e) => json!({"ok":false,"error":e}),
+                })
+                .unwrap_or_default()
+            })
+            .map_err(error)?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(e) = &result {
+        record_failure(MANAGER, e)
+    }
+    let _ = publish(ServiceState::Stopped, result.is_err());
+}
+fn inventory(manifest: &str) -> Result<Value, String> {
+    let app = std::env::current_exe()
+        .map_err(error)?
+        .parent()
+        .ok_or("no application directory")?
+        .to_owned();
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(manifest).map_err(error)?;
+    if files.len() != 5 {
+        return Err("請使用包含所有元件的完整 Windows ZIP".into());
+    }
+    for (n, h) in &files {
+        if n.contains(['/', '\\']) {
+            return Err("invalid built-in manifest".into());
+        }
+        let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
+        if format!("{:x}", Sha256::digest(bytes)) != *h {
+            return Err(format!("元件損壞：{n}；請重新解壓完整 ZIP"));
+        }
+    }
+    let t = if status(MANAGER).ok() == Some(ServiceState::Running) {
+        let b = marko_windows_selector_pipe::exchange_manager(br#"{"op":"topology"}"#, || {
+            service_pid(MANAGER)
+        })
+        .map_err(error)?;
+        let r: Value = serde_json::from_slice(&b).map_err(error)?;
+        if r["ok"] == true {
+            r["value"].clone()
+        } else {
+            return Err(r["error"].as_str().unwrap_or("topology failed").into());
+        }
+    } else {
+        topology(&app.join("bin/marko-capture.exe"))?
+    };
+    Ok(
+        json!({"topology":t,"port":super::free_port().map_err(error)?,"installed":status(MANAGER).is_ok(),"operator_sid":ps(json!({"op":"sid"}))?,"active_capture":status(FORWARD).ok()==Some(ServiceState::Running),"update_available": std::fs::read_to_string(root()?.join("public/payload.json")).ok().as_deref()!=Some(manifest)}),
+    )
+}
+fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
+    match action {
+        "preflight" => inventory(manifest),
+        "connect" => {
+            let c = Credentials::parse(
+                p["base"].as_str().unwrap_or(""),
+                p["token"].as_str().unwrap_or(""),
+            )?;
+            let s = c.source().map_err(error)?;
+            super::preview(&s).map_err(error)
+        }
+        "control" => {
+            if status(MANAGER)? == ServiceState::Stopped {
+                start_service(MANAGER)?;
+            }
+            super::parse_request(&serde_json::to_vec(&p).map_err(error)?).map_err(error)?;
+            let r = marko_windows_selector_pipe::exchange_manager(
+                &serde_json::to_vec(&p).map_err(error)?,
+                || service_pid(MANAGER),
+            )
+            .map_err(error)?;
+            let r: Value = serde_json::from_slice(&r).map_err(error)?;
+            if r["ok"] == true {
+                Ok(r["value"].clone())
+            } else {
+                Err(r["error"].as_str().unwrap_or("control rejected").to_owned())
+            }
+        }
+        "install" | "upgrade" | "remove" | "recover" => {
+            let mut p = p;
+            p["upgrade"] = json!(action == "upgrade");
+            p["remove"] = json!(action == "remove");
+            p["recover"] = json!(action == "recover");
+            if action == "install" {
+                let c = Credentials::parse(
+                    p["base"].as_str().unwrap_or(""),
+                    p["token"].as_str().unwrap_or(""),
+                )?;
+                p["base"] = json!(c.base);
+                p["token"] = json!(c.token);
+            }
+            p["operator_sid"] = json!(ps(json!({"op":"sid"}))?);
+            let encrypted = crypto(&serde_json::to_vec(&p).map_err(error)?, true)?;
+            let mut nonce = [0u8; 16];
+            getrandom::getrandom(&mut nonce).map_err(error)?;
+            let nonce = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let pending = std::env::temp_dir().join(format!("marko-install-{nonce}"));
+            let mut file = marko_windows_selector_pipe::create_private_file(
+                &pending,
+                p["operator_sid"].as_str().ok_or("missing operator")?,
+            )
+            .map_err(error)?;
+            file.write_all(&encrypted).map_err(error)?;
+            file.sync_all().map_err(error)?;
+            let exe = std::env::current_exe().map_err(error)?;
+            let elevated = marko_windows_selector_pipe::elevate(
+                &exe,
+                &format!("--install \"{}\" {nonce}", pending.display()),
+            );
+            drop(file);
+            let _ = std::fs::remove_file(&pending);
+            let code = elevated.map_err(|e| {
+                if e.raw_os_error() == Some(1223) {
+                    "已取消管理員授權，未套用變更".into()
+                } else {
+                    error(e)
+                }
+            })?;
+            if action == "remove" && code == 0 {
+                return Ok(json!("服務與受保護憑證已移除"));
+            }
+            let result=std::fs::read(root()?.join("public").join(format!("install-{nonce}.json"))).map_err(|_|format!("安裝程序退出碼 {code}，沒有可信結果；可能是受保護目錄衝突。未將未知目錄當成本程式安裝。"))?;
+            let r: Value = serde_json::from_slice(&result).map_err(error)?;
+            if r["ok"] == true {
+                Ok(r["value"].clone())
+            } else {
+                Err(r["error"].as_str().unwrap_or("安裝失敗").to_owned())
+            }
+        }
+        _ => Err("unknown GUI action".into()),
+    }
+}
+pub fn entry(manifest: &str) -> Result<(), String> {
+    let args: Vec<_> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--install") {
+        let _install = marko_windows_selector_pipe::InstallationGuard::acquire().map_err(error)?;
+        let path = PathBuf::from(args.get(2).ok_or("missing pending installation")?);
+        let data = std::fs::read(&path).map_err(error)?;
+        if data.len() > 65536 {
+            return Err("oversized install request".into());
+        }
+        let nonce = args.get(3).ok_or("missing result nonce")?;
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid result nonce".into());
+        }
+        ps(json!({"op":"prepare"}))?;
+        let r = crypto(&data, false)
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(error))
+            .and_then(|p: Value| {
+                if p["recover"] == true {
+                    ps_script(
+                        json!({"op":"restore"}),
+                        include_str!("install-transaction.ps1"),
+                    )
+                    .map(|s| json!(s))
+                } else if p["remove"] == true {
+                    uninstall()
+                } else {
+                    install(&p, manifest)
+                }
+            });
+        let success = r.is_ok();
+        if root()?.exists() {
+            let result = match r {
+                Ok(v) => json!({"ok":true,"value":v}),
+                Err(e) => json!({"ok":false,"error":e}),
+            };
+            std::fs::write(
+                root()?.join("public").join(format!("install-{nonce}.json")),
+                serde_json::to_vec(&result).map_err(error)?,
+            )
+            .map_err(error)?;
+        }
+        if !success {
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--ui-task") {
+        let mut raw = Vec::new();
+        std::io::stdin()
+            .take(65537)
+            .read_to_end(&mut raw)
+            .map_err(error)?;
+        let r = if raw.len() > 65536 {
+            Err("oversized GUI input".into())
+        } else {
+            serde_json::from_slice(&raw)
+                .map_err(error)
+                .and_then(|v| task(args.get(2).map(String::as_str).unwrap_or(""), v, manifest))
+        };
+        let reply = match r {
+            Ok(v) => json!({"ok":true,"value":v}),
+            Err(e) => json!({"ok":false,"error":e}),
+        };
+        serde_json::to_writer(std::io::stdout(), &reply).map_err(error)?;
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(error)?;
+    let sys = marko_windows_selector_pipe::system_directory().map_err(error)?;
+    let mut child = Command::new(sys.join("WindowsPowerShell/v1.0/powershell.exe"))
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-STA",
+            "-NonInteractive",
+            "-Command",
+            include_str!("gui.ps1"),
+        ])
+        .env("MARKO_GUI_EXE", exe)
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(error)?;
+    if !child.wait().map_err(error)?.success() {
+        return Err("GUI could not initialize".into());
+    }
+    Ok(())
+}
+struct NativeControl<'a> {
+    installation: &'a mut Installation,
+}
+impl super::contract::ControlBackend for NativeControl<'_> {
+    fn start_forward(&mut self) -> Result<(), String> {
+        if status(FORWARD)? != ServiceState::Running {
+            let port = self.installation.port;
+            let available = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .and_then(|_tcp| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)))
+                .is_ok();
+            if !available {
+                self.installation.port = super::free_port().map_err(error)?;
+                save(self.installation)?;
+            }
+        }
+        start_service(FORWARD)
+    }
+    fn stop_forward(&mut self) -> Result<(), String> {
+        stop_service(FORWARD)
+    }
+    fn start_wg(&mut self) -> Result<(), String> {
+        start_service(WG)
+    }
+    fn stop_wg(&mut self) -> Result<(), String> {
+        stop_service(WG)
+    }
+    fn wait_wg(&mut self) -> Result<(), String> {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            if marko_windows_selector_pipe::exchange_wg(b"status", || service_pid(WG)).is_ok() {
+                return Ok(());
+            }
+            if Instant::now() > until {
+                return Err("WG 狀態管道未就緒；未啟動 Forward".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fn save(&mut self, p: &Preferences) -> Result<(), String> {
+        self.installation.preferences = p.clone();
+        save(self.installation)
+    }
+}

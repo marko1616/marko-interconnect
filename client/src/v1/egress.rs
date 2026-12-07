@@ -67,6 +67,14 @@ impl Binding {
         &self.helper
     }
     #[cfg(windows)]
+    pub(super) fn from_helper(
+        helper: std::path::PathBuf,
+        name: &str,
+    ) -> Result<Self, &'static str> {
+        let observed = Self::probe(&helper, name)?;
+        Ok(Self { helper, observed })
+    }
+    #[cfg(windows)]
     pub(super) fn load(path: &std::path::Path) -> Result<Self, &'static str> {
         let bytes = std::fs::read(path).map_err(|_| "cannot read uplink settings")?;
         if bytes.len() > 4096 {
@@ -87,6 +95,10 @@ impl Binding {
             .args(["--probe", name])
             .output()
             .map_err(|_| "uplink probe failed")?;
+        #[cfg(any(windows, test))]
+        if !out.status.success() {
+            super::diagnostics::capture(std::io::Cursor::new(out.stderr.clone()), vec![], "uplink");
+        }
         if !out.status.success() || out.stdout.len() > 4096 {
             return Err("physical uplink unavailable");
         }

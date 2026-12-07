@@ -1,0 +1,95 @@
+//! Bounded in-memory child diagnostics. Credentials are removed before publication.
+use std::{
+    io::{BufRead, BufReader, Read},
+    sync::{Mutex, OnceLock},
+    thread,
+};
+static LAST: OnceLock<Mutex<String>> = OnceLock::new();
+fn buffer() -> &'static Mutex<String> {
+    LAST.get_or_init(|| Mutex::new(String::new()))
+}
+pub(super) fn secrets(v: &serde_json::Value) -> Vec<String> {
+    fn visit(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m {
+                    if ["password", "private_key", "pre_shared_key", "token"].contains(&k.as_str())
+                    {
+                        if let Some(s) = v.as_str() {
+                            if !s.is_empty() {
+                                out.push(s.to_owned());
+                                if let Ok(escaped) = serde_json::to_string(s) {
+                                    out.push(escaped[1..escaped.len() - 1].to_owned());
+                                }
+                            }
+                        }
+                    }
+                    visit(v, out)
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for v in a {
+                    visit(v, out)
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut out = Vec::new();
+    visit(v, &mut out);
+    out
+}
+fn redact(mut text: String, keys: &[String]) -> String {
+    for k in keys {
+        if !k.is_empty() {
+            text = text.replace(k, "[redacted]")
+        }
+    }
+    text
+}
+pub(super) fn capture(input: impl Read + Send + 'static, keys: Vec<String>, stage: &'static str) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(input);
+        let mut dropping = false;
+        loop {
+            let mut b = Vec::new();
+            match reader.by_ref().take(8193).read_until(b'\n', &mut b) {
+                Ok(0) | Err(_) => break,
+                _ => (),
+            };
+            let complete = b.last() == Some(&b'\n');
+            // Never publish part of an overlong line: a secret may cross the boundary.
+            if b.len() > 8192 || dropping {
+                dropping = !complete;
+                continue;
+            }
+            let s = redact(String::from_utf8_lossy(&b).to_string(), &keys);
+            if let Ok(mut log) = buffer().lock() {
+                log.push_str(stage);
+                log.push_str(": ");
+                log.push_str(&s);
+                if log.len() > 16384 {
+                    let start = log
+                        .char_indices()
+                        .find(|(i, _)| *i >= log.len() - 8192)
+                        .map(|(i, _)| i)
+                        .unwrap_or(log.len());
+                    *log = log[start..].to_owned();
+                }
+            }
+        }
+    });
+}
+pub(super) fn snapshot() -> String {
+    buffer().lock().map(|s| s.clone()).unwrap_or_default()
+}
+#[cfg(test)]
+#[test]
+fn secret_redaction_before_publication() {
+    let v = serde_json::json!({"nested":[{"password":"synthetic-password","private_key":"synthetic-key"}]});
+    let keys = secrets(&v);
+    assert_eq!(
+        redact("bad synthetic-password synthetic-key".into(), &keys),
+        "bad [redacted] [redacted]"
+    );
+}

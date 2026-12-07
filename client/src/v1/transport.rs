@@ -199,6 +199,8 @@ fn publisher_https_ready_pair() {
     let address = listener.local_addr().unwrap();
     let routes = [
         ("/v1/profiles", "directory"),
+        ("/v1/profiles/sing-box/wireguard", "wireguard"),
+        ("/v1/profiles", "directory"),
         ("/v1/profiles/policy/blacklist-full", "policy"),
         ("/v1/profiles/sing-box/blacklist-full", "dial"),
         ("/v1/profiles", "directory"),
@@ -247,6 +249,10 @@ fn publisher_https_ready_pair() {
         .timeout(Duration::from_secs(5))
         .tls_config(Arc::new(client))
         .build();
+    let preview = super::desktop::preview(&source).unwrap();
+    assert_eq!(preview["device"], "device-1");
+    assert_eq!(preview["wg"], true);
+    assert!(preview.get("token").is_none());
     assert!(source.ready_pair("device-1", "blacklist-full").is_ok());
     assert_eq!(
         source.ready_pair("wrong", "blacklist-full").err(),

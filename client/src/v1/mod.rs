@@ -39,3 +39,8 @@ mod egress;
 mod setup;
 #[cfg(windows)]
 pub use setup::setup;
+
+pub mod desktop;
+
+#[cfg(any(windows, test))]
+mod diagnostics;

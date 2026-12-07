@@ -34,11 +34,14 @@ impl Capture {
             child: Command::new(exe)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|_| "capture helper unavailable")?,
             input: None,
         };
+        if let Some(stderr) = child.child.stderr.take() {
+            super::diagnostics::capture(stderr, vec![password.to_owned()], "capture");
+        }
         child.input = child.child.stdin.take();
         let input = child.input.as_mut().ok_or("missing capture input")?;
         serde_json::to_writer(

@@ -30,6 +30,7 @@ fn public_contract_allows_valid_flow_and_rejects_illegal_operations() {
     let output = tempfile::tempdir().unwrap();
     for (case, code, detail) in [
         ("allowed", "", ""),
+        ("cannot_forge_desktop_preferences", "E0423", "private"),
         ("raw_cannot_stage", "E0308", "Verified"),
         ("cannot_start_staged", "E0599", "start"),
         ("cannot_confirm_pending", "E0599", "confirm"),

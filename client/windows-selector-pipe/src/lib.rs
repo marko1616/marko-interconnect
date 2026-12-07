@@ -72,46 +72,136 @@ mod native {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
-    #[link(name="kernel32")]
+    #[link(name = "kernel32")]
     extern "system" {
-        fn CreateMutexW(attributes:Handle, owner:i32, name:*const u16)->Handle;
-        fn OpenMutexW(access:u32, inherit:i32, name:*const u16)->Handle;
+        fn CreateMutexW(attributes: Handle, owner: i32, name: *const u16) -> Handle;
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle;
     }
-    #[link(name="advapi32")]
+    #[link(name = "advapi32")]
     extern "system" {
-        fn RegisterEventSourceW(server:*const u16,source:*const u16)->Handle;
-        fn ReportEventW(handle:Handle,kind:u16,category:u16,id:u32,sid:Handle,count:u16,size:u32,strings:*const *const u16,data:Handle)->i32;
-        fn DeregisterEventSource(handle:Handle)->i32;
+        fn RegisterEventSourceW(server: *const u16, source: *const u16) -> Handle;
+        fn ReportEventW(
+            handle: Handle,
+            kind: u16,
+            category: u16,
+            id: u32,
+            sid: Handle,
+            count: u16,
+            size: u32,
+            strings: *const *const u16,
+            data: Handle,
+        ) -> i32;
+        fn DeregisterEventSource(handle: Handle) -> i32;
     }
-    pub fn service_error(source:&str,message:&str) {
-        let text=wide(message);let messages=[text.as_ptr()];
-        unsafe {let h=RegisterEventSourceW(std::ptr::null(),wide(source).as_ptr());if !h.is_null(){ReportEventW(h,1,0,1,null_mut(),1,0,messages.as_ptr(),null_mut());DeregisterEventSource(h);}}
+    pub fn service_error(source: &str, message: &str) {
+        let text = wide(message);
+        let messages = [text.as_ptr()];
+        unsafe {
+            let h = RegisterEventSourceW(std::ptr::null(), wide(source).as_ptr());
+            if !h.is_null() {
+                ReportEventW(h, 1, 0, 1, null_mut(), 1, 0, messages.as_ptr(), null_mut());
+                DeregisterEventSource(h);
+            }
+        }
     }
     pub struct TakeoverGuard(Handle);
     impl TakeoverGuard {
-        pub fn acquire()->Result<Self,&'static str>{
-            let h=unsafe{CreateMutexW(null_mut(),0,wide(r"Global\MarkoV1Takeover").as_ptr())};
-            if h.is_null(){return Err("cannot reserve capture topology")}
-            if io::Error::last_os_error().raw_os_error()==Some(183){unsafe{CloseHandle(h)};return Err("another capture activation exists")}
+        pub fn acquire() -> Result<Self, &'static str> {
+            let h =
+                unsafe { CreateMutexW(null_mut(), 0, wide(r"Global\MarkoV1Takeover").as_ptr()) };
+            if h.is_null() {
+                return Err("cannot reserve capture topology");
+            }
+            if io::Error::last_os_error().raw_os_error() == Some(183) {
+                unsafe { CloseHandle(h) };
+                return Err("another capture activation exists");
+            }
             Ok(Self(h))
         }
     }
-    impl Drop for TakeoverGuard {fn drop(&mut self){unsafe{CloseHandle(self.0)};}}
-    pub fn takeover_active()->Result<bool,&'static str>{
-        let h=unsafe{OpenMutexW(0x00100000,0,wide(r"Global\MarkoV1Takeover").as_ptr())};
-        if !h.is_null(){unsafe{CloseHandle(h)};return Ok(true)}
-        if io::Error::last_os_error().raw_os_error()==Some(2){Ok(false)}else{Err("capture topology state unavailable")}
+    impl Drop for TakeoverGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
     }
-    #[link(name="kernel32")]
+    pub fn takeover_active() -> Result<bool, &'static str> {
+        let h = unsafe { OpenMutexW(0x00100000, 0, wide(r"Global\MarkoV1Takeover").as_ptr()) };
+        if !h.is_null() {
+            unsafe { CloseHandle(h) };
+            return Ok(true);
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(2) {
+            Ok(false)
+        } else {
+            Err("capture topology state unavailable")
+        }
+    }
+    pub struct InstallationGuard(Handle);
+    impl InstallationGuard {
+        pub fn acquire() -> Result<Self, &'static str> {
+            let h = unsafe {
+                CreateMutexW(null_mut(), 0, wide(r"Global\MarkoDesktopInstall").as_ptr())
+            };
+            if h.is_null() {
+                return Err("cannot reserve installation");
+            }
+            if io::Error::last_os_error().raw_os_error() == Some(183) {
+                unsafe { CloseHandle(h) };
+                return Err("another installation exists");
+            }
+            Ok(Self(h))
+        }
+    }
+    impl Drop for InstallationGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    pub fn installation_active() -> Result<bool, &'static str> {
+        let h = unsafe { OpenMutexW(0x00100000, 0, wide(r"Global\MarkoDesktopInstall").as_ptr()) };
+        if !h.is_null() {
+            unsafe { CloseHandle(h) };
+            return Ok(true);
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(2) {
+            Ok(false)
+        } else {
+            Err("installation state unavailable")
+        }
+    }
+    #[link(name = "kernel32")]
     extern "system" {
-        fn PeekNamedPipe(pipe:Handle,buffer:Handle,size:u32,read:*mut u32,available:*mut u32,left:*mut u32)->i32;
+        fn PeekNamedPipe(
+            pipe: Handle,
+            buffer: Handle,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
     }
-    fn wait_bytes(handle:Handle,required:u32,deadline:Instant)->io::Result<()> {
+    fn wait_bytes(handle: Handle, required: u32, deadline: Instant) -> io::Result<()> {
         loop {
-            let mut available=0;
-            if unsafe{PeekNamedPipe(handle,null_mut(),0,null_mut(),&mut available,null_mut())}==0{return Err(io::Error::last_os_error())}
-            if available>=required{return Ok(())}
-            if Instant::now()>=deadline{return Err(io::ErrorKind::TimedOut.into())}
+            let mut available = 0;
+            if unsafe {
+                PeekNamedPipe(
+                    handle,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if available >= required {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -137,12 +227,24 @@ mod native {
             if !valid_operator_sid(sid) {
                 return Err("invalid selector operator SID");
             }
-            Self::create(r"\\.\pipe\MarkoV1Selector", &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"))
+            Self::create(
+                r"\\.\pipe\MarkoV1Selector",
+                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
+            )
         }
-        pub fn wg_status() -> Result<Self,&'static str> {
+        pub fn manager(sid: &str) -> Result<Self, &'static str> {
+            if !valid_operator_sid(sid) {
+                return Err("invalid operator SID");
+            }
+            Self::create(
+                r"\\.\pipe\MarkoManager",
+                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
+            )
+        }
+        pub fn wg_status() -> Result<Self, &'static str> {
             Self::create(r"\\.\pipe\MarkoV1WGStatus", "D:P(A;;GA;;;SY)(A;;GA;;;BA)")
         }
-        fn create(name: &str, acl: &str) -> Result<Self,&'static str> {
+        fn create(name: &str, acl: &str) -> Result<Self, &'static str> {
             // Avoid GENERIC_WRITE / FILE_APPEND_DATA: on pipes that bit grants
             // FILE_CREATE_PIPE_INSTANCE. The operator gets only read/write-data.
             let sddl = wide(acl);
@@ -261,6 +363,7 @@ mod native {
                 self.disconnect();
             } else {
                 self.replied = true;
+                self.connected = Some(Instant::now());
             }
             Ok(())
         }
@@ -269,12 +372,25 @@ mod native {
         request: &[u8],
         running_service_pid: impl FnOnce() -> io::Result<u32>,
     ) -> io::Result<Vec<u8>> {
-        exchange_named(r"\\.\pipe\MarkoV1Selector",request,running_service_pid)
+        exchange_named(r"\\.\pipe\MarkoV1Selector", request, running_service_pid)
     }
-    pub fn exchange_wg(request:&[u8],running_service_pid:impl FnOnce()->io::Result<u32>)->io::Result<Vec<u8>> {
-        exchange_named(r"\\.\pipe\MarkoV1WGStatus",request,running_service_pid)
+    pub fn exchange_wg(
+        request: &[u8],
+        running_service_pid: impl FnOnce() -> io::Result<u32>,
+    ) -> io::Result<Vec<u8>> {
+        exchange_named(r"\\.\pipe\MarkoV1WGStatus", request, running_service_pid)
     }
-    fn exchange_named(name:&str,request:&[u8],running_service_pid:impl FnOnce()->io::Result<u32>)->io::Result<Vec<u8>> {
+    pub fn exchange_manager(
+        request: &[u8],
+        pid: impl FnOnce() -> io::Result<u32>,
+    ) -> io::Result<Vec<u8>> {
+        exchange_named(r"\\.\pipe\MarkoManager", request, pid)
+    }
+    fn exchange_named(
+        name: &str,
+        request: &[u8],
+        running_service_pid: impl FnOnce() -> io::Result<u32>,
+    ) -> io::Result<Vec<u8>> {
         use std::{
             fs::File,
             io::{Read, Write},
@@ -316,21 +432,136 @@ mod native {
             if file.write(request)? != request.len() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
-            let deadline=Instant::now()+Duration::from_secs(12);
-            wait_bytes(handle,4,deadline)?;
+            let deadline = Instant::now() + Duration::from_secs(180);
+            wait_bytes(handle, 4, deadline)?;
             let mut length = [0; 4];
             file.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
             if length == 0 || length > 65536 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            wait_bytes(handle,length as u32,deadline)?;
+            wait_bytes(handle, length as u32, deadline)?;
             let mut reply = vec![0; length];
             file.read_exact(&mut reply)?;
             Ok(reply)
         })
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    pub fn system_directory() -> io::Result<std::path::PathBuf> {
+        let mut b = vec![0u16; 32768];
+        let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) };
+        if n == 0 || n as usize >= b.len() {
+            return Err(io::Error::last_os_error());
+        }
+        use std::os::windows::ffi::OsStringExt;
+        Ok(std::ffi::OsString::from_wide(&b[..n as usize]).into())
+    }
+    pub fn create_private_file(path: &std::path::Path, sid: &str) -> io::Result<std::fs::File> {
+        use std::os::windows::io::FromRawHandle;
+        if !valid_operator_sid(sid) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut sd = null_mut();
+        let acl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})"));
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                acl.as_ptr(),
+                1,
+                &mut sd,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attrs = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: sd,
+            inherit: 0,
+        };
+        let h = unsafe {
+            CreateFileW(
+                wide(&path.to_string_lossy()).as_ptr(),
+                0xc0000000,
+                5,
+                (&mut attrs as *mut SecurityAttributes).cast(),
+                1,
+                0x100,
+                null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd) };
+        if h == INVALID {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(h) })
+    }
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        size: u32,
+        mask: u32,
+        window: Handle,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        instance: Handle,
+        idlist: Handle,
+        class: *const u16,
+        key: Handle,
+        hotkey: u32,
+        icon: Handle,
+        process: Handle,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+        fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
+    }
+    pub fn elevate(exe: &std::path::Path, parameters: &str) -> io::Result<u32> {
+        let file = wide(&exe.to_string_lossy());
+        let verb = wide("runas");
+        let args = wide(parameters);
+        let mut i = ShellExecuteInfo {
+            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            mask: 0x40,
+            window: null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: args.as_ptr(),
+            directory: std::ptr::null(),
+            show: 0,
+            instance: null_mut(),
+            idlist: null_mut(),
+            class: std::ptr::null(),
+            key: null_mut(),
+            hotkey: 0,
+            icon: null_mut(),
+            process: null_mut(),
+        };
+        if unsafe { ShellExecuteExW(&mut i) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wait = unsafe { WaitForSingleObject(i.process, 240000) };
+        let mut code = 1;
+        unsafe {
+            GetExitCodeProcess(i.process, &mut code);
+            CloseHandle(i.process)
+        };
+        if wait != 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(code)
+    }
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, style: u32) -> i32;
@@ -350,7 +581,11 @@ mod native {
     }
 }
 #[cfg(windows)]
-pub use native::{dialog, exchange, exchange_wg, Pipe, TakeoverGuard, takeover_active, service_error};
+pub use native::{
+    create_private_file, dialog, elevate, exchange, exchange_manager, exchange_wg,
+    installation_active, service_error, system_directory, takeover_active, InstallationGuard, Pipe,
+    TakeoverGuard,
+};
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,
 // predefined broad trustees, or free-form security descriptors.

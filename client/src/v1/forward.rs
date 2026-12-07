@@ -607,10 +607,17 @@ pub(super) fn start_core(
                 .args([action, "-c", "stdin"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(error)?,
         );
+        if let Some(stderr) = core.0.stderr.take() {
+            super::diagnostics::capture(
+                stderr,
+                super::diagnostics::secrets(dial.config()),
+                "sing-box",
+            );
+        }
         serde_json::to_writer(
             core.0.stdin.take().ok_or("core stdin unavailable")?,
             dial.config(),
