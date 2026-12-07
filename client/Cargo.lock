@@ -317,6 +317,7 @@ dependencies = [
  "ctrlc",
  "fs2",
  "getrandom 0.2.17",
+ "marko-windows-selector-pipe",
  "regex",
  "serde",
  "serde_json",
@@ -326,6 +327,10 @@ dependencies = [
  "url",
  "windows-service",
 ]
+
+[[package]]
+name = "marko-windows-selector-pipe"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

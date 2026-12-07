@@ -103,7 +103,9 @@ fn service_main(wg: bool) {
                 WireGuard::Configured(config) => wg_process(exe, config.config(), stop, ready),
             }
         } else {
-            let [device, profile, policy, dial, exe, port, password_file] = args.as_slice() else {
+            let [device, profile, policy, dial, exe, port, password_file, rest @ ..] =
+                args.as_slice()
+            else {
                 return Err("invalid forward service arguments");
             };
             let pair = Pair::parse(
@@ -112,6 +114,13 @@ fn service_main(wg: bool) {
                 device.to_str().ok_or("invalid device")?,
                 profile.to_str().ok_or("invalid profile")?,
             )?;
+            let pipe = match rest {
+                [] => None,
+                [sid] => Some(marko_windows_selector_pipe::Pipe::new(
+                    sid.to_str().ok_or("invalid operator SID")?,
+                )?),
+                _ => return Err("invalid forward service arguments"),
+            };
             forward::supervise(
                 pair,
                 absolute_file(exe)?,
@@ -121,6 +130,7 @@ fn service_main(wg: bool) {
                 Some(forward::IngressAuth::parse(&read(absolute_file(
                     password_file,
                 )?)?)?),
+                pipe,
                 stop,
                 ready,
             )

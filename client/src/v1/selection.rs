@@ -22,7 +22,6 @@ impl Selection {
     }
 
     // Transport must authenticate the peer before dispatching. This is not an IPC endpoint.
-    #[allow(dead_code)]
     pub(super) fn dispatch(&self, bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() > 4096 {
             return Err("selector request too large");

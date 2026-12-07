@@ -25,3 +25,4 @@ codegen-units = 1
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "=0.7.0"
+marko-windows-selector-pipe = { path = "windows-selector-pipe" }

@@ -1,0 +1,238 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Single local, bounded message-mode selector pipe. The SCM configuration owns the ACL.
+#[cfg(windows)]
+mod native {
+    use super::valid_operator_sid;
+    use std::{
+        ffi::c_void,
+        io,
+        ptr::null_mut,
+        time::{Duration, Instant},
+    };
+
+    type Handle = *mut c_void;
+    const INVALID: Handle = -1_isize as Handle;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: Handle,
+        inherit: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut Handle,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: Handle) -> Handle;
+        fn CreateNamedPipeW(
+            name: *const u16,
+            access: u32,
+            mode: u32,
+            instances: u32,
+            output: u32,
+            input: u32,
+            timeout: u32,
+            security: *mut SecurityAttributes,
+        ) -> Handle;
+        fn ConnectNamedPipe(pipe: Handle, overlapped: Handle) -> i32;
+        fn DisconnectNamedPipe(pipe: Handle) -> i32;
+        fn ReadFile(
+            file: Handle,
+            buffer: Handle,
+            size: u32,
+            count: *mut u32,
+            overlapped: Handle,
+        ) -> i32;
+        fn WriteFile(
+            file: Handle,
+            buffer: *const c_void,
+            size: u32,
+            count: *mut u32,
+            overlapped: Handle,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct Pipe {
+        handle: Handle,
+        connected: Option<Instant>,
+        replied: bool,
+    }
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    impl Pipe {
+        pub fn new(sid: &str) -> Result<Self, &'static str> {
+            if !valid_operator_sid(sid) {
+                return Err("invalid selector operator SID");
+            }
+            // Avoid GENERIC_WRITE / FILE_APPEND_DATA: on pipes that bit grants
+            // FILE_CREATE_PIPE_INSTANCE. The operator gets only read/write-data.
+            let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"));
+            let mut descriptor = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err("selector pipe ACL rejected");
+            }
+            let mut attributes = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                descriptor,
+                inherit: 0,
+            };
+            let handle = unsafe {
+                // DUPLEX | FIRST_INSTANCE; MESSAGE | READMODE_MESSAGE | NOWAIT | REJECT_REMOTE_CLIENTS
+                let result = CreateNamedPipeW(
+                    wide(r"\\.\pipe\MarkoV1Selector").as_ptr(),
+                    0x0008_0003,
+                    0x0f,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    &mut attributes,
+                );
+                LocalFree(descriptor);
+                result
+            };
+            if handle == INVALID {
+                return Err("cannot create exclusive selector pipe");
+            }
+            Ok(Self {
+                handle,
+                connected: None,
+                replied: false,
+            })
+        }
+
+        fn disconnect(&mut self) {
+            unsafe {
+                DisconnectNamedPipe(self.handle);
+            }
+            self.connected = None;
+            self.replied = false;
+        }
+
+        pub fn poll(&mut self, decide: impl FnOnce(&[u8]) -> bool) -> Result<(), &'static str> {
+            if self.connected.is_none() {
+                if unsafe { ConnectNamedPipe(self.handle, null_mut()) } == 0 {
+                    match io::Error::last_os_error().raw_os_error() {
+                        Some(535) => (),            // connected before ConnectNamedPipe
+                        Some(536) => return Ok(()), // listening
+                        Some(232) => {
+                            self.disconnect();
+                            return Ok(());
+                        }
+                        _ => return Err("selector pipe connection failed"),
+                    }
+                }
+                self.connected = Some(Instant::now());
+            }
+            if self
+                .connected
+                .is_some_and(|start| start.elapsed() > Duration::from_secs(2))
+            {
+                self.disconnect();
+                return Ok(());
+            }
+            let mut buffer = [0_u8; 4096];
+            let mut count = 0;
+            if unsafe {
+                ReadFile(
+                    self.handle,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut count,
+                    null_mut(),
+                )
+            } == 0
+            {
+                if io::Error::last_os_error().raw_os_error() != Some(232) {
+                    self.disconnect(); // includes oversized message and broken pipe
+                }
+                return Ok(());
+            }
+            if self.replied {
+                self.disconnect();
+                return Ok(());
+            }
+            let reply: &[u8] = if decide(&buffer[..count as usize]) {
+                b"ok"
+            } else {
+                b"rejected"
+            };
+            let mut written = 0;
+            if unsafe {
+                WriteFile(
+                    self.handle,
+                    reply.as_ptr().cast(),
+                    reply.len() as u32,
+                    &mut written,
+                    null_mut(),
+                )
+            } == 0
+                || written != reply.len() as u32
+            {
+                self.disconnect();
+            } else {
+                self.replied = true;
+            }
+            Ok(())
+        }
+    }
+}
+#[cfg(windows)]
+pub use native::Pipe;
+
+// Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,
+// predefined broad trustees, or free-form security descriptors.
+pub fn valid_operator_sid(sid: &str) -> bool {
+    let Some(value) = sid.strip_prefix("S-1-5-21-") else {
+        return false;
+    };
+    let parts: Vec<_> = value.split('-').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok()
+        })
+        && parts[3].parse::<u32>().is_ok_and(|rid| rid >= 1000)
+}
+
+#[cfg(test)]
+#[test]
+fn operator_sid_is_not_an_sddl_fragment() {
+    assert!(valid_operator_sid("S-1-5-21-10-20-30-1001"));
+    for bad in [
+        "WD",
+        "AU",
+        "S-1-1-0",
+        "S-1-5-21-10-20-30-513",
+        "S-1-5-21-10-20-30-1001)(A;;GA;;;WD",
+    ] {
+        assert!(!valid_operator_sid(bad));
+    }
+}

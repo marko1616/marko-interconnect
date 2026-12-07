@@ -286,7 +286,7 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
     let stop_signal = Arc::clone(&stop);
     ctrlc::set_handler(move || stop_signal.store(true, Ordering::Relaxed))
         .map_err(|_| "cannot register stop handler")?;
-    supervise(pair, exe, listen, None, stop, || Ok(()))
+    supervise(pair, exe, listen, None, None, stop, || Ok(()))
 }
 
 #[cfg(windows)]
@@ -295,6 +295,7 @@ pub(super) fn supervise(
     exe: &Path,
     listen: NonZeroU16,
     auth: Option<IngressAuth>,
+    mut pipe: Option<marko_windows_selector_pipe::Pipe>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -359,6 +360,9 @@ pub(super) fn supervise(
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
+        }
+        if let Some(pipe) = &mut pipe {
+            pipe.poll(|request| state.0.dispatch(request).is_ok())?;
         }
         match ingress.accept() {
             Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
