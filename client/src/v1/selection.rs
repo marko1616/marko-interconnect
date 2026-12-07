@@ -22,6 +22,21 @@ impl Selection {
         Ok(decide(&policy))
     }
 
+    pub(super) fn refresh(
+        &self,
+        expected: [u8; 32],
+        candidate: super::Pair,
+    ) -> Result<(), &'static str> {
+        if candidate.dial_identity() != expected {
+            return Err("dial changed; restart required");
+        }
+        let mut active = self.0.write().map_err(|_| "selector unavailable")?;
+        let mut policy = candidate.into_policy();
+        policy.retain_selection(&active);
+        *active = policy;
+        Ok(())
+    }
+
     // Transport must authenticate the peer before dispatching. This is not an IPC endpoint.
     pub(super) fn dispatch(&self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         if bytes.len() > 4096 {
@@ -97,4 +112,29 @@ fn publisher_gui_protocol_round_trip() {
         .unwrap()
         .values()
         .any(|v| v == "新加坡-住宅"));
+    let active = Pair::parse(
+        &read("policy"),
+        &read("dial"),
+        &catalog.device_id,
+        "blacklist-full",
+    )
+    .unwrap();
+    let expected = active.dial_identity();
+    selector.refresh(expected, active).unwrap();
+    assert_eq!(
+        view()["groups"]["proxy"]["selected"]["group"],
+        "country-SGP"
+    );
+    let candidate = Pair::parse(
+        &read("policy"),
+        &read("dial"),
+        &catalog.device_id,
+        "blacklist-full",
+    )
+    .unwrap();
+    assert!(selector.refresh([0; 32], candidate).is_err());
+    assert_eq!(
+        view()["groups"]["proxy"]["selected"]["group"],
+        "country-SGP"
+    );
 }

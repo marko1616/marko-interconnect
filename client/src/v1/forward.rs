@@ -286,7 +286,7 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
     let stop_signal = Arc::clone(&stop);
     ctrlc::set_handler(move || stop_signal.store(true, Ordering::Relaxed))
         .map_err(|_| "cannot register stop handler")?;
-    supervise(pair, exe, listen, None, None, None, stop, || Ok(()))
+    supervise(pair, exe, listen, None, None, None, None, stop, || Ok(()))
 }
 
 #[cfg(windows)]
@@ -297,6 +297,7 @@ pub(super) fn supervise(
     auth: Option<IngressAuth>,
     mut pipe: Option<marko_windows_selector_pipe::Pipe>,
     capture_exe: Option<&Path>,
+    refresh: Option<(super::Source, String, String)>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -368,8 +369,30 @@ pub(super) fn supervise(
     };
     ready()?;
     eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
+    let identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
     let state = Arc::new((policy, dial, auth));
+    // Fetch off the accept loop. Keep the active policy and credentials on
+    // fetch failure or a changed dial. Capture's prefix snapshot is immutable.
+    if let Some((source, device, profile)) = refresh.filter(|_| capture_exe.is_none()) {
+        let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..60 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if let Ok(candidate) = source.ready_pair(&device, &profile) {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = state.0.refresh(identity, candidate);
+                    }
+                }
+            }
+        });
+    }
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {

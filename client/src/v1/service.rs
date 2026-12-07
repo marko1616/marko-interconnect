@@ -114,7 +114,7 @@ fn service_main(wg: bool) {
                 return Err("invalid forward service arguments");
             };
             let profile = profile.to_str().ok_or("invalid profile")?;
-            let pair = if std::env::args_os().nth(1).as_deref()
+            let (pair, refresh) = if std::env::args_os().nth(1).as_deref()
                 == Some(std::ffi::OsStr::new("v1-forward-api-service"))
             {
                 // BASE PROFILE EXPECTED_DEVICE TOKEN_FILE. Credentials never travel
@@ -125,14 +125,20 @@ fn service_main(wg: bool) {
                     first.to_str().ok_or("invalid API base")?,
                     key.trim_end_matches(['\r', '\n']).to_owned(),
                 )?;
-                source.ready_pair(third.to_str().ok_or("invalid expected device")?, profile)?
+                let device = third.to_str().ok_or("invalid expected device")?.to_owned();
+                let profile = profile.to_owned();
+                let pair = source.ready_pair(&device, &profile)?;
+                (pair, Some((source, device, profile)))
             } else {
-                Pair::parse(
-                    &read(absolute_file(third)?)?,
-                    &read(absolute_file(fourth)?)?,
-                    first.to_str().ok_or("invalid device")?,
-                    profile,
-                )?
+                (
+                    Pair::parse(
+                        &read(absolute_file(third)?)?,
+                        &read(absolute_file(fourth)?)?,
+                        first.to_str().ok_or("invalid device")?,
+                        profile,
+                    )?,
+                    None,
+                )
             };
             let pipe = match rest {
                 [] => None,
@@ -157,6 +163,7 @@ fn service_main(wg: bool) {
                 )?)?)?),
                 pipe,
                 capture,
+                refresh,
                 stop,
                 ready,
             )

@@ -88,6 +88,11 @@ impl Pair {
     pub fn policy_mut(&mut self) -> &mut Policy {
         &mut self.policy
     }
+    #[cfg(any(windows, test))]
+    pub(super) fn dial_identity(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.projection.to_string().as_bytes()).into()
+    }
     pub fn same_dial(&self, other: &Self) -> bool {
         self.projection == other.projection
     }

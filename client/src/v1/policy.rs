@@ -339,6 +339,12 @@ impl Policy {
             .map(|p| format!("{}/{}", p.0, p.1))
             .collect()
     }
+    #[cfg(any(windows, test))]
+    pub(super) fn retain_selection(&mut self, old: &Self) {
+        for (group, member) in &old.selected {
+            let _ = self.select(group, member.clone());
+        }
+    }
     pub fn select(&mut self, group: &str, member: Member) -> Result<(), &'static str> {
         if !self
             .raw
