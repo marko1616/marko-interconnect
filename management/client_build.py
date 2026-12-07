@@ -13,13 +13,16 @@ from server.contracts import Invalid
 TARGETS = {'linux': 'x86_64-unknown-linux-musl', 'windows': 'x86_64-pc-windows-gnu'}
 
 
-def build_clients(root, platform='all', backend='cargo', install_targets=False, run=subprocess.run):
+def build_clients(root, platform='all', backend='auto', install_targets=False, run=subprocess.run):
     if platform not in ('all', 'native', *TARGETS):
         raise Invalid('client_build_platform')
+    managed = backend == 'auto' and platform == 'windows' and os.name == 'posix'
+    if backend == 'auto':
+        backend = 'zig' if managed else 'cargo'
     if backend not in ('cargo', 'cross', 'zig'):
         raise Invalid('client_build_backend')
     executable = 'cross' if backend == 'cross' else 'cargo'
-    if not shutil.which(executable):
+    if not managed and not shutil.which(executable):
         raise Invalid('client_build_tool_missing')
     root = Path(root).resolve()
     manifest = root / 'client/Cargo.toml'
@@ -28,9 +31,22 @@ def build_clients(root, platform='all', backend='cargo', install_targets=False, 
     targets = list(TARGETS.values()) if platform == 'all' else [TARGETS.get(platform)]
     target_dir = root / 'client/target'
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    if managed:
+        if not shutil.which('rustup') or not shutil.which('zig'):
+            raise Invalid('Windows cross-build needs rustup and Zig; open scripts/windows-build-shell.nix')
+        version = '1.85.1'
+        env.update(RUSTUP_TOOLCHAIN=version)
+        env.setdefault('RUSTUP_HOME', str(target_dir / 'rustup'))
+        env.setdefault('CARGO_HOME', str(target_dir / 'cargo-home'))
+        windows_target = TARGETS['windows']
+        probe = run(['rustup', 'target', 'list', '--installed', '--toolchain', version],
+                    cwd=root, env=env, capture_output=True, text=True, check=False)
+        if probe.returncode or windows_target not in probe.stdout.splitlines():
+            run(['rustup', 'toolchain', 'install', version, '--no-self-update', '--profile', 'minimal',
+                 '--target', windows_target], cwd=root, env=env, check=True)
     artifacts, completed = [], []
     for target in targets:
-        if target and install_targets and backend != 'cross':
+        if target and install_targets and not managed and backend != 'cross':
             if not shutil.which('rustup'):
                 raise Invalid('rustup_missing')
             run(['rustup', 'target', 'add', target], cwd=root, env=env, check=True)
@@ -76,6 +92,8 @@ def build_clients(root, platform='all', backend='cargo', install_targets=False, 
         args = [executable, 'build', '--locked', '--release', '--manifest-path', str(manifest)]
         if target:
             args += ['--target', target]
+        if managed:
+            args = ['rustup', 'run', version, *args]
         run(args, cwd=root, env=build_env, check=True)
         windows = target == TARGETS['windows'] or (target is None and os.name == 'nt')
         filename = 'marko-interconnect-dispatcher-client' + ('.exe' if windows else '')

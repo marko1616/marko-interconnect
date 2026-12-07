@@ -186,3 +186,15 @@ Source semantics checked against sing-box v1.14.2
 [dialer detour](https://github.com/SagerNet/sing-box/blob/v1.14.2/option/outbound.go).
 Docker command shape checked against the maintained plugin's
 [exec definition](https://github.com/docker/compose/blob/v5.0.0/cmd/compose/exec.go).
+
+For the Linux → Windows x64 happy path, open the menu with
+`nix-shell scripts/windows-build-shell.nix --run 'python3 cli.py'` and choose
+the Rust client build, then Windows. The equivalent direct entry is
+`python3 cli.py build-clients --platform windows`. The automatic backend
+uses Zig and Rust 1.85.1, checks for the Windows GNU target, and provisions
+missing Rust components before invoking Cargo. The first build can download
+tools and crates; it does not require a rustup default. Rustup and Cargo
+data default to client/target/{rustup,cargo-home}; explicitly supplied homes
+are respected. No user shell setup is needed. Explicit backend options still
+select the manual build path. The separate build-capture action sets all Go
+cross-compilation variables internally.

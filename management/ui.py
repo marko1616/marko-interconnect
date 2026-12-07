@@ -84,6 +84,10 @@ def menu():
                 ).ask()
                 if not platform or platform == "Back":
                     continue
+                if platform == "windows" and os.name == "posix":
+                    console.print("Using Zig and Rust 1.85.1; missing toolchain/target and crates may be downloaded.")
+                    console.print(build_clients(ROOT, platform))
+                    continue
                 backend = questionary.select(
                     "Build backend", choices=["cargo", "zig", "cross", "Back"]
                 ).ask()
@@ -218,7 +222,7 @@ def main():
     @app.command("build-clients")
     def clients(
         platform: str = typer.Option("all", "--platform"),
-        backend: str = typer.Option("cargo", "--backend"),
+        backend: str = typer.Option("auto", "--backend"),
         install_targets: bool = typer.Option(False, "--install-targets"),
     ):
         """Build Linux/Windows/native clients without private service settings."""

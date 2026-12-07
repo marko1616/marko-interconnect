@@ -96,3 +96,27 @@ class CaptureTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 b.build_capture(root, run=fail)
             self.assertEqual(dest.read_bytes(), b'previous')
+
+
+class ManagedWindowsTests(unittest.TestCase):
+    def test_unconfigured_then_prepared(self):
+        target = b.TARGETS['windows']
+        with tempfile.TemporaryDirectory() as tmp, patch.object(b.shutil, 'which', return_value='/tools/tool'):
+            root = Path(tmp)
+            (root/'client').mkdir()
+            for f in ('Cargo.lock', 'Cargo.toml'):
+                (root/'client'/f).touch()
+            for ready in (False, True):
+                calls = []
+                def run(args, **kw):
+                    calls.append(args)
+                    self.assertEqual(kw['env']['RUSTUP_TOOLCHAIN'], '1.85.1')
+                    if args[1] == 'target':
+                        return subprocess.CompletedProcess(args, 0 if ready else 1, target if ready else '')
+                    if args[1] == 'run':
+                        self.assertEqual(args[:5], ['rustup','run','1.85.1','cargo','build'])
+                        out = root/'client/target'/target/'release'
+                        out.mkdir(parents=True, exist_ok=True)
+                        (out/'marko-interconnect-dispatcher-client.exe').write_bytes(b'fixture')
+                b.build_clients(root, 'windows', run=run)
+                self.assertEqual([a[1] for a in calls], ['target', 'run'] if ready else ['target','toolchain','run'])
