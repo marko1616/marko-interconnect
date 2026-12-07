@@ -176,9 +176,6 @@ fn start_service(name: &str) -> Result<(), String> {
     if let Ok(r) = root() {
         let _ = std::fs::write(r.join("public").join(format!("{name}.error")), "");
     }
-    if let Ok(r) = root() {
-        let _ = std::fs::write(r.join("public").join(format!("{name}.error")), "");
-    }
     s.start::<&str>(&[]).map_err(error)?;
     let until = Instant::now() + Duration::from_secs(85);
     loop {
@@ -444,6 +441,11 @@ fn inventory(manifest: &str) -> Result<Value, String> {
             return Err(format!("元件損壞：{n}；請重新解壓完整 ZIP"));
         }
     }
+    // After reboot the on-demand broker may be stopped. Starting the installed
+    // broker is already granted to the operator and does not start either worker.
+    if status(MANAGER).ok() == Some(ServiceState::Stopped) {
+        start_service(MANAGER)?;
+    }
     let t = if status(MANAGER).ok() == Some(ServiceState::Running) {
         let b = marko_windows_selector_pipe::exchange_manager(br#"{"op":"topology"}"#, || {
             service_pid(MANAGER)
@@ -458,8 +460,11 @@ fn inventory(manifest: &str) -> Result<Value, String> {
     } else {
         topology(&app.join("bin/marko-capture.exe"))?
     };
+    inventory_value(t, manifest)
+}
+fn inventory_value(t: Value, manifest: &str) -> Result<Value, String> {
     Ok(
-        json!({"topology":t,"port":super::free_port().map_err(error)?,"installed":status(MANAGER).is_ok(),"operator_sid":ps(json!({"op":"sid"}))?,"active_capture":status(FORWARD).ok()==Some(ServiceState::Running),"update_available": std::fs::read_to_string(root()?.join("public/payload.json")).ok().as_deref()!=Some(manifest)}),
+        json!({"topology":t,"port":super::free_port().map_err(error)?,"installed":status(MANAGER).is_ok(),"active_capture":status(FORWARD).ok()==Some(ServiceState::Running),"update_available": std::fs::read_to_string(root()?.join("public/payload.json")).ok().as_deref()!=Some(manifest)}),
     )
 }
 fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
@@ -490,11 +495,12 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
                 Err(r["error"].as_str().unwrap_or("control rejected").to_owned())
             }
         }
-        "install" | "upgrade" | "remove" | "recover" => {
+        "install" | "upgrade" | "remove" | "recover" | "preflight_admin" => {
             let mut p = p;
             p["upgrade"] = json!(action == "upgrade");
             p["remove"] = json!(action == "remove");
             p["recover"] = json!(action == "recover");
+            p["preflight_only"] = json!(action == "preflight_admin");
             if action == "install" {
                 let c = Credentials::parse(
                     p["base"].as_str().unwrap_or(""),
@@ -561,7 +567,9 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         let r = crypto(&data, false)
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(error))
             .and_then(|p: Value| {
-                if p["recover"] == true {
+                if p["preflight_only"] == true {
+                    installer::preflight(manifest).and_then(|t| inventory_value(t, manifest))
+                } else if p["recover"] == true {
                     ps_script(
                         json!({"op":"restore"}),
                         include_str!("install-transaction.ps1"),

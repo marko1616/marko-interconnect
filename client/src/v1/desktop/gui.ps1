@@ -13,12 +13,13 @@ function Input($x,$y,$w){$c=New-Object Windows.Forms.TextBox;$c.SetBounds($x,$y,
 function Combo($x,$y,$w){$c=New-Object Windows.Forms.ComboBox;$c.DropDownStyle='DropDownList';$c.SetBounds($x,$y,$w,30);$form.Controls.Add($c);return $c}
 $title=Label 'Marko  /  連接到你的伺服器' 24 20 820 35;$title.Font=New-Object Drawing.Font('Microsoft JhengHei UI',18,[Drawing.FontStyle]::Bold)
 $network=Label '正在檢查元件、橋接關係與本機網路…（尚未讀取憑證）' 24 66 820 46
-$baseLabel=Label '貼上連線字串，或 HTTPS API 位址' 24 118 600 24
+$baseLabel=Label '貼上連線字串，或 HTTPS API 位址' 24 118 490 24
 $base=Input 24 146 820
 $tokenLabel=Label '設備 Token（使用連線字串時留空；Forward / WG 共用）' 24 182 800 24
 $token=Input 24 210 820;$token.UseSystemPasswordChar=$true
 $next=Button '下一步 →' 680 248 164;$next.Enabled=$false
 $rescan=Button '重新檢查' 710 104 134
+$bridgeProbe=Button '橋接權限檢查' 540 104 160
 $summary=Label '' 24 294 820 40
 $profile=Combo 24 344 280
 $mode=Combo 320 344 220;[void]$mode.Items.Add('全系統接管');[void]$mode.Items.Add('僅本機代理');$mode.SelectedIndex=0
@@ -107,7 +108,7 @@ $timer.Add_Tick({
    'preflight'{
     $script:preflight=$v;$script:installed=[bool]$v.installed;$uplink.Items.Clear()
     foreach($c in @($v.topology.candidates)){[void]$uplink.Items.Add(($c.name+' ◀ '+($c.carrier -join ', ')))}
-    if($uplink.Items.Count){$uplink.SelectedIndex=0;$network.Text='網路預檢完成：'+[string]$uplink.SelectedItem;$next.Enabled=$true}else{$network.Text='找不到可驗證的外網出口；尚未讀取憑證。';ShowError ('無合格出口。'+($v.topology.warnings -join "`r`n"))}
+    if($uplink.Items.Count){$uplink.SelectedIndex=0;$network.Text='網路預檢完成：'+[string]$uplink.SelectedItem;$next.Enabled=$true}else{$network.Text='找不到可驗證的外網出口；尚未讀取憑證。';ShowError ('無合格出口。若 Hyper-V 查詢權限不足，可按「橋接權限檢查」授權唯讀預檢，不會啟動服務或改路由。'+($v.topology.warnings -join "`r`n"))}
     $tunnels=@($v.topology.adapters|Where-Object {-not $_.physical -and -not $_.external}|ForEach-Object {$_.name});if($tunnels.Count){$network.Text+='  已排除：'+($tunnels -join ', ')}
     if(-not $v.active_capture -and (@($v.topology.stale).Count -or @($v.topology.collision).Count)){ShowError ('偵測到舊 Marko 介面或保留位址衝突；全系統接管暫不可用。可選僅代理。'+($v.topology.stale -join ', '));$mode.SelectedIndex=1}
     if($v.update_available -and $script:installed){$detail.Text='偵測到新版元件。可按「同步元件」一次提升更新，保留憑證。'}
@@ -132,6 +133,7 @@ $timer.Add_Tick({
  $j.process.Dispose()
 })
 $rescan.Add_Click({BeginTask 'preflight' @{} 'preflight'})
+$bridgeProbe.Add_Click({BeginTask 'preflight_admin' @{} 'preflight'})
 $next.Add_Click({BeginTask 'connect' @{base=$base.Text;token=$token.Text} 'connect'})
 $enable.Add_Click({if($script:installed -and -not $script:connected){Control @{op='start'} 'changed'}else{BeginTask 'install' @{base=$base.Text;token=$token.Text;preferences=(Prefs);adopt_legacy=$adopt.Checked} 'install'}})
 $forward.Add_Click({Control @{op='stop_forward'} 'changed'})

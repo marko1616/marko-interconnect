@@ -57,3 +57,11 @@ SCM, WinForms event rendering, Hyper-V read permissions, Wintun or WG SSH contin
 No kill switch is installed or claimed. Current GUI diagnostics intentionally omit raw
 configuration, node credentials and arbitrary log export; explicit proxy credentials
 are available only by the operator's separate copy action, never the status payload.
+
+First-run denied Hyper-V reads have a same-window, explicitly elevated read-only
+preflight (separate from install consent). It stages hash-verified capture bytes in
+the protected private directory, never registers/starts workers or changes routes.
+The collector regression includes denied query then successful association recovery.
+After installation, ordinary GUI preflight starts only the on-demand control broker
+when needed and uses its authenticated topology command, not another UAC prompt.
+Actual consent dialogs and native permission recovery remain Windows-unverified.

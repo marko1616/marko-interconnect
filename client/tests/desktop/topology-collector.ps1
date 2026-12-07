@@ -7,7 +7,7 @@ function Get-NetAdapter {param([switch]$Physical,[switch]$IncludeHidden)
  [pscustomobject]@{Name='tun0';ifIndex=20;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000020';Status='Up';MacAddress='88-11-22-33-44-55';HardwareInterface=$false;InterfaceDescription='Wintun'})
  if($Physical){return @($a|Where-Object HardwareInterface)};return $a
 }
-function Get-VMSwitch {param($SwitchType) if($global:MarkoFixtureInternal){return @()};[pscustomobject]@{Id='bridge-id';NetAdapterInterfaceDescription='Physical WLAN';NetAdapterInterfaceDescriptions=@('Physical WLAN')}}
+function Get-VMSwitch {param($SwitchType) if($global:MarkoFixtureDenied){throw 'Access denied to Hyper-V'};if($global:MarkoFixtureInternal){return @()};[pscustomobject]@{Id='bridge-id';NetAdapterInterfaceDescription='Physical WLAN';NetAdapterInterfaceDescriptions=@('Physical WLAN')}}
 function Get-VMNetworkAdapter {param([switch]$ManagementOS) [pscustomobject]@{SwitchId='bridge-id';MacAddress='661122334455'}}
 function Get-NetIPAddress {param($InterfaceIndex,$AddressFamily,$ErrorAction)
  if($InterfaceIndex -in @(9,20)){[pscustomobject]@{AddressState='Preferred';IPAddress=$(if($AddressFamily -eq 'IPv6'){'2001:db8::9'}else{'192.0.2.9'});InterfaceAlias='mock'}}
@@ -21,3 +21,9 @@ $tun=@($r.adapters|Where-Object name -eq 'tun0')[0];if($tun.external -or $tun.ph
 $global:MarkoFixtureInternal=$true;$r=(& $p)|ConvertFrom-Json
 if(@($r.adapters|Where-Object external).Count){throw 'internal switch accepted'}
 'production topology collector: external WLAN bridge / tun0 / internal switch passed (mock native APIs)'
+
+$global:MarkoFixtureInternal=$false;$global:MarkoFixtureDenied=$true;$r=(& $p)|ConvertFrom-Json
+if(@($r.adapters|Where-Object external).Count -or $r.warnings[0] -notlike '*Access denied*'){throw 'permission denial guessed bridge or lost reason'}
+$global:MarkoFixtureDenied=$false;$r=(& $p)|ConvertFrom-Json
+if(@($r.adapters|Where-Object external).Count -ne 1){throw 'permission recovery did not restore association'}
+'permission denial / restored privileged read: preserved reason, no guessed bridge, recovery passed (mock native APIs)'

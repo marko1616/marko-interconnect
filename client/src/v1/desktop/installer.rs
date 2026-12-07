@@ -47,6 +47,37 @@ fn register(name: &str, mode: &str, adopt: bool) -> Result<(), String> {
     };
     Ok(())
 }
+// Read-only elevated bridge recovery: no credentials, SCM mutation or route changes.
+// Execute a private copy of verified bytes, never the writable unpacked helper.
+pub(super) fn preflight(manifest: &str) -> Result<Value, String> {
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(manifest).map_err(error)?;
+    let exe = std::env::current_exe().map_err(error)?;
+    let bytes = std::fs::read(
+        exe.parent()
+            .ok_or("no application root")?
+            .join("bin/marko-capture.exe"),
+    )
+    .map_err(error)?;
+    if files.get("marko-capture.exe") != Some(&format!("{:x}", Sha256::digest(&bytes))) {
+        return Err("橋接檢查元件雜湊不符，未執行".into());
+    }
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(error)?;
+    let name = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = root()?
+        .join("private")
+        .join(format!("preflight-{name}.exe"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(error)?;
+    let _cleanup = tempfile::TempPath::from_path(path.clone());
+    file.write_all(&bytes).map_err(error)?;
+    drop(file);
+    topology(&path)
+}
 pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     let previous = if p["upgrade"].as_bool() == Some(true) {
         Some(load()?)
