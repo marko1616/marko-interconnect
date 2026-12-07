@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::{
     num::NonZeroU16,
     sync::{
@@ -28,13 +28,15 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-enum Host {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Host {
     Ip(IpAddr),
     Domain(String),
 }
-struct Target {
-    host: Host,
-    port: u16,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    pub host: Host,
+    pub port: u16,
 }
 fn read_n<const N: usize>(io: &mut TcpStream) -> io::Result<[u8; N]> {
     let mut data = [0; N];
@@ -69,7 +71,11 @@ fn target(io: &mut TcpStream, kind: u8) -> io::Result<Target> {
         port: u16::from_be_bytes(read_n(io)?),
     })
 }
-fn outbound_auth(address: SocketAddr, user: &str, password: &str) -> io::Result<TcpStream> {
+pub(super) fn outbound_auth(
+    address: SocketAddr,
+    user: &str,
+    password: &str,
+) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&address, WAIT)?;
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
@@ -125,31 +131,117 @@ fn outbound_connect(stream: &mut TcpStream, target: &Target) -> io::Result<()> {
     read_n::<2>(stream)?;
     Ok(())
 }
-fn plan(policy: &Policy, mut dest: Target) -> io::Result<(Route, Target)> {
-    let (domain, ip) = match &dest.host {
-        Host::Ip(ip) => (None, Some(*ip)),
-        Host::Domain(domain) => (
-            Some(domain.as_str()),
-            policy.hosts(domain).and_then(|v| v.first()).copied(),
-        ),
-    };
-    let Decision::Route { route, address, .. } = policy.decide(
+#[cfg(test)]
+fn plan(policy: &Policy, dest: Target) -> io::Result<(Route, Target)> {
+    let Decision::Route { route, .. } = policy.decide(
         Context {
-            domain,
-            ip,
+            domain: match &dest.host {
+                Host::Domain(d) => Some(d),
+                _ => None,
+            },
+            ip: match &dest.host {
+                Host::Ip(ip) => Some(*ip),
+                _ => None,
+            },
             ..Context::default()
         },
         false,
     ) else {
-        // No system resolver fallback if policy requires its DoH second pass.
         return Err(io::ErrorKind::PermissionDenied.into());
     };
+    Ok((route, dest))
+}
+pub(super) fn plan_resolved(
+    policy: &Policy,
+    dial: &Dial,
+    core: SocketAddr,
+    dns: &super::dns::DnsRuntime,
+    dest: Target,
+) -> io::Result<(Route, Target)> {
+    let mut dest = dns.restore(policy, dest)?;
+    let (domain, ip) = match &dest.host {
+        Host::Ip(ip) => (None, Some(*ip)),
+        Host::Domain(d) => (
+            Some(d.clone()),
+            policy.hosts(d).and_then(|v| v.first()).copied(),
+        ),
+    };
+    let decision = policy.decide(
+        Context {
+            domain: domain.as_deref(),
+            ip,
+            ..Context::default()
+        },
+        false,
+    );
+    let (route, address) = match decision {
+        Decision::Route {
+            route,
+            dns: mode,
+            address,
+        } => {
+            let address = if address.is_none() && matches!(route, Route::Direct | Route::Node(_)) {
+                Some(dns.resolve(
+                    policy,
+                    dial,
+                    core,
+                    mode,
+                    &route,
+                    domain.as_deref().ok_or_else(invalid)?,
+                )?)
+            } else {
+                address
+            };
+            (route, address)
+        }
+        Decision::Resolve { route, dns: mode } => {
+            let ip = dns.resolve(
+                policy,
+                dial,
+                core,
+                mode,
+                &route,
+                domain.as_deref().ok_or_else(invalid)?,
+            )?;
+            let Decision::Route { route, .. } = policy.decide(
+                Context {
+                    domain: domain.as_deref(),
+                    ip: Some(ip),
+                    ..Context::default()
+                },
+                false,
+            ) else {
+                return Err(invalid());
+            };
+            (route, Some(ip))
+        }
+    };
     if let Some(ip) = address {
+        if policy.private_address(ip)
+            || policy
+                .fake_pools()
+                .iter()
+                .any(|(base, bits)| match (*base, ip) {
+                    (IpAddr::V4(a), IpAddr::V4(b)) => {
+                        (u32::from(a) ^ u32::from(b)).leading_zeros() >= *bits
+                    }
+                    (IpAddr::V6(a), IpAddr::V6(b)) => {
+                        (u128::from(a) ^ u128::from(b)).leading_zeros() >= *bits
+                    }
+                    _ => false,
+                })
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         dest.host = Host::Ip(ip);
     }
     Ok((route, dest))
 }
-fn connect((route, dest): (Route, Target), dial: &Dial, core: SocketAddr) -> io::Result<TcpStream> {
+pub(super) fn connect(
+    (route, dest): (Route, Target),
+    dial: &Dial,
+    core: SocketAddr,
+) -> io::Result<TcpStream> {
     match route {
         Route::Node(id) => {
             let (u, p) = dial.credentials(&id).ok_or_else(invalid)?;
@@ -164,16 +256,53 @@ fn connect((route, dest): (Route, Target), dial: &Dial, core: SocketAddr) -> io:
         _ => Err(io::ErrorKind::PermissionDenied.into()),
     }
 }
-fn relay(mut ingress: TcpStream, mut egress: TcpStream) -> io::Result<()> {
+#[cfg(test)]
+pub(super) fn relay(ingress: TcpStream, egress: TcpStream) -> io::Result<()> {
+    relay_cancellable(ingress, egress, &std::sync::atomic::AtomicBool::new(false))
+}
+fn copy_cancellable(
+    input: &mut TcpStream,
+    output: &mut TcpStream,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mut buffer = [0; 16384];
+    let mut last = Instant::now();
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                output.write_all(&buffer[..n])?;
+                last = Instant::now();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && last.elapsed() < Duration::from_secs(300) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+fn relay_cancellable(
+    mut ingress: TcpStream,
+    mut egress: TcpStream,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
     for s in [&ingress, &egress] {
-        s.set_read_timeout(Some(Duration::from_secs(300)))?;
+        s.set_read_timeout(Some(Duration::from_millis(200)))?;
         s.set_write_timeout(Some(WAIT))?;
     }
     let mut a = ingress.try_clone()?;
     let mut b = egress.try_clone()?;
     std::thread::scope(|scope| {
         let up = scope.spawn(|| {
-            let result = io::copy(&mut a, &mut b);
+            let result = copy_cancellable(&mut a, &mut b, stop);
             let _ = b.shutdown(if result.is_ok() {
                 Shutdown::Write
             } else {
@@ -181,7 +310,7 @@ fn relay(mut ingress: TcpStream, mut egress: TcpStream) -> io::Result<()> {
             });
             result
         });
-        let down = io::copy(&mut egress, &mut ingress);
+        let down = copy_cancellable(&mut egress, &mut ingress, stop);
         let _ = ingress.shutdown(if down.is_ok() {
             Shutdown::Write
         } else {
@@ -222,10 +351,24 @@ impl IngressAuth {
     }
 }
 
+#[cfg(test)]
 fn http_connect(
+    stream: TcpStream,
+    auth: Option<&IngressAuth>,
+    open: impl FnOnce(Target) -> io::Result<TcpStream>,
+) -> io::Result<()> {
+    http_connect_cancel(
+        stream,
+        auth,
+        open,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+fn http_connect_cancel(
     mut stream: TcpStream,
     auth: Option<&IngressAuth>,
     open: impl FnOnce(Target) -> io::Result<TcpStream>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut header = Vec::with_capacity(1024);
@@ -304,15 +447,48 @@ fn http_connect(
         }
     };
     stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    relay(stream, egress)
+    relay_cancellable(stream, egress, stop)
 }
 
+#[cfg(test)]
 fn handle(
+    stream: TcpStream,
+    dial: &Dial,
+    core: SocketAddr,
+    auth: Option<&IngressAuth>,
+    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+) -> io::Result<()> {
+    handle_with_dns(stream, dial, core, auth, choose, |_| {
+        Err(io::ErrorKind::PermissionDenied.into())
+    })
+}
+#[cfg(test)]
+pub(super) fn handle_with_dns(
+    stream: TcpStream,
+    dial: &Dial,
+    core: SocketAddr,
+    auth: Option<&IngressAuth>,
+    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    handle_with_dns_cancel(
+        stream,
+        dial,
+        core,
+        auth,
+        choose,
+        answer,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+pub(super) fn handle_with_dns_cancel(
     mut stream: TcpStream,
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
-    choose: impl FnOnce(Target) -> io::Result<(Route, Target)>,
+    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
@@ -321,7 +497,12 @@ fn handle(
         return Err(invalid());
     }
     if first[0] == b'C' {
-        return http_connect(stream, auth, |dest| connect(choose(dest)?, dial, core));
+        return http_connect_cancel(
+            stream,
+            auth,
+            |dest| connect(choose(dest)?, dial, core),
+            stop,
+        );
     }
     let [5, n] = read_n(&mut stream)? else {
         return Err(invalid());
@@ -347,13 +528,35 @@ fn handle(
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    let [5, 1, 0, kind] = read_n(&mut stream)? else {
+    let [5, command @ (1 | 3), 0, kind] = read_n(&mut stream)? else {
         stream.write_all(&FAILURE)?;
         return Err(invalid());
     };
     let dest = target(&mut stream, kind)?;
+    if command == 3 {
+        return super::udp::associate(stream, dest, dial, core, choose, answer, stop);
+    }
     if dest.port == 0 {
         return Err(invalid());
+    }
+    if dest.port == 53 {
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            let size = u16::from_be_bytes(read_n(&mut stream)?) as usize;
+            if size > 4096 {
+                return Err(invalid());
+            }
+            let mut query = vec![0; size];
+            stream.read_exact(&mut query)?;
+            let reply = answer(&query).or_else(|_| {
+                super::dns_wire::Question::request(&query).map(|q| q.response(&query, &[], 2))
+            })?;
+            stream.write_all(&(reply.len() as u16).to_be_bytes())?;
+            stream.write_all(&reply)?;
+        }
     }
     let egress = match choose(dest).and_then(|planned| connect(planned, dial, core)) {
         Ok(egress) => egress,
@@ -363,7 +566,7 @@ fn handle(
         }
     };
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    relay(stream, egress)
+    relay_cancellable(stream, egress, stop)
 }
 
 #[cfg(any(windows, test))]
@@ -386,7 +589,10 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
 }
 
 #[cfg(any(windows, test))]
-fn start_core(pair: &Pair, exe: &Path) -> Result<(Running, SocketAddr, Dial), &'static str> {
+pub(super) fn start_core(
+    pair: &Pair,
+    exe: &Path,
+) -> Result<(Running, SocketAddr, Dial), &'static str> {
     let error = |_| "forward runtime failed";
     let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
     let addr = candidate.local_addr().map_err(error)?;
@@ -442,20 +648,35 @@ fn start_core(pair: &Pair, exe: &Path) -> Result<(Running, SocketAddr, Dial), &'
 }
 
 #[cfg(windows)]
+type SelectorPipe = marko_windows_selector_pipe::Pipe;
+#[cfg(all(test, not(windows)))]
+type SelectorPipe = std::convert::Infallible;
+#[cfg(any(windows, test))]
 pub(super) fn supervise(
     pair: Pair,
     exe: &Path,
     listen: NonZeroU16,
     auth: Option<IngressAuth>,
-    mut pipe: Option<marko_windows_selector_pipe::Pipe>,
+    mut pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
     refresh: Option<(super::Source, String, String)>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    #[cfg(not(windows))]
+    let _ = &mut pipe;
+    struct StopOnExit(Arc<AtomicBool>);
+    impl Drop for StopOnExit {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _shutdown = StopOnExit(Arc::clone(&stop));
     let error = |_| "forward runtime failed";
     let ingress = TcpListener::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
     ingress.set_nonblocking(true).map_err(error)?;
+    let managed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+    managed.set_nonblocking(true).map_err(error)?;
     let (mut core, mut addr, dial) = start_core(&pair, exe)?;
     let mut capture = if let Some(exe) = capture_exe {
         let password = auth
@@ -471,10 +692,11 @@ pub(super) fn supervise(
         None
     };
     ready()?;
-    eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
+    eprintln!("v1 mixed TCP/UDP and managed UDP DNS ready on loopback");
     let mut identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
     let auth = Arc::new(auth);
+    let dns = Arc::new(super::dns::DnsRuntime::new());
     let mut state = Arc::new((policy, dial));
     let shared_identity = Arc::new(std::sync::Mutex::new(identity));
     let (publish, changes) = std::sync::mpsc::sync_channel(1);
@@ -535,6 +757,7 @@ pub(super) fn supervise(
         if let Some(capture) = &mut capture {
             capture.check()?;
         }
+        #[cfg(windows)]
         if let Some(pipe) = &mut pipe {
             pipe.poll(|request| {
                 state
@@ -543,17 +766,64 @@ pub(super) fn supervise(
                     .unwrap_or_else(|_| b"rejected".to_vec())
             })?;
         }
+        let mut query = [0u8; 4096];
+        if let Ok((n, peer)) = managed.recv_from(&mut query) {
+            if peer.ip().is_loopback() && count.load(Ordering::Relaxed) < 64 {
+                let socket = managed.try_clone().map_err(error)?;
+                let state = Arc::clone(&state);
+                let dns = Arc::clone(&dns);
+                let counter = Arc::clone(&count);
+                count.fetch_add(1, Ordering::Relaxed);
+                if std::thread::Builder::new()
+                    .spawn(move || {
+                        if let Ok(policy) = state.0.inspect(Clone::clone) {
+                            let response = dns
+                                .answer(&policy, &state.1, addr, &query[..n])
+                                .or_else(|_| {
+                                    super::dns_wire::Question::request(&query[..n])
+                                        .map(|q| q.response(&query[..n], &[], 2))
+                                });
+                            if let Ok(response) = response {
+                                let _ = socket.send_to(&response, peer);
+                            }
+                        }
+                        counter.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    count.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
         match ingress.accept() {
             Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
                 let state = Arc::clone(&state);
                 let counter = Arc::clone(&count);
                 let auth = Arc::clone(&auth);
+                let dns = Arc::clone(&dns);
+                let stop = Arc::clone(&stop);
                 count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let _ = handle(stream, &state.1, addr, auth.as_ref().as_ref(), |dest| {
-                            state.0.inspect(|policy| plan(policy, dest))?
-                        });
+                        let _ = handle_with_dns_cancel(
+                            stream,
+                            &state.1,
+                            addr,
+                            auth.as_ref().as_ref(),
+                            |dest| {
+                                plan_resolved(
+                                    &state.0.inspect(Clone::clone)?,
+                                    &state.1,
+                                    addr,
+                                    &dns,
+                                    dest,
+                                )
+                            },
+                            |query| {
+                                dns.answer(&state.0.inspect(Clone::clone)?, &state.1, addr, query)
+                            },
+                            &stop,
+                        );
                         counter.fetch_sub(1, Ordering::Relaxed);
                     })
                     .is_err()
@@ -621,6 +891,52 @@ mod tests {
         assert!(outbound_auth(addr, user.0, user.1).is_ok());
     }
 
+    #[test]
+    fn udp_bad_frontend_credentials_never_open_association() {
+        let (pair, _) = fixture(None);
+        let dial = pair.prepare_dial(12345.try_into().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                assert!(handle(
+                    stream,
+                    &dial,
+                    addr,
+                    Some(&IngressAuth([b'a'; 48])),
+                    |_| panic!("unauthorized policy request")
+                )
+                .is_err());
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(WAIT)).unwrap();
+            client.write_all(&[5, 1, 2]).unwrap();
+            assert_eq!(read_n::<2>(&mut client).unwrap(), [5, 2]);
+            client
+                .write_all(&[1, 5, b'm', b'a', b'r', b'k', b'o', 1, b'x'])
+                .unwrap();
+            assert_eq!(read_n::<2>(&mut client).unwrap(), [1, 1]);
+        });
+    }
+    #[test]
+    fn stop_cancels_live_bidirectional_relay() {
+        let client_side = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(client_side.local_addr().unwrap()).unwrap();
+        let (incoming, _) = client_side.accept().unwrap();
+        let outgoing = TcpStream::connect(remote.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = remote.accept().unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let relay = scope.spawn(|| relay_cancellable(incoming, outgoing, &stop));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(relay.join().unwrap().is_err());
+            peer.set_read_timeout(Some(WAIT)).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            drop(client);
+        });
+    }
     #[test]
     fn mixed_http_connect_relay_and_wrong_credentials() {
         use base64::{engine::general_purpose::STANDARD, Engine};

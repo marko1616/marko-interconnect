@@ -24,18 +24,18 @@ pub enum Dns {
     FollowRoute,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Group {
     members: Vec<Member>,
     default: Member,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Node {
     display_name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawPolicy {
     format_version: u32,
     device_id: String,
@@ -50,33 +50,33 @@ struct RawPolicy {
     dns: DnsPolicy,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Network {
     prefixes: Vec<String>,
     on_unavailable: Action,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct DnsPolicy {
     hosts: BTreeMap<String, Vec<IpAddr>>,
     bootstrap: Doh,
     upstream: Doh,
     fake_ip: FakePool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Doh {
     #[serde(rename = "type")]
     kind: String,
     server: IpAddr,
     path: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct FakePool {
     ipv4_pool: String,
     ipv6_pool: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawRule {
     #[serde(rename = "match")]
     predicates: Any,
@@ -84,15 +84,14 @@ struct RawRule {
     dns: Dns,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Any {
     any: Vec<Predicate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[derive(Clone)]
 struct Predicate {
     #[serde(default)]
     domain: Vec<String>,
@@ -111,6 +110,7 @@ struct Predicate {
     #[serde(default)]
     invert: bool,
 }
+#[derive(Clone)]
 struct Compiled {
     dto: Predicate,
     regex: Vec<regex::Regex>,
@@ -172,6 +172,7 @@ pub enum Decision {
     },
 }
 
+#[derive(Clone)]
 pub struct Policy {
     raw: RawPolicy,
     rules: Vec<Vec<Compiled>>,
@@ -331,7 +332,7 @@ impl Policy {
         let names: BTreeMap<_, _> = self.names().collect();
         serde_json::json!({"groups":groups,"names":names})
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn private_prefixes(&self) -> Vec<String> {
         self.networks
             .values()
@@ -362,6 +363,14 @@ impl Policy {
             .nodes
             .iter()
             .map(|(k, n)| (k.as_str(), n.display_name.as_str()))
+    }
+    #[cfg(any(windows, test))]
+    pub(super) fn fake_pools(&self) -> [(IpAddr, u32); 2] {
+        self.pools.map(|p| (p.0, p.1))
+    }
+    pub(super) fn private_address(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.networks.values().flatten().any(|p| p.has(ip))
     }
     pub fn hosts(&self, name: &str) -> Option<&[IpAddr]> {
         self.raw.dns.hosts.get(&normalized(name)).map(Vec::as_slice)
@@ -405,10 +414,10 @@ impl Policy {
     }
     pub fn decide(&self, context: Context<'_>, interface_available: bool) -> Decision {
         let domain = context.domain.map(normalized);
-        if context
-            .ip
-            .is_some_and(|ip| self.pools.iter().any(|p| p.has(ip)))
-        {
+        if context.ip.is_some_and(|ip| {
+            (!interface_available && self.private_address(ip))
+                || self.pools.iter().any(|p| p.has(ip))
+        }) {
             return Decision::Route {
                 route: Route::Reject,
                 dns: Dns::FollowRoute,

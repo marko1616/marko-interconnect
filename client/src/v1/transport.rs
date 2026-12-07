@@ -17,6 +17,14 @@ pub struct Source {
     http: ureq::Agent,
 }
 impl Source {
+    #[cfg(test)]
+    pub(super) fn test_trust(&mut self, tls: std::sync::Arc<rustls::ClientConfig>) {
+        self.http = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(5))
+            .tls_config(tls)
+            .build();
+    }
     pub fn new(base: &str, key: String) -> Result<Self, &'static str> {
         let mut base = Url::parse(base).map_err(|_| "invalid API URL")?;
         if base.scheme() != "https"

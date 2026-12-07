@@ -19,6 +19,7 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
 	tun "github.com/sagernet/sing-tun"
 )
 
@@ -26,7 +27,7 @@ import (
 func loopbackTestStack(link stack.LinkEndpoint) (*stack.Stack, error) {
 	st := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{
 		ipv4.NewProtocolWithOptions(ipv4.Options{AllowExternalLoopbackTraffic: true}),
-	}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
+	}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
 	if e := st.CreateNIC(tun.DefaultNIC, link); e != nil {
 		return nil, gonet.TranslateNetstackError(e)
 	}

@@ -22,7 +22,7 @@ impl Selection {
         Ok(decide(&policy))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(super) fn replacement(&self, candidate: super::Pair) -> Result<Self, &'static str> {
         let active = self.0.read().map_err(|_| "selector unavailable")?;
         let mut policy = candidate.into_policy();

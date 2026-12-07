@@ -22,3 +22,13 @@ mod capture;
 
 #[cfg(any(windows, all(unix, test)))]
 mod wfp_inspect;
+
+#[cfg(any(windows, test))]
+mod dns;
+#[cfg(any(windows, test))]
+mod dns_wire;
+#[cfg(any(windows, test))]
+mod udp;
+
+#[cfg(test)]
+mod integration;

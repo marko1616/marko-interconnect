@@ -1,61 +1,127 @@
-# Windows v1 explicit proxy preview
+# Windows v1 forward client (explicit proxy usable; system takeover disabled)
 
-This is a foreground TCP SOCKS5 CONNECT preview, not the Windows MVP or a
-system-wide traffic filter. Run it as a normal desktop user, not as SYSTEM.
-The Windows binary retains the legacy client commands. New entry points:
+This is not a complete system-wide VPN or a verified Windows firewall. It keeps
+forward and private WireGuard services independent. No installer runs during
+builds. The inherited legacy commands remain present but are not the v1 path.
 
-- `v1-validate DEVICE PROFILE POLICY_JSON DIAL_JSON` checks the projection pair.
-- `v1-serve DEVICE PROFILE POLICY_JSON DIAL_JSON SING_BOX_EXE LISTEN_PORT`
-  starts the loopback-only SOCKS5 listener. Use an absolute, trusted sing-box
-  1.14.2 path and trusted input files. The listener has no authentication
-  and is usable by local processes. Ctrl+C stops the foreground runtime.
+## Entrypoints
 
-Raw JSON -> validated Pair -> per-instance Dial configuration and credentials
--> sing-box check -> child + authenticated SOCKS readiness -> accept.
-For new TCP flows, policy/selection is resolved before connecting. A selected
-node requires authenticated core CONNECT; a rejected/missing mapping or core
-failure never becomes direct. The child guard owns shutdown on ordinary exit;
-forced termination does not guarantee child cleanup. The localhost core port
-handoff is not an isolation boundary against a malicious local user. This is
-not intended for systems on which mutually untrusted users share loopback.
+`marko-interconnect-dispatcher-client.exe` provides:
 
-Explicit IP/hosts and matched proxy domains can be forwarded. Decisions which
-require an actual second-pass DoH query, private interface routing, or direct
-domain lookup are rejected by the preview rather than using the system DNS.
-The policy engine exposes the two-pass decision and rule-level DoH choice,
-but the foreground forwarder does not yet perform those queries.
+- `v1-validate DEVICE PROFILE POLICY_JSON DIAL_JSON`: validate the projection pair.
+- `v1-serve DEVICE PROFILE POLICY_JSON DIAL_JSON SING_BOX_EXE LISTEN_PORT`:
+  foreground loopback mixed SOCKS5 / HTTP CONNECT; Ctrl+C stops this runtime.
+  No frontend password in this development entry. Other local users can use it.
+- `v1-forward-service DEVICE PROFILE POLICY_JSON DIAL_JSON SING_BOX_EXE LISTEN_PORT PASSWORD_FILE [OPERATOR_SID]`:
+  SCM entry for **MarkoV1Forward** using local projections.
+- `v1-forward-api-service BASE PROFILE EXPECTED_DEVICE TOKEN_FILE SING_BOX_EXE LISTEN_PORT PASSWORD_FILE [OPERATOR_SID]`:
+  the same SCM service, first HTTPS directory/policy/dial acquisition and periodic
+  refresh (60 seconds). BASE may end in /v1. Tokens are read from a file, not argv.
+- `v1-wireguard-service WG_JSON SING_BOX_EXE`: **MarkoV1WireGuard**, an independent
+  child and stop path. `configured:false` exits without creating an interface.
 
-HTTPS projection fetching is available in the library, not wired to a
-refreshing Windows service. WG configuration is parsed separately; the
-forward process does not change WG.
-Not implemented: GUI/IPC, hot refresh/rollback, authenticated
-mixed ingress, TUN/WFP, UDP/QUIC, managed DNS/FakeIP, process/sniffed identities,
-or physical interface binding. No system-wide fail-closed claim is made.
+SCM registration, account provisioning and automatic-start configuration are not
+performed here. These image-argument contracts are not install commands. Paths
+must be absolute trusted local files; protect the executable, parent directories,
+configuration, token and password files before use. A path existence check alone
+is not permission verification. The ingress password is 48 lowercase hex bytes
+(optional final newline); frontend username is `marko`. Never put it in argv.
 
-Host tests exercise synthetic policies and a real TCP relay with a local
-SOCKS test peer; the opt-in publisher test consumes the original four
-synthetic HTTP bodies, and can check assembled config via sing-box stdin.
-The Windows PE must still be exercised on Windows.
+`marko-selector-gui.exe` opens a native Windows group/member picker; it verifies
+the named-pipe server PID against the forward SCM service before sending a
+request. The restricted pipe exists only when OPERATOR_SID was supplied. GUI
+shows nested groups and node display names, commits only validated memberships,
+and reports failure rather than success. It cannot read credentials or control
+WG. It is not the four-page Overview/Connections/Logs UI from the full design.
 
-## SCM preview
+## Actual data path
 
-The binary additionally supports these SCM image argument tails:
+- The same foreground/SCM runtime binds loopback TCP LISTEN_PORT (SOCKS5 CONNECT,
+  UDP ASSOCIATE, authenticated HTTP CONNECT), and UDP LISTEN_PORT (managed DNS).
+  Managed DNS is a shared local resolver, **not user-authenticated**. It is not
+  automatically installed as Windows system DNS. LISTEN_PORT must be free for
+  both TCP and UDP. Frontend credential checks cover SOCKS UDP association too.
+- Each proxy decision uses the selected node's independently generated core
+  credentials. The real sing-box instance routes auth_user to that exact outbound;
+  failures never retry direct. A validated direct decision uses a numeric socket.
+- hosts returns configured real addresses before FakeIP. Proxy A/AAAA DNS queries
+  allocate a shared runtime-owned fake address; mappings survive profile/core
+  replacement, are not reused, and cap at 65,536 entries. Unknown fake addresses
+  are rejected. Stopping loses the map; old fake connections then fail closed.
+- Domain connections resolve using real TLS DoH over the rule's bootstrap or
+  follow-route transport. Bootstrap is explicitly direct to its numeric server;
+  follow-route queries use the selected node or explicit direct route. There is
+  no OS DNS fallback in this route resolver. TLS uses bundled public roots and
+  verifies the numeric server certificate. Redirects are refused. TLS fixtures
+  inject trust and a non-443 port only in host test builds.
+- The first ordered rule pass either fixes an action, or queries via final and
+  re-evaluates the same rules with a real IP. A matched domain rule is not replaced
+  by a later IP rule. Private destination prefixes are refused by this forward
+  path even when a domain rule selected a proxy. The independent WG service is
+  not restarted or silently used to bypass that refusal.
+- Non-A/AAAA managed questions (including HTTPS/SVCB) go to the selected DoH.
+  SOCKS UDP packets and SOCKS TCP CONNECT to port 53 are intercepted internally;
+  they do not send to the application-specified resolver. DNS over HTTP CONNECT
+  is an ordinary CONNECT stream, not a hijack entry. Managed raw TCP DNS is not
+  exposed. Host raw UDP DNS responses have a 4 KiB request limit.
+- UDP associations remain owned by the authenticated TCP control connection.
+  Connected sockets/core associations are isolated by selected node, resolved
+  destination and original address. At most 32 flows per association, 60 seconds
+  idle expiry, 300 seconds association idle expiry. Fragments are rejected. A
+  changed selection creates another node-specific association, never reuses the
+  previous node's credentials. Unsolicited replies are forwarded while live.
+- Switching groups does not restart a core. Refresh with identical dial updates
+  policy atomically and preserves still-valid selections; changed dial is checked,
+  started and authenticated before cutover. Candidate failure retains old state.
+  Successful core replacement can disconnect old TCP/UDP flows. API failure does
+  not fall back to an unverified download. API source fetching retains its own
+  HTTPS transport (and normal resolver for BASE); it is not the application DoH.
 
-- `v1-forward-service DEVICE PROFILE POLICY_JSON DIAL_JSON SING_BOX_EXE LISTEN_PORT PASSWORD_FILE`
-  for **MarkoV1Forward**. The loopback SOCKS5 listener requires username
-  `marko` and the 48 lowercase hex characters in PASSWORD_FILE. Credentials
-  are not put in the command line.
-- `v1-wireguard-service WG_JSON SING_BOX_EXE` for **MarkoV1WireGuard**.
-  Its independent child is configured exclusively from the WG projection.
-  `configured:false` exits cleanly without spawning anything.
+## Capture boundary: not an enabled kill switch
 
-SCM registration, account choice, automatic start policy, recovery policy and
-ACL provisioning are not performed by this preview. Use service-specific
-accounts and restrict configuration, executable and password files to
-trusted writers before registration. Absolute path checking is not ACL
-verification. Do not register either service against mutable user directories.
-The forward listener reports Running only after core SOCKS authentication.
-WG Running reports a surviving child process, not an established tunnel.
-A normal SCM stop terminates only the corresponding service's core. Forced
-termination, race-free core port ownership and Windows WG platform support
-still need separate implementation or validation.
+An explicit `[OPERATOR_SID --capture-helper ABSOLUTE_HELPER]` suffix may start
+`marko-capture.exe`, owning a Wintun ring with external configuration. It installs
+**no addresses, routes or WFP rules**. No safe route activation is currently wired.
+Refresh is disabled in this experimental capture mode. Its gVisor packet port now
+forwards TCP and UDP via authenticated mixed ingress; private prefixes are dropped
+before opening the proxy. EOF/stop and setup failures close its owned resources.
+The helper requires the trusted Wintun runtime; not bundled or installed here.
+
+**Unimplemented, not merely untested:** native route ownership/recovery and a
+production dual-stack WFP policy with correct forward/WG/physical-interface
+exceptions. The existing WFP helper refuses installation. Do not bypass that gate
+or use `strict_route`, the diagnostic, a single-prefix model, SYSTEM or a broad
+endpoint allowlist as evidence of fail-closed behavior. Same-image processes and
+kernel WG socket attribution are not safely distinguished by current wiring.
+No historical route is removed. The ring alone cannot offer system protection.
+
+## Verification and remaining limits
+
+Host Rust regression consumes the producer's original directory/policy/dial/WG
+responses and starts the unmodified assembled new dial in real sing-box 1.14.2.
+The end-to-end loopback test fetches over local TLS, starts a real core, sends
+application payload, switches HK/SG upstream listeners, exercises routed DoH,
+hosts, IPv4/IPv6 FakeIP, UDP, refresh failure/old-core survival, and stop.
+For payload testing only, node outbounds are replaced by distinct loopback SOCKS
+peers, policy DoH addresses become loopback and test-only TLS/port is injected;
+original core DNS/outbound-direct fields are not stripped. Two synthetic domain
+rules and one hosts entry provide deterministic probes. This is not a live
+publisher-node connectivity claim or a Windows SCM end-to-end test.
+
+Go tests inject synthetic IP packets through the actual gVisor port and exchange
+TCP/UDP payloads with loopback SOCKS peers, including repeated UDP packets, private
+prefix rejection and unavailable-proxy traps. No host interface/routes are changed.
+
+Still missing from the wider design: full GUI/profile/setup UX, HTTP absolute-form
+proxy requests, real-IP TTL reverse-map/sniffing/process attribution, speed tests,
+physical-interface pinning and automatic DNS/system takeover. FakeIP is volatile;
+DoH follows the first returned address (no Happy Eyeballs). DNSSEC/EDNS features are
+not synthesized for local hosts/FakeIP answers. UDP/QUIC is forwarded, but game NAT
+and live QUIC interoperability have not been validated. Default loopback listeners
+are not an isolation boundary against mutually hostile local users.
+
+Windows AMD64 linking is distinct from native execution. Windows SCM/pipe ACLs,
+GUI operation, Wintun ring execution, BFE attribution, WG handshake and ongoing WG
+SSH during forward restart remain untested. No deployment, push or network change
+was made. WG independence is code/process ownership, not a proven SSH-continuity
+or OS-level leak guarantee.

@@ -107,6 +107,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		}()
 	})
 	st.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
+	installUDP(ctx, st, ingress, auth, excluded)
 	return &PacketPort{link, st}, nil
 }
 func (p *PacketPort) Inject(packet []byte) {
