@@ -222,6 +222,91 @@ impl IngressAuth {
     }
 }
 
+fn http_connect(
+    mut stream: TcpStream,
+    auth: Option<&IngressAuth>,
+    open: impl FnOnce(Target) -> io::Result<TcpStream>,
+) -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut header = Vec::with_capacity(1024);
+    while header.len() < 8192 && !header.ends_with(b"\r\n\r\n") {
+        header.push(read_n::<1>(&mut stream)?[0]);
+    }
+    if !header.ends_with(b"\r\n\r\n") {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(&header).map_err(|_| invalid())?;
+    let mut lines = text.split("\r\n");
+    let mut parts = lines.next().ok_or_else(invalid)?.split(' ');
+    let Some(("CONNECT", authority, "HTTP/1.0" | "HTTP/1.1")) = parts
+        .next()
+        .zip(parts.next())
+        .zip(parts.next())
+        .map(|((a, b), c)| (a, b, c))
+    else {
+        return Err(invalid());
+    };
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let mut credentials = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        if key.eq_ignore_ascii_case("proxy-authorization") {
+            if credentials.is_some() {
+                return Err(invalid());
+            }
+            credentials = Some(value.trim());
+        }
+    }
+    if let Some(auth) = auth {
+        let accepted = credentials
+            .and_then(|v| v.split_once(' '))
+            .filter(|(s, _)| s.eq_ignore_ascii_case("basic"))
+            .and_then(|(_, v)| STANDARD.decode(v).ok())
+            .is_some_and(|bytes| {
+                bytes
+                    .strip_prefix(b"marko:")
+                    .is_some_and(|p| auth.verify(p))
+            });
+        if !accepted {
+            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Marko\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(invalid)?;
+    let host = if let Some(ip) = host.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        Host::Ip(ip.parse::<Ipv6Addr>().map_err(|_| invalid())?.into())
+    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        Host::Ip(ip.into())
+    } else if !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        Host::Domain(host.into())
+    } else {
+        return Err(invalid());
+    };
+    let egress = match open(Target { host, port }) {
+        Ok(stream) => stream,
+        Err(err) => {
+            stream.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )?;
+            return Err(err);
+        }
+    };
+    stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    relay(stream, egress)
+}
+
 fn handle(
     mut stream: TcpStream,
     dial: &Dial,
@@ -231,6 +316,13 @@ fn handle(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
+    let mut first = [0];
+    if stream.peek(&mut first)? != 1 {
+        return Err(invalid());
+    }
+    if first[0] == b'C' {
+        return http_connect(stream, auth, |dest| connect(choose(dest)?, dial, core));
+    }
     let [5, n] = read_n(&mut stream)? else {
         return Err(invalid());
     };
@@ -527,6 +619,61 @@ mod tests {
         let next_user = next_dial.credentials(id).unwrap();
         assert!(outbound_auth(next_addr, next_user.0, next_user.1).is_ok());
         assert!(outbound_auth(addr, user.0, user.1).is_ok());
+    }
+
+    #[test]
+    fn mixed_http_connect_relay_and_wrong_credentials() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ingress.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let auth = IngressAuth([b'a'; 48]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = ingress.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                assert!(
+                    http_connect(stream, Some(&auth), |_| panic!("unauthenticated dial")).is_err()
+                );
+                let (stream, _) = ingress.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                http_connect(stream, Some(&auth), |target| {
+                    assert!(matches!(target.host, Host::Ip(a) if a == destination.ip()));
+                    assert_eq!(target.port, destination.port());
+                    TcpStream::connect(destination)
+                })
+                .unwrap();
+            });
+            scope.spawn(|| {
+                let (mut s, _) = upstream.accept().unwrap();
+                s.set_read_timeout(Some(WAIT)).unwrap();
+                assert_eq!(&read_n::<4>(&mut s).unwrap(), b"ping");
+                s.write_all(b"pong").unwrap();
+            });
+            let mut s = TcpStream::connect(address).unwrap();
+            s.set_read_timeout(Some(WAIT)).unwrap();
+            write!(
+                s,
+                "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic eA==\r\n\r\n"
+            )
+            .unwrap();
+            assert_eq!(&read_n::<12>(&mut s).unwrap(), b"HTTP/1.1 407");
+            drop(s);
+            let mut s = TcpStream::connect(address).unwrap();
+            s.set_read_timeout(Some(WAIT)).unwrap();
+            let token = STANDARD.encode(format!("marko:{}", "a".repeat(48)));
+            write!(
+                s,
+                "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {token}\r\n\r\nping"
+            )
+            .unwrap();
+            assert_eq!(
+                &read_n::<39>(&mut s).unwrap(),
+                b"HTTP/1.1 200 Connection Established\r\n\r\n"
+            );
+            assert_eq!(&read_n::<4>(&mut s).unwrap(), b"pong");
+        });
     }
 
     fn fixture(socks_port: Option<u16>) -> (Pair, String) {

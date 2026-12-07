@@ -7,6 +7,7 @@ rust-version = "1.85"
 description = "Linux and Windows agent for marko-interconnect-dispatcher"
 
 [dependencies]
+base64 = "=0.22.1"
 clap = { version = "=4.5.31", features = ["derive"] }
 ctrlc = { version = "=3.4.5", features = ["termination"] }
 fs2 = "=0.4.3"
