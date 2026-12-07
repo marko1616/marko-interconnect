@@ -4,17 +4,21 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
     time::Duration,
 };
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::{
     net::TcpListener,
-    num::NonZeroU16,
     path::Path,
     process::{Child, Command, Stdio},
+    time::Instant,
+};
+
+#[cfg(windows)]
+use std::{
+    num::NonZeroU16,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -270,9 +274,9 @@ fn handle(
     relay(stream, egress)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(super) struct Running(pub(super) Child);
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -289,21 +293,9 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
     supervise(pair, exe, listen, None, None, None, None, stop, || Ok(()))
 }
 
-#[cfg(windows)]
-pub(super) fn supervise(
-    pair: Pair,
-    exe: &Path,
-    listen: NonZeroU16,
-    auth: Option<IngressAuth>,
-    mut pipe: Option<marko_windows_selector_pipe::Pipe>,
-    capture_exe: Option<&Path>,
-    refresh: Option<(super::Source, String, String)>,
-    stop: Arc<AtomicBool>,
-    ready: impl FnOnce() -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+#[cfg(any(windows, test))]
+fn start_core(pair: &Pair, exe: &Path) -> Result<(Running, SocketAddr, Dial), &'static str> {
     let error = |_| "forward runtime failed";
-    let ingress = TcpListener::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
-    ingress.set_nonblocking(true).map_err(error)?;
     let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
     let addr = candidate.local_addr().map_err(error)?;
     let dial = pair.prepare_dial(addr.port().try_into().map_err(|_| "invalid core port")?)?;
@@ -354,6 +346,25 @@ pub(super) fn supervise(
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    Ok((core, addr, dial))
+}
+
+#[cfg(windows)]
+pub(super) fn supervise(
+    pair: Pair,
+    exe: &Path,
+    listen: NonZeroU16,
+    auth: Option<IngressAuth>,
+    mut pipe: Option<marko_windows_selector_pipe::Pipe>,
+    capture_exe: Option<&Path>,
+    refresh: Option<(super::Source, String, String)>,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let error = |_| "forward runtime failed";
+    let ingress = TcpListener::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+    ingress.set_nonblocking(true).map_err(error)?;
+    let (mut core, mut addr, dial) = start_core(&pair, exe)?;
     let mut capture = if let Some(exe) = capture_exe {
         let password = auth
             .as_ref()
@@ -369,14 +380,16 @@ pub(super) fn supervise(
     };
     ready()?;
     eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
-    let identity = pair.dial_identity();
+    let mut identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
-    let state = Arc::new((policy, dial, auth));
-    // Fetch off the accept loop. Keep the active policy and credentials on
-    // fetch failure or a changed dial. Capture's prefix snapshot is immutable.
+    let auth = Arc::new(auth);
+    let mut state = Arc::new((policy, dial));
+    let shared_identity = Arc::new(std::sync::Mutex::new(identity));
+    let (publish, changes) = std::sync::mpsc::sync_channel(1);
     if let Some((source, device, profile)) = refresh.filter(|_| capture_exe.is_none()) {
-        let state = Arc::clone(&state);
         let stop = Arc::clone(&stop);
+        let exe = exe.to_owned();
+        let live_identity = Arc::clone(&shared_identity);
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 for _ in 0..60 {
@@ -385,10 +398,23 @@ pub(super) fn supervise(
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                if let Ok(candidate) = source.ready_pair(&device, &profile) {
-                    if !stop.load(Ordering::Relaxed) {
-                        let _ = state.0.refresh(identity, candidate);
-                    }
+                let Ok(pair) = source.ready_pair(&device, &profile) else {
+                    continue;
+                };
+                let next = pair.dial_identity();
+                let Ok(current) = live_identity.lock().map(|x| *x) else {
+                    return;
+                };
+                let staged = if next == current {
+                    None
+                } else {
+                    let Ok(staged) = start_core(&pair, &exe) else {
+                        continue;
+                    };
+                    Some(staged)
+                };
+                if stop.load(Ordering::Relaxed) || publish.send((pair, staged)).is_err() {
+                    return;
                 }
             }
         });
@@ -397,6 +423,22 @@ pub(super) fn supervise(
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
+        }
+        if let Ok((candidate, staged)) = changes.try_recv() {
+            if let Some((mut candidate_core, candidate_addr, candidate_dial)) = staged {
+                if matches!(candidate_core.0.try_wait(), Ok(None)) {
+                    let candidate_identity = candidate.dial_identity();
+                    if let Ok(policy) = state.0.replacement(candidate) {
+                        state = Arc::new((policy, candidate_dial));
+                        addr = candidate_addr;
+                        identity = candidate_identity;
+                        *shared_identity.lock().map_err(|_| "identity unavailable")? = identity;
+                        core = candidate_core;
+                    }
+                }
+            } else {
+                let _ = state.0.refresh(identity, candidate);
+            }
         }
         if let Some(capture) = &mut capture {
             capture.check()?;
@@ -413,10 +455,11 @@ pub(super) fn supervise(
             Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
                 let state = Arc::clone(&state);
                 let counter = Arc::clone(&count);
+                let auth = Arc::clone(&auth);
                 count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let _ = handle(stream, &state.1, addr, state.2.as_ref(), |dest| {
+                        let _ = handle(stream, &state.1, addr, auth.as_ref().as_ref(), |dest| {
                             state.0.inspect(|policy| plan(policy, dest))?
                         });
                         counter.fetch_sub(1, Ordering::Relaxed);
@@ -440,6 +483,51 @@ pub(super) fn supervise(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    #[ignore = "requires actual fixture responses and V1_SING_BOX"]
+    fn changed_core_candidate_failure_preserves_live_core() {
+        let root = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
+        let exe = std::path::PathBuf::from(std::env::var_os("V1_SING_BOX").unwrap());
+        let policy = std::fs::read(root.join("policy.json")).unwrap();
+        let dial = std::fs::read(root.join("dial.json")).unwrap();
+        let active = Pair::parse(&policy, &dial, "device-1", "blacklist-full").unwrap();
+        let (_core, addr, active_dial) = start_core(&active, &exe).unwrap();
+        let id = active.policy().names().next().unwrap().0;
+        let user = active_dial.credentials(id).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&dial).unwrap();
+        changed["dns"]["servers"][0]["type"] = serde_json::json!("invalid-dns-kind");
+        let bad = Pair::parse(
+            &policy,
+            &serde_json::to_vec(&changed).unwrap(),
+            "device-1",
+            "blacklist-full",
+        )
+        .unwrap();
+        assert!(start_core(&bad, &exe).is_err());
+        assert!(outbound_auth(addr, user.0, user.1).is_ok());
+        changed["dns"] = serde_json::from_slice::<serde_json::Value>(&dial).unwrap()["dns"].clone();
+        let outbound = changed["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|out| out["type"] == "socks")
+            .unwrap();
+        outbound["server_port"] = serde_json::json!(19999);
+        let next = Pair::parse(
+            &policy,
+            &serde_json::to_vec(&changed).unwrap(),
+            "device-1",
+            "blacklist-full",
+        )
+        .unwrap();
+        assert_ne!(next.dial_identity(), active.dial_identity());
+        let (_new, next_addr, next_dial) = start_core(&next, &exe).unwrap();
+        assert_ne!(next_addr, addr);
+        let next_user = next_dial.credentials(id).unwrap();
+        assert!(outbound_auth(next_addr, next_user.0, next_user.1).is_ok());
+        assert!(outbound_auth(addr, user.0, user.1).is_ok());
+    }
 
     fn fixture(socks_port: Option<u16>) -> (Pair, String) {
         use serde_json::json;

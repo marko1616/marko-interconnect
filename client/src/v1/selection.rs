@@ -22,6 +22,13 @@ impl Selection {
         Ok(decide(&policy))
     }
 
+    #[cfg(windows)]
+    pub(super) fn replacement(&self, candidate: super::Pair) -> Result<Self, &'static str> {
+        let active = self.0.read().map_err(|_| "selector unavailable")?;
+        let mut policy = candidate.into_policy();
+        policy.retain_selection(&active);
+        Ok(Self::new(policy))
+    }
     pub(super) fn refresh(
         &self,
         expected: [u8; 32],
