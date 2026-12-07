@@ -18,3 +18,12 @@ counterfeiting the schema or independently changing the machine policy.
 Host tests exercise the decision table only. Windows BFE transaction,
 condition support, filter precedence and matching, persistence, stale TUN LUID
 recovery, and rollback have not been exercised on Windows.
+
+Installation is refused before opening BFE: the current generator does not
+cover IPv6 and cannot distinguish a physical-interface IPv4 direct connect
+from WG or forward transport with the same visible fields. The packet shell
+does not configure routes or establish a trusted LUID/binding. Inspect and
+exact-schema removal remain available for earlier objects; no route cleanup is
+performed. The executable offline matrix models the predicate, not BFE traffic,
+filter precedence, or presence of interface metadata. A NO_MATCH is not proof
+of OS-level permission or bypass.

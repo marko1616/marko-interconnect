@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ownership.h"
+#include "coverage.h"
 
 /* Windows SDK 10.0.16299 fwpmu.h GUIDs omitted by the MinGW headers. */
 static const GUID connect_v4={0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
@@ -109,6 +110,10 @@ int main(int argc,char **argv) {
     }
     const bool inspect_only=!strcmp(argv[1],"inspect");
     enum operation op=!strcmp(argv[1],"install") ? INSTALL : REMOVE;
+    if (!inspect_only && op==INSTALL && !production_install_supported()) {
+        fputs("WFP install disabled: no IPv6 coverage or verified outer-flow identity\n",stderr);
+        return 3;
+    }
     IN_ADDR addr;
     if (!decimal(argv[3]) || strlen(argv[3])>2 || !decimal(argv[4]) ||
         InetPtonA(AF_INET,argv[2],&addr)!=1) return 2;
