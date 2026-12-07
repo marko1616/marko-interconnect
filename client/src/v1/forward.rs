@@ -286,7 +286,7 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
     let stop_signal = Arc::clone(&stop);
     ctrlc::set_handler(move || stop_signal.store(true, Ordering::Relaxed))
         .map_err(|_| "cannot register stop handler")?;
-    supervise(pair, exe, listen, None, None, stop, || Ok(()))
+    supervise(pair, exe, listen, None, None, None, stop, || Ok(()))
 }
 
 #[cfg(windows)]
@@ -296,6 +296,7 @@ pub(super) fn supervise(
     listen: NonZeroU16,
     auth: Option<IngressAuth>,
     mut pipe: Option<marko_windows_selector_pipe::Pipe>,
+    capture_exe: Option<&Path>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -352,6 +353,19 @@ pub(super) fn supervise(
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    let mut capture = if let Some(exe) = capture_exe {
+        let password = auth
+            .as_ref()
+            .ok_or("capture requires authenticated ingress")?;
+        Some(super::capture::Capture::start(
+            exe,
+            listen.get(),
+            std::str::from_utf8(&password.0).map_err(|_| "invalid capture password")?,
+            pair.policy().private_prefixes(),
+        )?)
+    } else {
+        None
+    };
     ready()?;
     eprintln!("v1 explicit TCP SOCKS listener ready on loopback");
     let policy = super::selection::Selection::new(pair.into_policy());
@@ -360,6 +374,9 @@ pub(super) fn supervise(
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
+        }
+        if let Some(capture) = &mut capture {
+            capture.check()?;
         }
         if let Some(pipe) = &mut pipe {
             pipe.poll(|request| {

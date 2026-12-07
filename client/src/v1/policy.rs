@@ -331,6 +331,14 @@ impl Policy {
         let names: BTreeMap<_, _> = self.names().collect();
         serde_json::json!({"groups":groups,"names":names})
     }
+    #[cfg(windows)]
+    pub(super) fn private_prefixes(&self) -> Vec<String> {
+        self.networks
+            .values()
+            .flatten()
+            .map(|p| format!("{}/{}", p.0, p.1))
+            .collect()
+    }
     pub fn select(&mut self, group: &str, member: Member) -> Result<(), &'static str> {
         if !self
             .raw

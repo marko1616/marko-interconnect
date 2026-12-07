@@ -16,3 +16,6 @@ pub use service::{dispatch_service, FORWARD_SERVICE_NAME};
 
 #[cfg(any(windows, test))]
 mod selection;
+
+#[cfg(any(windows, all(test, unix)))]
+mod capture;

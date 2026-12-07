@@ -116,10 +116,15 @@ fn service_main(wg: bool) {
             )?;
             let pipe = match rest {
                 [] => None,
-                [sid] => Some(marko_windows_selector_pipe::Pipe::new(
+                [sid] | [sid, _, _] => Some(marko_windows_selector_pipe::Pipe::new(
                     sid.to_str().ok_or("invalid operator SID")?,
                 )?),
                 _ => return Err("invalid forward service arguments"),
+            };
+            let capture = match rest {
+                [_, flag, exe] if flag == "--capture-helper" => Some(absolute_file(exe)?),
+                [_, _, _] => return Err("invalid capture option"),
+                _ => None,
             };
             forward::supervise(
                 pair,
@@ -131,6 +136,7 @@ fn service_main(wg: bool) {
                     password_file,
                 )?)?)?),
                 pipe,
+                capture,
                 stop,
                 ready,
             )
