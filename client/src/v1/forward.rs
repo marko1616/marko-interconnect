@@ -606,7 +606,11 @@ pub(super) fn handle_with_dns_cancel(
             stream.write_all(&reply)?;
         }
     }
-    let egress = match choose(dest).and_then(|planned| connect(planned, dial, core)) {
+    use super::diagnostics::{forward_event, ForwardEvent};
+    let egress = match choose(dest).inspect_err(|_| forward_event(ForwardEvent::Plan)).and_then(|planned| {
+        let rejected = matches!(planned.0, Route::Reject);
+        connect(planned, dial, core).inspect_err(|_| forward_event(if rejected { ForwardEvent::Rejected } else { ForwardEvent::Connect }))
+    }) {
         Ok(egress) => egress,
         Err(e) => {
             stream.write_all(&FAILURE)?;
@@ -937,6 +941,8 @@ pub(super) fn supervise_bound_with_options(
         });
     }
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut saturated = false;
     let mut last_topology = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if last_topology.elapsed() > Duration::from_secs(3) {
@@ -984,13 +990,14 @@ pub(super) fn supervise_bound_with_options(
             })?;
         }
         let mut query = [0u8; 4096];
+        if dns_count.load(Ordering::Relaxed) < 8 {
         if let Ok((n, peer)) = managed.recv_from(&mut query) {
-            if peer.ip().is_loopback() && count.load(Ordering::Relaxed) < 64 {
+            if peer.ip().is_loopback() {
                 let socket = managed.try_clone().map_err(error)?;
                 let state = Arc::clone(&state);
                 let dns = Arc::clone(&dns);
-                let counter = Arc::clone(&count);
-                count.fetch_add(1, Ordering::Relaxed);
+                let counter = Arc::clone(&dns_count);
+                dns_count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
                         if let Ok(policy) = state.0.inspect(Clone::clone) {
@@ -1008,14 +1015,19 @@ pub(super) fn supervise_bound_with_options(
                     })
                     .is_err()
                 {
-                    count.fetch_sub(1, Ordering::Relaxed);
+                    dns_count.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         }
+        }
         let mut accepted_any = false;
         for listener in std::iter::once(&ingress).chain(capture_bridge.iter()) {
-            match listener.accept() {
-                Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
+            let at_limit = count.load(Ordering::Relaxed) >= 64;
+            if at_limit && !saturated { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Capacity); }
+            saturated = at_limit;
+            match accept_with_capacity(listener, at_limit) {
+                Ok(None) => break,
+                Ok(Some((stream, _))) => {
                     accepted_any = true;
                     let state = Arc::clone(&state);
                     let counter = Arc::clone(&count);
@@ -1025,7 +1037,7 @@ pub(super) fn supervise_bound_with_options(
                     count.fetch_add(1, Ordering::Relaxed);
                     if std::thread::Builder::new()
                         .spawn(move || {
-                            let _ = handle_with_dns_cancel(
+                            let result = handle_with_dns_cancel(
                                 stream,
                                 &state.1,
                                 addr,
@@ -1044,16 +1056,16 @@ pub(super) fn supervise_bound_with_options(
                                 },
                                 &stop,
                             );
+                            if result.is_err() { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Handshake); }
                             counter.fetch_sub(1, Ordering::Relaxed);
                         })
                         .is_err()
                     {
+                        super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Spawn);
                         count.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
-                Ok(_) => {
-                    accepted_any = true;
-                }
+
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                 Err(_) => return Err("forward accept failed"),
             }
@@ -1065,6 +1077,10 @@ pub(super) fn supervise_bound_with_options(
     Ok(())
 }
 
+#[cfg(any(windows,test))]
+fn accept_with_capacity(listener: &TcpListener, full: bool) -> io::Result<Option<(TcpStream,SocketAddr)>> {
+    if full { Ok(None) } else { listener.accept().map(Some) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,6 +1472,17 @@ mod tests {
         assert!(outbound_auth(core_addr, u, "incorrect_password").is_err());
     }
 
+    #[test]
+    fn full_pool_leaves_connection_queued_until_a_slot_opens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(b"queued").unwrap();
+        assert!(accept_with_capacity(&listener,true).unwrap().is_none());
+        let (mut stream,_) = accept_with_capacity(&listener,false).unwrap().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        assert_eq!(read_n::<6>(&mut stream).unwrap(), *b"queued");
+    }
     #[test]
     fn loopback_tcp_relay_through_authenticated_node_and_no_direct_fallback() {
         let (pair, id) = fixture(None);

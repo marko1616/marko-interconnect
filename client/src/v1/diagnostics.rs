@@ -118,3 +118,15 @@ pub(super) fn path_note(text: &str) {
 pub(super) fn path_snapshot() -> String {
     path_buffer().lock().map(|b| b.clone()).unwrap_or_default()
 }
+
+// Fixed counters only: no destination, payload, credentials or unbounded event queue.
+#[derive(Clone, Copy)]
+pub(super) enum ForwardEvent { Capacity, MissingFakeIp, Plan, Rejected, Connect, Handshake, Spawn }
+static EVENTS: [std::sync::atomic::AtomicU64; 7] = [const {std::sync::atomic::AtomicU64::new(0)}; 7];
+pub(super) fn forward_event(event: ForwardEvent) {
+    EVENTS[event as usize].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+}
+pub(super) fn forward_summary() -> String {
+    let names = ["tcp_capacity_episodes","fakeip_lookup_miss","route_plan_errors","policy_rejections","outbound_connect_errors","handler_errors_total","worker_spawn_errors"];
+    names.iter().zip(EVENTS.iter()).map(|(k,n)|format!("{k}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
+}

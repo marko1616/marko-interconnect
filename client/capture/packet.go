@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
@@ -96,8 +98,19 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 			if err != nil {
 				outcome := "socks_dial_failed"
 				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() {
+				switch {
+				case errors.As(err, &ne) && ne.Timeout():
 					outcome = "socks_timeout"
+				case errors.Is(err, syscall.ECONNREFUSED):
+					outcome = "socks_listener_refused"
+				case errors.Is(err, syscall.ECONNRESET):
+					outcome = "socks_peer_reset"
+				case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+					outcome = "socks_peer_closed"
+				case strings.Contains(err.Error(), "authentication"):
+					outcome = "socks_auth_error"
+				case strings.Contains(err.Error(), "unknown error "):
+					outcome = "socks_connect_reply_failure"
 				}
 				note(1, flow, outcome, target, started, "", 0)
 				return

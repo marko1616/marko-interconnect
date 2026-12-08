@@ -59,6 +59,7 @@ impl DnsRuntime {
                 .chain(policy.fake_pools().iter())
                 .any(|pool| contains(*pool, *ip))
             {
+                super::diagnostics::forward_event(super::diagnostics::ForwardEvent::MissingFakeIp);
                 return Err(denied());
             }
         }
