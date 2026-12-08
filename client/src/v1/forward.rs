@@ -602,15 +602,17 @@ pub(super) fn start_core(
     let dial = pair.prepare_dial(addr.port().try_into().map_err(|_| "invalid core port")?)?;
     // Config is passed over stdin, never written to a shared temporary pathname.
     let run = |action| -> Result<Running, &'static str> {
-        let mut core = Running(
-            Command::new(exe)
-                .args([action, "-c", "stdin"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(error)?,
-        );
+        let mut cmd = Command::new(exe);
+        cmd.args([action, "-c", "stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut core = Running(cmd.spawn().map_err(error)?);
         if let Some(stderr) = core.0.stderr.take() {
             super::diagnostics::capture(
                 stderr,
@@ -745,9 +747,9 @@ pub(super) fn supervise_bound(
                         &dial,
                         addr,
                         if post {
-                            "捕獲後防迴圈驗證"
+                            "捕獲啟動後探測"
                         } else {
-                            "啟動前／未安裝本次路由"
+                            "捕獲啟動前探測"
                         },
                     )
                 },
@@ -758,7 +760,7 @@ pub(super) fn supervise_bound(
         })
     } else {
         if pair.egress_name().is_some() {
-            super::path_probe::verify(&pair, &dial, addr, "僅代理／未安裝捕獲路由")
+            super::path_probe::verify(&pair, &dial, addr, "僅代理啟動探測")
                 .map_err(|_| "所選出口實際資料探測失敗")?;
         }
         None
@@ -766,6 +768,7 @@ pub(super) fn supervise_bound(
     ready()?;
     eprintln!("v1 mixed TCP/UDP and managed UDP DNS ready on loopback");
     let refresh_egress = pair.egress_name().map(str::to_owned);
+    let refresh_families = pair.egress_families();
     let mut identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
     let auth = Arc::new(auth);
@@ -788,12 +791,16 @@ pub(super) fn supervise_bound(
                 let Ok(pair) = source.ready_pair(&device, &profile) else {
                     continue;
                 };
-                let pair = match &refresh_egress {
-                    Some(name) => match pair.with_egress(name) {
+                let pair = match (&refresh_egress, refresh_families) {
+                    (Some(name), Some(f)) => match pair.with_egress_families(name, f) {
                         Ok(p) => p,
                         Err(_) => continue,
                     },
-                    None => pair,
+                    (Some(name), None) => match pair.with_egress(name) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    },
+                    (None, _) => pair,
                 };
                 let next = pair.dial_identity();
                 let Ok(current) = live_identity.lock().map(|x| *x) else {

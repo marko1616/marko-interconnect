@@ -33,7 +33,7 @@ static class Inventory {
    bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
    var stale=model.Where(a=>a.Name.StartsWith("Marko-",StringComparison.OrdinalIgnoreCase)||a.Name=="MarkoV1ForwardTun").Select(a=>a.Name).ToArray();
    var collision=addresses.Where(a=>Text(a,"IPAddress").StartsWith("172.31.255.")||Text(a,"IPAddress").StartsWith("fd7a:6d61:726b:ffff:",StringComparison.OrdinalIgnoreCase)).Select(a=>Text(a,"InterfaceAlias")).Distinct().ToArray();
-   return Json.Map("adapters",rows,"stale",stale,"collision",collision,"warnings",new[]{"關聯來自 MSFT_NetAdapter 的介面 GUID／PnP ComponentID／LowerLayerInterfaceIndices；不是 MAC 或路由推測。已知主機 vNIC 缺少堆疊成員時列為手動候選；不是自動確認，套用前須通過綁定資料探測。"},"probe",Json.Map("elevated",elevated,"hyperv","native-interface-stack","external_switches",null,"management_adapters",model.Count(a=>String.Equals(a.Component,"vms_mp",StringComparison.OrdinalIgnoreCase)),"associations",associations));
+   return Json.Map("adapters",rows,"stale",stale,"collision",collision,"warnings",new string[0],"probe",Json.Map("elevated",elevated,"hyperv","native-interface-stack","external_switches",null,"management_adapters",model.Count(a=>String.Equals(a.Component,"vms_mp",StringComparison.OrdinalIgnoreCase)),"associations",associations));
   }finally{foreach(var a in adapters.Concat(addresses).Concat(routes))a.Dispose();}
  }
 }

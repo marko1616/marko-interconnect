@@ -146,10 +146,21 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     {
         return Err("偵測到既有 Marko 介面或位址衝突；沒有安裝路由，請改用僅代理或先恢復".into());
     }
+    let families = t["candidates"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["name"] == pref.0.uplink))
+        .ok_or("所選出口已不可用")
+        .and_then(|c| {
+            crate::v1::egress::UplinkFamilies::new(
+                c["ipv4"].as_bool().unwrap_or(false),
+                c["ipv6"].as_bool().unwrap_or(false),
+            )
+            .map_err(|e| e)
+        })?;
     let pair = source
         .ready_pair(&catalog.device_id, &pref.0.profile)
         .map_err(error)?
-        .with_egress(&pref.0.uplink)
+        .with_egress_families(&pref.0.uplink, families)
         .map_err(error)?;
     crate::v1::path_probe::before_change(&pair, &_probe_guard.path().join("sing-box.exe"))?;
     let sid = if let Some(i) = &previous {

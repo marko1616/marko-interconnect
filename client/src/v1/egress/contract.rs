@@ -1,5 +1,10 @@
 //! Raw observations and the opaque live-binding capability. Constructors live in egress.rs.
 use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::v1) struct UplinkFamilies {
+    pub(super) ipv4: bool,
+    pub(super) ipv6: bool,
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Observation {

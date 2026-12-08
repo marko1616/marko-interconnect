@@ -53,14 +53,100 @@ fn bind_dialer(item: &mut Value, name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 mod contract;
-pub(super) use contract::Binding;
 #[cfg(windows)]
 use contract::Settings;
+pub(super) use contract::{Binding, UplinkFamilies};
 use contract::{Observation, WgStatus};
+
+impl UplinkFamilies {
+    pub(super) fn new(ipv4: bool, ipv6: bool) -> Result<Self, &'static str> {
+        if !ipv4 && !ipv6 {
+            return Err("uplink has no confirmed IPv4 or IPv6 family");
+        }
+        Ok(Self { ipv4, ipv6 })
+    }
+    pub(super) fn ipv4(self) -> bool {
+        self.ipv4
+    }
+    pub(super) fn ipv6(self) -> bool {
+        self.ipv6
+    }
+    pub(super) fn supports(self, ip: std::net::IpAddr) -> bool {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(_) => self.ipv4,
+            std::net::IpAddr::V6(_) => self.ipv6,
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
+        match (self.ipv4, self.ipv6) {
+            (true, true) => "IPv4 + IPv6",
+            (true, false) => "僅 IPv4",
+            (false, true) => "僅 IPv6",
+            (false, false) => "無",
+        }
+    }
+}
+
+pub(super) fn check_wg_families(
+    config: &Value,
+    name: &str,
+    families: UplinkFamilies,
+) -> Result<(), String> {
+    let Some(endpoints) = config.get("endpoints").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for ep in endpoints {
+        if ep.get("type").and_then(Value::as_str) != Some("wireguard") {
+            continue;
+        }
+        match ep
+            .pointer("/domain_resolver/strategy")
+            .and_then(Value::as_str)
+        {
+            Some("ipv6_only") if !families.ipv6() => {
+                return Err(format!(
+                    "WireGuard 端點要求僅使用 IPv6（ipv6_only），但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：恢復該出口的 IPv6 綁定／路由，或改選具備 IPv6 的出口。",
+                    families.label()
+                ));
+            }
+            Some("ipv4_only") if !families.ipv4() => {
+                return Err(format!(
+                    "WireGuard 端點要求僅使用 IPv4（ipv4_only），但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：恢復該出口的 IPv4 綁定／路由，或改選具備 IPv4 的出口。",
+                    families.label()
+                ));
+            }
+            _ => (),
+        }
+        if let Some(peers) = ep.get("peers").and_then(Value::as_array) {
+            for peer in peers {
+                if let Some(addr) = peer
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                {
+                    if !families.supports(addr) {
+                        let need = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
+                        return Err(format!(
+                            "WireGuard 節點位址 {addr} 需要 {need}，但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：確認該出口的 {need} 連線或改選其他出口。",
+                            families.label()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 impl Binding {
     pub(super) fn name(&self) -> &str {
         &self.observed.name
+    }
+    pub(super) fn families(&self) -> UplinkFamilies {
+        UplinkFamilies {
+            ipv4: self.observed.ipv4,
+            ipv6: self.observed.ipv6,
+        }
     }
     #[cfg(windows)]
     pub(super) fn helper(&self) -> &std::path::Path {
@@ -96,10 +182,14 @@ impl Binding {
         })
     }
     fn probe(helper: &std::path::Path, name: &str) -> Result<Observation, &'static str> {
-        let out = std::process::Command::new(helper)
-            .args(["--probe", name])
-            .output()
-            .map_err(|_| "uplink probe failed")?;
+        let mut cmd = std::process::Command::new(helper);
+        cmd.args(["--probe", name]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd.output().map_err(|_| "uplink probe failed")?;
         #[cfg(any(windows, test))]
         if !out.status.success() {
             super::diagnostics::capture(std::io::Cursor::new(out.stderr.clone()), vec![], "uplink");
@@ -265,6 +355,27 @@ mod tests {
         assert!(validate_wg(&a, &w.prefixes, &w).is_err());
         w.egress = a.clone();
         assert!(validate_wg(&a, &["10.88.0.0/24".into()], &w).is_err());
+    }
+    #[test]
+    fn uplink_families_and_wg_compatibility() {
+        assert!(UplinkFamilies::new(false, false).is_err());
+        let v4_only = UplinkFamilies::new(true, false).unwrap();
+        let v6_only = UplinkFamilies::new(false, true).unwrap();
+        let dual = UplinkFamilies::new(true, true).unwrap();
+        assert!(v4_only.supports("1.1.1.1".parse().unwrap()));
+        assert!(!v4_only.supports("2606:4700:4700::1111".parse().unwrap()));
+        assert!(v6_only.supports("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!v6_only.supports("1.1.1.1".parse().unwrap()));
+        let wg_v6_only = json!({"endpoints":[{"type":"wireguard","domain_resolver":{"server":"bootstrap","strategy":"ipv6_only"},"peers":[{"address":"wg.example.invalid"}]}]});
+        assert!(check_wg_families(&wg_v6_only, "vEthernet (Bridge)", v4_only).is_err());
+        assert!(check_wg_families(&wg_v6_only, "vEthernet (Bridge)", v6_only).is_ok());
+        assert!(check_wg_families(&wg_v6_only, "vEthernet (Bridge)", dual).is_ok());
+        let wg_prefer_v6 = json!({"endpoints":[{"type":"wireguard","domain_resolver":{"server":"bootstrap","strategy":"prefer_ipv6"},"peers":[{"address":"wg.example.invalid"}]}]});
+        assert!(check_wg_families(&wg_prefer_v6, "vEthernet (Bridge)", v4_only).is_ok());
+        let wg_lit_v6 =
+            json!({"endpoints":[{"type":"wireguard","peers":[{"address":"2001:db8::1"}]}]});
+        assert!(check_wg_families(&wg_lit_v6, "vEthernet (Bridge)", v4_only).is_err());
+        assert!(check_wg_families(&wg_lit_v6, "vEthernet (Bridge)", v6_only).is_ok());
     }
 }
 

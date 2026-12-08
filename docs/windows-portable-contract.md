@@ -124,3 +124,41 @@ address as an egress proof. It does NOT measure a Windows interface or install h
 No Windows/VM/RDP run. Actual 22 physical path, IPv6 payload, post-Wintun routing and real
 cleanup remain unmeasured here. Default portable state location remains unchanged; no
 AppData/ProgramData fallback or persistent installation was introduced.
+
+
+## Follow-up: Winsock2 IPv6 socket binding, per-family decisions, and factual GUI logs
+Baseline 050b65f5a9088065a18f03fe058e898e117de229.
+
+Root cause of reported `vEthernet (Bridge) (ifIndex 22) IPv6 socket 綁定失敗: An invalid argument was supplied.`:
+`client/capture/cmd/marko-capture/ring_windows.go` created a raw Winsock2 `AF_INET6` socket
+(whose Windows default is `IPV6_V6ONLY = 1`) and then called `setsockopt(s, IPPROTO_IP, IP_UNICAST_IF(31), ...)`
+before `IPV6_UNICAST_IF`. Windows rejects `IPPROTO_IP` options on an IPv6-only `AF_INET6` socket
+with `WSAEINVAL` (10022).
+
+Fix:
+- Extracted platform-neutral `topology.SocketBindPlan` and `topology.ApplySocketChecks` in
+  `client/capture/topology/socket_bind.go`:
+  - `AF_INET` uses only `IPPROTO_IP(0)` / `IP_UNICAST_IF(31)` with 4-byte network-byte-order `ifIndex`.
+  - `AF_INET6` uses only `IPPROTO_IPV6(41)` / `IPV6_UNICAST_IF(31)` with 4-byte host-byte-order `ifIndex`
+    and never sets `IPPROTO_IP` on an `AF_INET6` socket.
+  - `index == 0` is rejected.
+  - `ring_windows.go` verifies both UDP (`SOCK_DGRAM`) and TCP (`SOCK_STREAM`) sockets per family and
+    passes exact 4-byte buffers via `windows.Setsockopt`.
+- Per-address-family availability decisions:
+  - IPv4 and IPv6 are confirmed independently. A failed family is disabled (never reported available)
+    while a working sibling family remains usable and Wintun routes install only for confirmed families.
+  - Added `UplinkFamilies` in `client/src/v1/egress/contract.rs` and `check_wg_families` in `egress.rs`:
+    `path_probe` checks bootstrap DoH target IP family against confirmed uplink families before launching
+    sing-box, and WireGuard startup checks `ipv4_only` / `ipv6_only` / literal peer IP families against
+    confirmed uplink families.
+  - Added `CREATE_NO_WINDOW` (`0x08000000`) to Windows child `Command::new` launches in `egress.rs`,
+    `forward.rs`, `capture.rs`, and `service.rs`.
+- Factual GUI logs:
+  - Removed defensive boilerplate warnings from `Inventory.cs`, `topology/model.go`, `path_probe.rs`,
+    and `MainForm.cs`. GUI detail logs now state what ran, per-family results, concrete impact, and next step.
+- Verification boundary:
+  - Verified on Linux host: Go unit tests (Winsock spec byte-order/level/option + per-family fallback),
+    Rust unit/contract tests (`UplinkFamilies`, WG compatibility, path-probe family mismatch), C# production
+    models, static wiring checks, Windows x64 cross-compilation of all binaries, and static ZIP/PE audit.
+  - Unverified (no Windows/VM/RDP execution): live Windows Winsock2 `setsockopt` on real ifIndex 22,
+    live IPv4/IPv6 DoH & WG/Forward payload on Windows, Wintun capture/restore on Windows, WinForms UI rendering.

@@ -61,6 +61,15 @@ fn exchange(
         .policy()
         .doh(Dns::Bootstrap, &Route::Direct)
         .ok_or("缺少 bootstrap DoH 探測目的")?;
+    let target_family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
+    if let Some(families) = pair.egress_families() {
+        if !families.supports(ip) {
+            return Err(format!(
+                "出口「{name}」目前僅確認 {} 可用，但 bootstrap DoH 目標 {ip} 為 {target_family}。影響：無法透過此出口驗證連通性，未修改路由。下一步：恢復此出口的 {target_family} 連線，或改選具備 {target_family} 的出口。",
+                families.label()
+            ));
+        }
+    }
     let mut nonce = [0u8; 12];
     getrandom::getrandom(&mut nonce).map_err(|_| "無法產生探測 nonce")?;
     let q =
@@ -69,11 +78,19 @@ fn exchange(
     // The configured numeric bootstrap endpoint is reached through the actual sing-box
     // direct outbound with bind_interface; no proxy selection or OS DNS fallback.
     dns.exchange(pair.policy(),dial,addr,Dns::Bootstrap,&Route::Direct,&request)
-        .map_err(|e|format!("出口「{name}」→ bootstrap {ip}：綁定 TCP/TLS/DoH 往返失敗（{}）；檢查此出口可達性／TLS／遞迴，未回退其他出口",e.kind()))?;
-    Ok(format!(
-        "出口「{name}」：實際綁定 {} TCP/TLS/DoH 往返通過，目的 {ip}；不是實體堆疊自動確認",
-        if ip.is_ipv4() { "IPv4" } else { "IPv6" }
-    ))
+        .map_err(|e|format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 失敗（{}）。影響：本次未套用或已撤回路由。下一步：確認該出口對 {ip}:443 的連通性，或改選其他出口。",e.kind()))?;
+    let note = match pair.egress_families() {
+        Some(f) if f.ipv4() && f.ipv6() => {
+            let other = if ip.is_ipv4() { "IPv6" } else { "IPv4" };
+            format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功；{other} 已通過本機 socket 綁定確認，尚未執行 {other} 遠端探測。")
+        }
+        Some(f) => format!(
+            "經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功（此出口啟用：{}）。",
+            f.label()
+        ),
+        None => format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功。"),
+    };
+    Ok(note)
 }
 pub(super) fn verify(
     pair: &Pair,
@@ -89,7 +106,7 @@ pub(super) fn verify(
         exchange(pair, dial, addr, &DnsRuntime::new())
     } else {
         Err(format!(
-            "拒絕以迴環／本程式捕獲位址／FakeIP／WG 私網 {ip} 作出口證明"
+            "bootstrap DoH 目標 {ip} 屬於本機／私網／捕獲網段，不能作為外網出口探測目標。"
         ))
     };
     let note = match &result {
@@ -100,9 +117,22 @@ pub(super) fn verify(
     result.map(|_| ())
 }
 pub(super) fn before_change(pair: &Pair, exe: &Path) -> Result<(), String> {
+    if let Some((ip, _)) = pair.policy().doh(Dns::Bootstrap, &Route::Direct) {
+        if let (Some(name), Some(families)) = (pair.egress_name(), pair.egress_families()) {
+            if !families.supports(ip) {
+                let target_family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
+                let msg = format!(
+                    "套用前探測：出口「{name}」目前僅確認 {} 可用，但 bootstrap DoH 目標 {ip} 為 {target_family}。影響：未啟動核心，未修改路由。下一步：確認此出口的 {target_family} 連線，或改選具備 {target_family} 的出口。",
+                    families.label()
+                );
+                super::diagnostics::path_note(&msg);
+                return Err(msg);
+            }
+        }
+    }
     let (_core, addr, dial) = forward::start_core(pair, exe)
-        .map_err(|e| format!("出口探測核心無法就緒：{e}；未修改既有路由"))?;
-    verify(pair, &dial, addr, "套用前（沒有路由變更）")
+        .map_err(|e| format!("啟動探測用 sing-box 失敗：{e}。影響：未修改既有路由。"))?;
+    verify(pair, &dial, addr, "套用前探測")
 }
 
 // Owning T is essential: a failed post-route probe drops ONLY this activation's resources.
@@ -110,15 +140,56 @@ pub(super) fn checked_capture<T>(
     mut probe: impl FnMut(bool) -> Result<(), String>,
     start: impl FnOnce() -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-    probe(false).map_err(|_| "套用前出口探測失敗；沒有安裝捕獲路由")?;
+    probe(false).map_err(|_| "套用前出口探測失敗；未安裝捕獲路由")?;
     let owned = start()?;
-    probe(true).map_err(|_| "捕獲後出口探測失敗；已要求回收本次捕獲，不認領既有路由")?;
+    probe(true).map_err(|_| "捕獲後出口探測失敗；已回收本次捕獲介面並恢復路由")?;
     Ok(owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn family_mismatch_rejected_before_core_launch() {
+        let policy = serde_json::json!({
+            "format_version": 1,
+            "device_id": "d1",
+            "profile_key": "blacklist-full",
+            "nodes": {"0000000000000000000000000000000000000000000000000000000000000001": {"display_name": "N1"}},
+            "groups": {"g": {"members": [{"node": "0000000000000000000000000000000000000000000000000000000000000001"}], "default": {"node": "0000000000000000000000000000000000000000000000000000000000000001"}}},
+            "rules": [],
+            "final": "direct",
+            "dns": {
+                "hosts": {},
+                "bootstrap": {"type": "https", "server": "223.5.5.5", "path": "/dns-query"},
+                "upstream": {"type": "https", "server": "1.1.1.1", "path": "/dns-query"},
+                "fake_ip": {"ipv4_pool": "198.18.0.0/15", "ipv6_pool": "fc00::/18"}
+            }
+        });
+        let dial = serde_json::json!({
+            "format_version": 1,
+            "dns": {"servers": [{"tag": "bootstrap", "type": "https", "server": "223.5.5.5"}]},
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "socks", "tag": "0000000000000000000000000000000000000000000000000000000000000001", "server": "127.0.0.1", "server_port": 1080}
+            ]
+        });
+        let v6_only = super::super::egress::UplinkFamilies::new(false, true).unwrap();
+        let pair = Pair::parse(
+            &serde_json::to_vec(&policy).unwrap(),
+            &serde_json::to_vec(&dial).unwrap(),
+            "d1",
+            "blacklist-full",
+        )
+        .unwrap()
+        .with_egress_families("vEthernet (Bridge)", v6_only)
+        .unwrap();
+        let err = before_change(&pair, Path::new("/nonexistent-sing-box")).unwrap_err();
+        assert!(
+            err.contains("僅 IPv6") && err.contains("223.5.5.5"),
+            "{err}"
+        );
+    }
     #[test]
     fn preflight_failure_never_starts_and_post_failure_cleans_only_owned() {
         use std::{cell::RefCell, rc::Rc};

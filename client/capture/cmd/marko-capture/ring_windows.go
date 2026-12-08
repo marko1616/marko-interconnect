@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -101,27 +100,9 @@ func discover() (*topologyReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	good := []topology.Candidate{}
-	for _, c := range r.Candidates {
-		if c.IPv4 {
-			if e := confirmSocket(windows.AF_INET, c.Index); e != nil {
-				c.IPv4 = false
-				r.Warnings = append(r.Warnings, fmt.Sprintf("%s (ifIndex %d) IPv4 socket 綁定失敗: %v", c.Name, c.Index, e))
-			}
-		}
-		if c.IPv6 {
-			if e := confirmSocket(windows.AF_INET6, c.Index); e != nil {
-				c.IPv6 = false
-				r.Warnings = append(r.Warnings, fmt.Sprintf("%s (ifIndex %d) IPv6 socket 綁定失敗: %v", c.Name, c.Index, e))
-			}
-		}
-		if c.IPv4 || c.IPv6 {
-			good = append(good, c)
-		} else {
-			r.Rejected = append(r.Rejected, topology.Rejection{Name: c.Name, Index: c.Index, Reason: "拓撲符合，但 IPv4/IPv6 socket 綁定均未成功"})
-		}
-	}
-	r.Candidates = good
+	var socketWarnings []string
+	r.Candidates, r.Rejected, socketWarnings = topology.ApplySocketChecks(r.Candidates, r.Rejected, confirmSocket)
+	r.Warnings = append(r.Warnings, socketWarnings...)
 	return &r, nil
 }
 func probe(name string) ([]byte, error) {
@@ -143,28 +124,37 @@ func probe(name string) ([]byte, error) {
 }
 
 func confirmSocket(family int, index uint32) error {
-	// --topology can run before net.Dial ever initializes Winsock.
-	var data windows.WSAData
-	if err := windows.WSAStartup(0x202, &data); err != nil {
-		return err
-	}
-	defer windows.WSACleanup()
-
-	s, err := windows.Socket(family, windows.SOCK_DGRAM, windows.IPPROTO_UDP)
+	spec, err := topology.SocketBindPlan(family, index)
 	if err != nil {
 		return err
 	}
-	defer windows.Closesocket(s)
-	var wire [4]byte
-	binary.BigEndian.PutUint32(wire[:], index)
-	v4 := int(binary.LittleEndian.Uint32(wire[:]))
-	if family == windows.AF_INET {
-		return windows.SetsockoptInt(s, windows.IPPROTO_IP, 31, v4)
+	// --topology can run before net.Dial ever initializes Winsock.
+	var data windows.WSAData
+	if err := windows.WSAStartup(0x202, &data); err != nil {
+		return fmt.Errorf("WSAStartup: %w", err)
 	}
-	if err = windows.SetsockoptInt(s, windows.IPPROTO_IP, 31, v4); err != nil {
-		return err
+	defer windows.WSACleanup()
+
+	checks := []struct {
+		name  string
+		sType int
+		proto int
+	}{
+		{"UDP", windows.SOCK_DGRAM, windows.IPPROTO_UDP},
+		{"TCP", windows.SOCK_STREAM, windows.IPPROTO_TCP},
 	}
-	return windows.SetsockoptInt(s, windows.IPPROTO_IPV6, 31, int(index))
+	for _, ck := range checks {
+		s, err := windows.Socket(spec.Family, ck.sType, ck.proto)
+		if err != nil {
+			return fmt.Errorf("%s socket(family=%d): %w", ck.name, spec.Family, err)
+		}
+		err = windows.Setsockopt(s, int32(spec.Level), int32(spec.Option), &spec.Value[0], int32(len(spec.Value)))
+		_ = windows.Closesocket(s)
+		if err != nil {
+			return fmt.Errorf("%s %s(level=%d, opt=%d, ifIndex=%d, order=%s): %w", ck.name, spec.OptionName, spec.Level, spec.Option, index, spec.ByteOrder, err)
+		}
+	}
+	return nil
 }
 
 type uplink struct {

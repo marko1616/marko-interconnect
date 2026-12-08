@@ -30,13 +30,17 @@ impl Capture {
         private: Vec<String>,
         egress: &str,
     ) -> Result<Self, &'static str> {
+        let mut cmd = Command::new(exe);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         let mut child = Self {
-            child: Command::new(exe)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|_| "capture helper unavailable")?,
+            child: cmd.spawn().map_err(|_| "capture helper unavailable")?,
             input: None,
         };
         if let Some(stderr) = child.child.stderr.take() {

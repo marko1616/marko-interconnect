@@ -25,6 +25,7 @@ pub struct Pair {
     policy: Policy,
     projection: Value,
     egress: Option<String>,
+    egress_families: Option<super::egress::UplinkFamilies>,
 }
 pub struct Dial {
     config: Value,
@@ -81,6 +82,7 @@ impl Pair {
             policy,
             projection,
             egress: None,
+            egress_families: None,
         })
     }
     #[cfg(any(windows, test))]
@@ -92,8 +94,20 @@ impl Pair {
         self.egress = Some(name.to_owned());
         Ok(self)
     }
+    pub(super) fn with_egress_families(
+        self,
+        name: &str,
+        families: super::egress::UplinkFamilies,
+    ) -> Result<Self, &'static str> {
+        let mut pair = self.with_egress(name)?;
+        pair.egress_families = Some(families);
+        Ok(pair)
+    }
     pub(super) fn egress_name(&self) -> Option<&str> {
         self.egress.as_deref()
+    }
+    pub(super) fn egress_families(&self) -> Option<super::egress::UplinkFamilies> {
+        self.egress_families
     }
     pub fn policy(&self) -> &Policy {
         &self.policy

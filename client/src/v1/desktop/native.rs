@@ -293,9 +293,15 @@ pub fn service_run(
             WireGuard::NotConfigured => Ok(()),
             WireGuard::Configured(c) => {
                 let b = binding(&i)?;
+                crate::v1::egress::check_wg_families(c.config(), b.name(), b.families()).map_err(
+                    |msg| {
+                        crate::v1::diagnostics::path_note(&msg);
+                        "出口地址族與 WG 設定不相容；未啟動 WG"
+                    },
+                )?;
                 let pair = source
                     .ready_pair(&i.device, &i.preferences.profile)?
-                    .with_egress(b.name())?;
+                    .with_egress_families(b.name(), b.families())?;
                 crate::v1::path_probe::before_change(&pair, &exe)
                     .map_err(|_| "所選出口探測失敗；未啟動 WG，詳見探測訊息")?;
                 let mut c = c.config().clone();
@@ -307,7 +313,7 @@ pub fn service_run(
         let observed = binding(&i)?;
         let pair = source
             .ready_pair(&i.device, &i.preferences.profile)?
-            .with_egress(observed.name())?;
+            .with_egress_families(observed.name(), observed.families())?;
         let b = if i.preferences.mode == Mode::Capture {
             Some(observed)
         } else {
@@ -392,10 +398,21 @@ fn request(req: Request) -> Result<Value, String> {
         Request::Configure { preferences } => {
             let t = topology(&bin("marko-capture.exe")?)?;
             let v = VerifiedPreferences::validate(preferences, &candidates(&t)).map_err(error)?;
+            let families = t["candidates"]
+                .as_array()
+                .and_then(|a| a.iter().find(|c| c["name"] == v.0.uplink))
+                .ok_or("所選出口已不可用")
+                .and_then(|c| {
+                    crate::v1::egress::UplinkFamilies::new(
+                        c["ipv4"].as_bool().unwrap_or(false),
+                        c["ipv6"].as_bool().unwrap_or(false),
+                    )
+                    .map_err(|e| e)
+                })?;
             let pair = source(&i)?
                 .ready_pair(&i.device, &v.0.profile)
                 .map_err(error)?
-                .with_egress(&v.0.uplink)
+                .with_egress_families(&v.0.uplink, families)
                 .map_err(error)?;
             crate::v1::path_probe::before_change(&pair, &bin("sing-box.exe")?)?;
             let f = status(FORWARD)? == ServiceState::Running;

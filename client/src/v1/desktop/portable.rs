@@ -233,10 +233,11 @@ impl Broker {
         };
         let mut config = c.config().clone();
         let b = self.bound()?;
+        crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
         let pair = source
             .ready_pair(&i.device, &i.preferences.profile)
             .map_err(error)?
-            .with_egress(b.name())
+            .with_egress_families(b.name(), b.families())
             .map_err(error)?;
         crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
         crate::v1::egress::bind_config(&mut config, b.name()).map_err(error)?;
@@ -302,7 +303,7 @@ impl Broker {
         let pair = source
             .ready_pair(&i.device, &i.preferences.profile)
             .map_err(error)?
-            .with_egress(b.name())
+            .with_egress_families(b.name(), b.families())
             .map_err(error)?;
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
@@ -354,15 +355,25 @@ impl Broker {
         );
         Ok(())
     }
-    fn selected_guid(pref: &Preferences) -> Result<String, String> {
+    fn selected_uplink(
+        pref: &Preferences,
+    ) -> Result<(String, crate::v1::egress::UplinkFamilies), String> {
         let t = topology(&payload("marko-capture.exe")?)?;
         VerifiedPreferences::validate(pref.clone(), &candidates(&t)).map_err(error)?;
-        t["candidates"]
+        let c = t["candidates"]
             .as_array()
             .and_then(|a| a.iter().find(|c| c["name"] == pref.uplink))
-            .and_then(|c| c["guid"].as_str())
+            .ok_or("所選出口目前不在可用清單中；請重新檢查或更換出口")?;
+        let guid = c["guid"]
+            .as_str()
             .map(str::to_owned)
-            .ok_or("missing selected interface GUID".into())
+            .ok_or("missing selected interface GUID")?;
+        let families = crate::v1::egress::UplinkFamilies::new(
+            c["ipv4"].as_bool().unwrap_or(false),
+            c["ipv6"].as_bool().unwrap_or(false),
+        )
+        .map_err(error)?;
+        Ok((guid, families))
     }
     fn install(&mut self, p: Value) -> Result<Value, String> {
         let c = Credentials::parse(
@@ -372,14 +383,18 @@ impl Broker {
         let s = c.source().map_err(error)?;
         let dir = s.catalog().map_err(error)?;
         let pref: Preferences = serde_json::from_value(p["preferences"].clone()).map_err(error)?;
-        let guid = Self::selected_guid(&pref)?;
+        let (guid, families) = Self::selected_uplink(&pref)?;
         let pair = s
             .ready_pair(&dir.device_id, &pref.profile)
             .map_err(error)?
-            .with_egress(&pref.uplink)
+            .with_egress_families(&pref.uplink, families)
             .map_err(error)?;
         crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
-        let wg = matches!(s.wireguard().map_err(error)?, WireGuard::Configured(_));
+        let wg_cfg = s.wireguard().map_err(error)?;
+        if let WireGuard::Configured(ref w) = wg_cfg {
+            crate::v1::egress::check_wg_families(w.config(), &pref.uplink, families)?;
+        }
+        let wg = matches!(wg_cfg, WireGuard::Configured(_));
         if wg || pref.mode == Mode::Capture {
             self.require_admin()?
         }
@@ -454,12 +469,12 @@ impl Broker {
                 Ok(json!("本實例已停止；未操作常駐服務或其他資料夾"))
             }
             Request::Configure { preferences } => {
-                let guid = Self::selected_guid(&preferences)?;
+                let (guid, families) = Self::selected_uplink(&preferences)?;
                 let i = self.i()?;
                 let pair = source(i)?
                     .ready_pair(&i.device, &preferences.profile)
                     .map_err(error)?
-                    .with_egress(&preferences.uplink)
+                    .with_egress_families(&preferences.uplink, families)
                     .map_err(error)?;
                 crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
                 if preferences.mode == Mode::Capture {

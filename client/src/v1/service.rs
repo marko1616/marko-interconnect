@@ -256,9 +256,11 @@ pub(super) fn wg_process_owned(
     status_service: bool,
 ) -> Result<(), &'static str> {
     let spawn = |action| -> Result<forward::Running, &'static str> {
+        use std::os::windows::process::CommandExt;
         let mut child = forward::Running(
             Command::new(exe)
                 .args([action, "-c", "stdin"])
+                .creation_flags(0x08000000)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())

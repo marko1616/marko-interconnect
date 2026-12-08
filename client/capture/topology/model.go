@@ -20,14 +20,16 @@ type Adapter struct {
 	Members           []uint32 `json:"members"`
 }
 type Candidate struct {
-	Name    string   `json:"name"`
-	Index   uint32   `json:"index"`
-	Guid    string   `json:"guid"`
-	IPv4    bool     `json:"ipv4"`
-	IPv6    bool     `json:"ipv6"`
-	Carrier []string `json:"carrier"`
-	Manual  bool     `json:"manual"`
-	Reason  string   `json:"association_reason"`
+	Name      string   `json:"name"`
+	Index     uint32   `json:"index"`
+	Guid      string   `json:"guid"`
+	IPv4      bool     `json:"ipv4"`
+	IPv6      bool     `json:"ipv6"`
+	Carrier   []string `json:"carrier"`
+	Manual    bool     `json:"manual"`
+	Reason    string   `json:"association_reason"`
+	IPv4Error string   `json:"ipv4_bind_error,omitempty"`
+	IPv6Error string   `json:"ipv6_bind_error,omitempty"`
 }
 
 type Rejection struct {
@@ -65,7 +67,7 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 			continue
 		}
 		if !a.IPv4 && !a.IPv6 {
-			reject(a, "沒有同時具備可用位址與預設路由的地址族")
+			reject(a, "無可用 IPv4/IPv6 位址與預設路由")
 			continue
 		}
 		carrier := []string{}
@@ -76,7 +78,7 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 			// This only permits explicit selection, NOT path validation or route installation.
 		} else {
 			if (!(a.External && a.ManagementOS) && !a.StackVerified) || len(a.Members) == 0 {
-				reject(a, "未證實原生介面堆疊或 External switch → ManagementOS → 實體成員關係；不是按名稱／MAC 判定")
+				reject(a, associationRejectionReason(a.AssociationReason))
 				continue
 			}
 			valid := true
@@ -89,11 +91,37 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 				carrier = append(carrier, p.Name)
 			}
 			if !valid {
-				reject(a, "實體成員不存在、未連線或其實是虛擬介面")
+				reject(a, "下層實體網卡不存在、未連線或非實體介面")
 				continue
 			}
 		}
-		result = append(result, Candidate{a.Name, a.Index, a.Guid, a.IPv4, a.IPv6, carrier, a.ManualCandidate, a.AssociationReason})
+		result = append(result, Candidate{
+			Name:    a.Name,
+			Index:   a.Index,
+			Guid:    a.Guid,
+			IPv4:    a.IPv4,
+			IPv6:    a.IPv6,
+			Carrier: carrier,
+			Manual:  a.ManualCandidate,
+			Reason:  a.AssociationReason,
+		})
 	}
 	return result, rejected, nil
+}
+
+func associationRejectionReason(reason string) string {
+	switch reason {
+	case "tunnel-or-loopback-interface":
+		return "隧道或迴環介面"
+	case "unsupported-virtual-component":
+		return "不支援的虛擬網卡類型"
+	case "interface-stack-cycle":
+		return "介面堆疊出現循環"
+	case "stack-member-down-or-tunnel":
+		return "下層成員未連線或為隧道介面"
+	case "duplicate-interface-index", "interface-guid-ambiguous", "stack-interface-guid-ambiguous", "duplicate-stack-member":
+		return "介面識別或堆疊成員資訊重複／無效"
+	default:
+		return "缺少可用的下層實體網卡關聯"
+	}
 }
