@@ -27,3 +27,13 @@ print('Portable static wiring checks passed (not OS/GUI behavior)')
 
 assert 'before_change' in portable
 assert 'path_probe::verify' in (r/'src/v1/forward.rs').read_text()
+pipe_lib=(r/'windows-selector-pipe/src/lib.rs').read_text()
+session_cs=(r/'windows-desktop/PortableSession.cs').read_text()
+policy_cs=(r/'windows-desktop/PortablePipePolicy.cs').read_text()
+marko_rs=(r/'src/bin/Marko.rs').read_text()
+assert '0x0010_0083' in pipe_lib and '0x100003' not in pipe_lib and '0x0010_0003' not in pipe_lib
+assert '0x00100083' in policy_cs and '0x00100003' not in session_cs
+assert 'PortablePipePolicy.OperatorPipeAccess' in session_cs and 'GetNamedPipeServerProcessId' in session_cs
+assert 'PortablePipePolicy.FormatTransportError' in ui and 'PortablePipePolicy.FormatInvalidJsonError' in ui
+assert '"--portable-broker" | "--portable-probe"' in marko_rs
+assert 'Pipe::portable_detailed' in portable and 'poll_detailed' in portable

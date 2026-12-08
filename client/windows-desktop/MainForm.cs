@@ -59,6 +59,7 @@ sealed class MainForm:Form {
     string op=Json.Text(payload,"op");bool starts=action=="install"||op=="start"||op=="start_wg"||op=="configure";
     object prefs=action=="install"||op=="configure"?Json.Get(payload,"preferences"):PrefsOrNull();
     bool elevate=starts&&(wgConfigured||op=="start_wg"||Json.Text(prefs,"mode")=="capture");
+    if(session!=null&&!session.CanReuse){session.DisposeBroken();session=null;}
     if(session!=null&&elevate&&!session.Elevated){if(!Confirm("此操作需要 UAC；會先停止本包工作，再建立臨時提升程序。不安裝服務、不接管其他資料夾。繼續？"))return;resumeAfterConfigure=op=="configure"&&forwardRunning;Enabled=false;try{var previous=session;await System.Threading.Tasks.Task.Run(()=>previous.Dispose());session=null;}finally{Enabled=true;}}
     if(session==null)session=new PortableSession(exe,elevate);
     job=new Worker(session,action,payload,kind);if(action=="install"||op=="configure")job.Stage="所選出口綁定資料檢查與套用";
@@ -75,8 +76,8 @@ saved=mutating.ToDictionary(x=>x,x=>x.Enabled);foreach(var c in mutating)c.Enabl
   if(w.Kind!="preflight"&&w.Kind!="status"&&w.Kind!="nodes")network.Text=w.CurrentStage()+" · "+(int)w.Clock.Elapsed.TotalSeconds+" / 300 秒";
   if(state=="running"||state=="draining")return;
   if(state!="ready"){string stage=w.CurrentStage();End(w);if(!w.ReadOnly){lastAction=null;lastPayload=null;retry.Enabled=false;}TaskError(w.Kind,"等待已停止："+state+"，階段："+stage+"。唯讀預檢可重試；控制／安裝結果不明請先重新讀狀態或恢復，勿重複提交。");return;}
-  string output;try{output=w.Output.GetAwaiter().GetResult();}catch(Exception e){End(w);TaskError(w.Kind,"worker stdout："+e.Message);return;}
-  End(w);object reply;try{reply=Json.Read(output);}catch{TaskError(w.Kind,"worker → GUI stdout 不是有效 JSON（未記錄內容）");return;}
+  string output;try{output=w.Output.GetAwaiter().GetResult();}catch(Exception e){string stage=w.CurrentStage();End(w);if(w.IsPipeSession&&session!=null&&!session.CanReuse){session.DisposeBroken();session=null;}TaskError(w.Kind,PortablePipePolicy.FormatTransportError(w.IsPipeSession,stage,e.Message));return;}
+  End(w);object reply;try{reply=Json.Read(output);}catch{TaskError(w.Kind,PortablePipePolicy.FormatInvalidJsonError(w.IsPipeSession));return;}
   Store(Json.Get(reply,"storage"));if(!Json.Yes(reply,"ok")){TaskError(w.Kind,Json.Text(reply,"error"));return;}Complete(w,Json.Get(reply,"value"));
  }catch(Exception e){string kind=job==null?"unknown":job.Kind;if(job!=null)End(job);TaskError(kind,"監視背景工作失敗："+e.Message);}}
  void Complete(Worker w,object v){detail.ForeColor=Color.FromArgb(45,55,70);detail.Text=(v is string&&(string)v!="")?(string)v:"操作完成。";

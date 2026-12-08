@@ -573,15 +573,25 @@ impl Drop for Broker {
     }
 }
 pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
-    let _payload = verify_payload(manifest)?;
-    if native_query(json!({"op":"sid"}))?.trim() != sid {
-        return Err("臨時提升必須使用同一 Windows 使用者；未啟動網路工作或保存憑證".into());
+    use super::super::PortableBrokerStage as Stage;
+    let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
+    let current_sid = native_query(json!({"op":"sid"}))
+        .map_err(|e| Stage::SidMismatch.format_error(format!("無法查詢目前 Windows 使用者 SID：{e}")))?;
+    if current_sid.trim() != sid {
+        return Err(Stage::SidMismatch.format_error(
+            "臨時提升必須使用同一 Windows 使用者；未啟動網路工作或保存憑證",
+        ));
     }
-    let watch = marko_windows_selector_pipe::ProcessWatch::open(parent).map_err(error)?;
+    let watch = marko_windows_selector_pipe::ProcessWatch::open(parent)
+        .map_err(|e| Stage::ParentWatch.format_error(e))?;
     // Created by ordinary GUI first. Elevated runtime only reads/locks, never follows it for writes.
-    let lock = std::fs::File::open(home()?.join("data/runtime.lock")).map_err(error)?;
-    lock.try_lock_exclusive()
-        .map_err(|_| "此資料夾已由另一個便攜視窗使用".to_string())?;
+    let lock = std::fs::File::open(home()?.join("data/runtime.lock"))
+        .map_err(|e| Stage::RuntimeLock.format_error(e))?;
+    lock.try_lock_exclusive().map_err(|e| {
+        Stage::RuntimeLock.format_error(format!("此資料夾已由另一個便攜視窗使用（{e}）"))
+    })?;
+    let mut pipe = marko_windows_selector_pipe::Pipe::portable_detailed(sid, nonce, false)
+        .map_err(|e| Stage::PipeCreate.format_error(e))?;
     let initial = load_local().ok().flatten();
     let (installation, guid) = initial
         .map(|(i, g)| (Some(i), g))
@@ -596,10 +606,9 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         wg_receipt: Arc::new(Mutex::new(None)),
         storage: None,
     };
-    let mut pipe = marko_windows_selector_pipe::Pipe::portable(sid, nonce, false).map_err(error)?;
     let mut shutdown = false;
     while watch.alive() && !shutdown {
-        pipe.poll(|raw| {
+        pipe.poll_detailed(|raw| {
             let result = (|| {
                 let v = super::super::json_boundary::object(raw, "portable IPC")?;
                 let action = v["action"].as_str().ok_or("missing portable action")?;
@@ -628,7 +637,7 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
             })
             .unwrap_or_default()
         })
-        .map_err(error)?;
+        .map_err(|e| Stage::PipePoll.format_error(e))?;
         thread::sleep(Duration::from_millis(20));
     }
     b.stop_all()
@@ -640,12 +649,15 @@ pub(super) fn probe_broker(
     parent: u32,
     manifest: &str,
 ) -> Result<(), String> {
-    let _payload = verify_payload(manifest)?;
-    let watch = marko_windows_selector_pipe::ProcessWatch::open(parent).map_err(error)?;
-    let mut pipe = marko_windows_selector_pipe::Pipe::portable(sid, nonce, false).map_err(error)?;
+    use super::super::PortableBrokerStage as Stage;
+    let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
+    let watch = marko_windows_selector_pipe::ProcessWatch::open(parent)
+        .map_err(|e| Stage::ParentWatch.format_error(e))?;
+    let mut pipe = marko_windows_selector_pipe::Pipe::portable_detailed(sid, nonce, false)
+        .map_err(|e| Stage::PipeCreate.format_error(e))?;
     let mut done = false;
     while watch.alive() && !done {
-        pipe.poll(|raw| {
+        pipe.poll_detailed(|raw| {
             let r =
                 super::super::json_boundary::object(raw, "portable probe").and_then(|v| {
                     match v["action"].as_str() {
@@ -666,7 +678,7 @@ pub(super) fn probe_broker(
             })
             .unwrap_or_default()
         })
-        .map_err(error)?;
+        .map_err(|e| Stage::PipePoll.format_error(e))?;
         // One-shot read-only elevated query: even cancellation cannot leave an idle broker.
         thread::sleep(if done {
             Duration::from_secs(2)

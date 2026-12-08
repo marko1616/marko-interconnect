@@ -9,18 +9,27 @@ fn main() {
         None => "{}",
     };
     if let Err(e) = marko_interconnect_dispatcher_client::v1::desktop::entry(MANIFEST) {
-        match std::env::args().nth(1).as_deref() {
+        let code = match std::env::args().nth(1).as_deref() {
             Some("--ui-task" | "--service-ui-task") => {
                 let _ = serde_json::to_writer(
                     std::io::stdout(),
                     &serde_json::json!({"ok":false,"error":e}),
                 );
+                1
             }
-            Some("--install") => {}
+            Some("--portable-broker" | "--portable-probe") => {
+                // Never block on a modal dialog: exit promptly with a structured stage code
+                // and sanitized stderr so the parent GUI observes failure without timing out.
+                let single = e.replace(['\r', '\n'], " ");
+                eprintln!("{single}");
+                marko_interconnect_dispatcher_client::v1::desktop::PortableBrokerStage::exit_code_for_error(&e)
+            }
+            Some("--install") => 1,
             _ => {
                 marko_windows_selector_pipe::dialog(&e, false);
+                1
             }
-        }
-        std::process::exit(1)
+        };
+        std::process::exit(code)
     }
 }

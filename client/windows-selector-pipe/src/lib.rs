@@ -1,9 +1,45 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! Single local, bounded message-mode selector pipe. The SCM configuration owns the ACL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeOpError {
+    pub stage: &'static str,
+    pub os_error: Option<i32>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for PipeOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.os_error {
+            Some(code) => write!(f, "{} (Win32 error {code}): {}", self.stage, self.detail),
+            None => write!(f, "{}: {}", self.stage, self.detail),
+        }
+    }
+}
+
+impl std::error::Error for PipeOpError {}
+
+/// Exact operator pipe rights: `FILE_READ_DATA` (0x1) | `FILE_WRITE_DATA` (0x2) |
+/// `FILE_READ_ATTRIBUTES` (0x80) | `SYNCHRONIZE` (0x100000).
+/// Win32 `CreateFileW` unconditionally adds `SYNCHRONIZE | FILE_READ_ATTRIBUTES` before
+/// calling `NtCreateFile`; omitting `FILE_READ_ATTRIBUTES` caused `ERROR_ACCESS_DENIED` (5)
+/// for non-elevated operator tokens where `BA` is deny-only.
+/// Deliberately omits `FILE_APPEND_DATA` / `FILE_CREATE_PIPE_INSTANCE` (0x4),
+/// `FILE_WRITE_ATTRIBUTES` (0x100), `READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER`, and `DELETE`.
+pub const OPERATOR_PIPE_ACCESS: u32 = 0x0010_0083;
+
+pub fn operator_pipe_sddl(sid: &str) -> Result<String, &'static str> {
+    if !valid_operator_sid(sid) {
+        return Err("invalid operator SID");
+    }
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{OPERATOR_PIPE_ACCESS:x};;;{sid})"
+    ))
+}
+
 #[cfg(windows)]
 mod native {
-    use super::valid_operator_sid;
+    use super::{operator_pipe_sddl, valid_operator_sid, PipeOpError, OPERATOR_PIPE_ACCESS};
     use std::{
         ffi::c_void,
         io,
@@ -224,46 +260,60 @@ mod native {
 
     impl Pipe {
         pub fn new(sid: &str) -> Result<Self, &'static str> {
-            if !valid_operator_sid(sid) {
-                return Err("invalid selector operator SID");
-            }
-            Self::create(
-                r"\\.\pipe\MarkoV1Selector",
-                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
-            )
+            let acl = operator_pipe_sddl(sid).map_err(|_| "invalid selector operator SID")?;
+            Self::create(r"\\.\pipe\MarkoV1Selector", &acl)
         }
         pub fn manager(sid: &str) -> Result<Self, &'static str> {
-            if !valid_operator_sid(sid) {
-                return Err("invalid operator SID");
-            }
-            Self::create(
-                r"\\.\pipe\MarkoManager",
-                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
-            )
+            let acl = operator_pipe_sddl(sid)?;
+            Self::create(r"\\.\pipe\MarkoManager", &acl)
         }
         pub fn portable(sid: &str, nonce: &str, selector: bool) -> Result<Self, &'static str> {
+            Self::portable_detailed(sid, nonce, selector).map_err(|e| match e.stage {
+                "validate_portable_pipe_identity" => "invalid portable pipe identity",
+                "convert_pipe_sddl" => "selector pipe ACL rejected",
+                _ => "cannot create exclusive selector pipe",
+            })
+        }
+        pub fn portable_detailed(
+            sid: &str,
+            nonce: &str,
+            selector: bool,
+        ) -> Result<Self, PipeOpError> {
             if !valid_operator_sid(sid)
                 || nonce.len() != 32
                 || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                return Err("invalid portable pipe identity");
+                return Err(PipeOpError {
+                    stage: "validate_portable_pipe_identity",
+                    os_error: None,
+                    detail: "invalid portable pipe identity".into(),
+                });
             }
+            let acl = operator_pipe_sddl(sid).map_err(|e| PipeOpError {
+                stage: "validate_portable_pipe_identity",
+                os_error: None,
+                detail: e.into(),
+            })?;
             let name = format!(
                 r"\\.\pipe\MarkoPortable-{}-{}",
                 nonce,
                 if selector { "selector" } else { "control" }
             );
-            Self::create(
-                &name,
-                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
-            )
+            Self::create_detailed(&name, &acl)
         }
         pub fn wg_status() -> Result<Self, &'static str> {
             Self::create(r"\\.\pipe\MarkoV1WGStatus", "D:P(A;;GA;;;SY)(A;;GA;;;BA)")
         }
         fn create(name: &str, acl: &str) -> Result<Self, &'static str> {
+            Self::create_detailed(name, acl).map_err(|e| match e.stage {
+                "convert_pipe_sddl" => "selector pipe ACL rejected",
+                _ => "cannot create exclusive selector pipe",
+            })
+        }
+        fn create_detailed(name: &str, acl: &str) -> Result<Self, PipeOpError> {
             // Avoid GENERIC_WRITE / FILE_APPEND_DATA: on pipes that bit grants
-            // FILE_CREATE_PIPE_INSTANCE. The operator gets only read/write-data.
+            // FILE_CREATE_PIPE_INSTANCE. The operator gets only read/write-data,
+            // read-attributes (required by CreateFileW/GetNamedPipeServerProcessId), and synchronize.
             let sddl = wide(acl);
             let mut descriptor = null_mut();
             let ok = unsafe {
@@ -275,7 +325,12 @@ mod native {
                 )
             };
             if ok == 0 {
-                return Err("selector pipe ACL rejected");
+                let err = io::Error::last_os_error();
+                return Err(PipeOpError {
+                    stage: "convert_pipe_sddl",
+                    os_error: err.raw_os_error(),
+                    detail: err.to_string(),
+                });
             }
             let mut attributes = SecurityAttributes {
                 length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -294,12 +349,21 @@ mod native {
                     0,
                     &mut attributes,
                 );
+                let create_err = if result == INVALID {
+                    Some(io::Error::last_os_error())
+                } else {
+                    None
+                };
                 LocalFree(descriptor);
+                if let Some(err) = create_err {
+                    return Err(PipeOpError {
+                        stage: "create_named_pipe",
+                        os_error: err.raw_os_error(),
+                        detail: err.to_string(),
+                    });
+                }
                 result
             };
-            if handle == INVALID {
-                return Err("cannot create exclusive selector pipe");
-            }
             Ok(Self {
                 handle,
                 connected: None,
@@ -316,16 +380,32 @@ mod native {
         }
 
         pub fn poll(&mut self, decide: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<(), &'static str> {
+            self.poll_detailed(decide)
+                .map_err(|_| "selector pipe connection failed")
+        }
+
+        pub fn poll_detailed(
+            &mut self,
+            decide: impl FnOnce(&[u8]) -> Vec<u8>,
+        ) -> Result<(), PipeOpError> {
             if self.connected.is_none() {
                 if unsafe { ConnectNamedPipe(self.handle, null_mut()) } == 0 {
-                    match io::Error::last_os_error().raw_os_error() {
+                    let err = io::Error::last_os_error();
+                    match err.raw_os_error() {
                         Some(535) => (),            // connected before ConnectNamedPipe
                         Some(536) => return Ok(()), // listening
-                        Some(232) => {
+                        Some(109 | 232 | 233) => {
+                            // Transient client disconnect before ConnectNamedPipe; recycle instance.
                             self.disconnect();
                             return Ok(());
                         }
-                        _ => return Err("selector pipe connection failed"),
+                        code => {
+                            return Err(PipeOpError {
+                                stage: "connect_named_pipe",
+                                os_error: code,
+                                detail: err.to_string(),
+                            });
+                        }
                     }
                 }
                 self.connected = Some(Instant::now());
@@ -464,7 +544,7 @@ mod native {
             let handle = unsafe {
                 CreateFileW(
                     wide(name).as_ptr(),
-                    0x0010_0003,
+                    OPERATOR_PIPE_ACCESS,
                     0,
                     null_mut(),
                     3,
@@ -705,4 +785,54 @@ fn peer_verification_precedes_any_write() {
     assert_eq!(sent.get(), 0);
     assert!(with_verified_peer(81, || Ok(81), send).is_ok());
     assert_eq!(sent.get(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn operator_pipe_acl_includes_read_attributes_without_pipe_instance_creation() {
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0000_0004;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const DELETE: u32 = 0x0001_0000;
+
+    // Required by CreateFileW (which adds SYNCHRONIZE | FILE_READ_ATTRIBUTES) + data I/O.
+    assert_eq!(
+        OPERATOR_PIPE_ACCESS,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    );
+    // Forbidden privilege-escalation or squatting bits must stay clear.
+    for forbidden in [
+        FILE_CREATE_PIPE_INSTANCE,
+        FILE_WRITE_ATTRIBUTES,
+        READ_CONTROL,
+        WRITE_DAC,
+        WRITE_OWNER,
+        DELETE,
+    ] {
+        assert_eq!(OPERATOR_PIPE_ACCESS & forbidden, 0);
+    }
+
+    let sddl = operator_pipe_sddl("S-1-5-21-10-20-30-1001").unwrap();
+    assert_eq!(
+        sddl,
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100083;;;S-1-5-21-10-20-30-1001)"
+    );
+    assert!(operator_pipe_sddl("WD").is_err());
+    assert!(operator_pipe_sddl("S-1-5-21-10-20-30-1001)(A;;GA;;;WD").is_err());
+
+    let err = PipeOpError {
+        stage: "create_named_pipe",
+        os_error: Some(5),
+        detail: "Access is denied.".into(),
+    };
+    assert_eq!(
+        err.to_string(),
+        "create_named_pipe (Win32 error 5): Access is denied."
+    );
 }

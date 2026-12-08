@@ -4,7 +4,9 @@ mod contract;
 mod json_boundary;
 #[cfg(any(windows, test))]
 mod probe;
-pub use contract::{Credentials, Mode, Preferences, Request, VerifiedPreferences};
+pub use contract::{
+    Credentials, Mode, PortableBrokerStage, Preferences, Request, VerifiedPreferences,
+};
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -154,6 +156,74 @@ pub fn preview(source: &super::Source) -> Result<serde_json::Value, &'static str
     let wg = matches!(source.wireguard()?, super::WireGuard::Configured(_));
     let profiles:Vec<_>=c.profiles.iter().map(|p|serde_json::json!({"key":p.key,"status":match p.status{super::Status::Ready=>"ready",super::Status::Pending=>"pending",_=>"not_configured"}})).collect();
     Ok(serde_json::json!({"device":c.device_id,"profiles":profiles,"wg":wg}))
+}
+
+impl PortableBrokerStage {
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Self::NativeLock => 21,
+            Self::PayloadVerify => 22,
+            Self::SidMismatch => 23,
+            Self::ParentWatch => 24,
+            Self::RuntimeLock => 25,
+            Self::PipeCreate => 26,
+            Self::PipePoll => 27,
+        }
+    }
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::NativeLock => "native-lock",
+            Self::PayloadVerify => "payload-verify",
+            Self::SidMismatch => "sid-mismatch",
+            Self::ParentWatch => "parent-watch",
+            Self::RuntimeLock => "runtime-lock",
+            Self::PipeCreate => "pipe-create",
+            Self::PipePoll => "pipe-poll",
+        }
+    }
+    pub fn format_error(self, detail: impl std::fmt::Display) -> String {
+        format!("[portable-stage:{}] {detail}", self.tag())
+    }
+    pub fn from_error(message: &str) -> Option<Self> {
+        let rest = message.strip_prefix("[portable-stage:")?;
+        let tag = rest.split(']').next()?;
+        match tag {
+            "native-lock" => Some(Self::NativeLock),
+            "payload-verify" => Some(Self::PayloadVerify),
+            "sid-mismatch" => Some(Self::SidMismatch),
+            "parent-watch" => Some(Self::ParentWatch),
+            "runtime-lock" => Some(Self::RuntimeLock),
+            "pipe-create" => Some(Self::PipeCreate),
+            "pipe-poll" => Some(Self::PipePoll),
+            _ => None,
+        }
+    }
+    pub fn exit_code_for_error(message: &str) -> i32 {
+        Self::from_error(message).map_or(1, Self::exit_code)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn portable_broker_stage_tags_and_exit_codes_roundtrip() {
+    let stages = [
+        (PortableBrokerStage::NativeLock, 21, "native-lock"),
+        (PortableBrokerStage::PayloadVerify, 22, "payload-verify"),
+        (PortableBrokerStage::SidMismatch, 23, "sid-mismatch"),
+        (PortableBrokerStage::ParentWatch, 24, "parent-watch"),
+        (PortableBrokerStage::RuntimeLock, 25, "runtime-lock"),
+        (PortableBrokerStage::PipeCreate, 26, "pipe-create"),
+        (PortableBrokerStage::PipePoll, 27, "pipe-poll"),
+    ];
+    for (stage, code, tag) in stages {
+        assert_eq!(stage.exit_code(), code);
+        assert_eq!(stage.tag(), tag);
+        let formatted = stage.format_error("Win32 error 5");
+        assert_eq!(PortableBrokerStage::from_error(&formatted), Some(stage));
+        assert_eq!(PortableBrokerStage::exit_code_for_error(&formatted), code);
+    }
+    assert_eq!(PortableBrokerStage::from_error("plain error"), None);
+    assert_eq!(PortableBrokerStage::exit_code_for_error("plain error"), 1);
 }
 
 #[cfg(test)]

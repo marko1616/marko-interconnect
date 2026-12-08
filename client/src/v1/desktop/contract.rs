@@ -50,6 +50,16 @@ pub(super) struct Installation {
     pub port: u16,
     pub preferences: Preferences,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableBrokerStage {
+    NativeLock,
+    PayloadVerify,
+    SidMismatch,
+    ParentWatch,
+    RuntimeLock,
+    PipeCreate,
+    PipePoll,
+}
 // Private to desktop orchestration; not a public pluggable security assertion.
 pub(super) trait ControlBackend {
     fn start_forward(&mut self) -> Result<(), String>;

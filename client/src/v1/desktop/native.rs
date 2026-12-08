@@ -646,12 +646,19 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
     }
 }
 pub fn entry(manifest: &str) -> Result<(), String> {
-    let _native_guard = lock_native(manifest)?;
     let args: Vec<_> = std::env::args().collect();
-    if matches!(
+    let is_portable_broker = matches!(
         args.get(1).map(String::as_str),
         Some("--portable-broker" | "--portable-probe")
-    ) {
+    );
+    let _native_guard = lock_native(manifest).map_err(|e| {
+        if is_portable_broker {
+            super::PortableBrokerStage::NativeLock.format_error(e)
+        } else {
+            e
+        }
+    })?;
+    if is_portable_broker {
         let nonce = args.get(2).ok_or("missing portable nonce")?;
         let sid = args.get(3).ok_or("missing operator SID")?;
         let parent = args
