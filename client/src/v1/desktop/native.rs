@@ -135,7 +135,7 @@ fn topology(helper: &Path) -> Result<Value, String> {
     if o.stdout.len() > 1024 * 1024 {
         return Err("topology output too large".into());
     }
-    serde_json::from_slice(&o.stdout).map_err(error)
+    super::json_boundary::object(&o.stdout, "拓撲 helper stdout")
 }
 fn candidates(t: &Value) -> Vec<String> {
     t["candidates"]
@@ -462,7 +462,7 @@ fn inventory(manifest: &str) -> Result<Value, String> {
             service_pid(MANAGER)
         })
         .map_err(error)?;
-        let r: Value = serde_json::from_slice(&b).map_err(error)?;
+        let r = super::json_boundary::object(&b, "管理服務 topology 回覆")?;
         if r["ok"] == true {
             r["value"].clone()
         } else {
@@ -500,7 +500,7 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
                 || service_pid(MANAGER),
             )
             .map_err(error)?;
-            let r: Value = serde_json::from_slice(&r).map_err(error)?;
+            let r = super::json_boundary::object(&r, "管理服務 control 回覆")?;
             if r["ok"] == true {
                 Ok(r["value"].clone())
             } else {
@@ -552,7 +552,7 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
                 return Ok(json!("服務與受保護憑證已移除"));
             }
             let result=std::fs::read(root()?.join("public").join(format!("install-{nonce}.json"))).map_err(|_|format!("安裝程序退出碼 {code}，沒有可信結果；可能是受保護目錄衝突。未將未知目錄當成本程式安裝。"))?;
-            let r: Value = serde_json::from_slice(&result).map_err(error)?;
+            let r = super::json_boundary::object(&result, "提升工作結果檔")?;
             if r["ok"] == true {
                 Ok(r["value"].clone())
             } else {
@@ -616,11 +616,11 @@ pub fn entry(manifest: &str) -> Result<(), String> {
             .take(65537)
             .read_to_end(&mut raw)
             .map_err(error)?;
+        eprintln!("MARKO_STAGE:解析 GUI 請求（UTF-8 JSON）");
         let r = if raw.len() > 65536 {
             Err("oversized GUI input".into())
         } else {
-            serde_json::from_slice(&raw)
-                .map_err(error)
+            super::json_boundary::object(&raw, "GUI -> worker stdin")
                 .and_then(|v| task(args.get(2).map(String::as_str).unwrap_or(""), v, manifest))
         };
         let reply = match r {

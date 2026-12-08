@@ -41,3 +41,31 @@ Verification:
 Not verified: actual affected Windows root cause, WinForms timer responsiveness, kernel32
 Job assignment/cleanup, provider cold-start timing, real Hyper-V cmdlet snapshots, SCM/ACL.
 No deployment, service registration, route/bridge change or user CLI request.
+
+## JSON boundary follow-up (47d61d0 Windows report)
+
+Report: first scan immediately shows `expected value at line 1 column 1`, while the
+header remains `啟動唯讀背景工作 · 0/90 秒`. A generic serde message alone does not
+identify which JSON producer failed. No actual user payload/credential was inspected.
+
+Confirmed reproduction with a BOM-enabled .NET UTF8 StreamWriter around MemoryStream:
+old BaseStream.Write('{}') + writer.Close() produces EF-BB-BF-7B-7D with AutoFlush=true,
+and 7B-7D-EF-BB-BF with AutoFlush=false. This is a real .NET stream reproduction,
+not evidence that the affected Windows process selected that exact encoding.
+Production now sets UTF-8 without BOM before spawn (Framework Console.InputEncoding,
+StandardInputEncoding where available) and sends/finishes through ONE StreamWriter.
+There is no raw BaseStream/StreamWriter mixed ownership. The Rust object decoder accepts
+one leading UTF-8 BOM, rejects trailing BOM, empty/malformed/UTF-16/non-object data, and
+reports a fixed boundary name, encoding category, byte length, error category/line/column.
+It never includes payload bytes, token, or serde's value-bearing diagnostic text.
+PowerShell system/helper output remains explicitly UTF-8; topology stdout and manager
+responses now have distinct boundary labels. GUI response parse errors are also labelled.
+
+Running -> failed now clears the header and untrusted preflight state immediately,
+disables progression, retains retry and error; successful retry goes to ready. This is
+exercised through the actual timer callback with mock controls, not only extracted
+presentation functions. Tests cover BOM/no-BOM and both AutoFlush modes, Unicode payload,
+quick worker rejection, malformed reply and successful retry; Rust checks safe errors
+without echoing a synthetic token. Prior timeout/EOF and topology mocks still pass.
+Windows PS 5.1/WinForms process startup and the exact reported JSON boundary remain
+unverified until the candidate runs there. No user log collection or CLI required.

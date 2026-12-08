@@ -75,3 +75,7 @@ GUI 不再等待 stderr EOF；stdout 在 worker 退出後仍未完成時最多�
 此修復證明舊版有無界等待及多餘的逐介面查詢，不代表已確定首台 Windows
 的卡住根因。宿主實跑 async pipe/EOF/timeout/retry 和 mock topology；
 Windows WinForms timer、Job Object、CIM 冷啟及真機根因尚未驗證。
+
+若預檢快速失敗，上方會立即改為「預檢失敗」，不保留執行中秒數。
+JSON 錯誤會指出 GUI→worker stdin、拓撲 helper stdout 或管理服務回覆等
+邊界及編碼類別，不輸出請求／回覆內容。可直接按重新檢查，不需抓 log。

@@ -76,6 +76,18 @@ $recover=Button '恢復中斷安裝' 560 432 180
 $copy=Button '複製本機代理' 280 432 240
 foreach($c in @($profile,$mode,$uplink,$forward,$wg,$allStop,$apply,$group,$member,$settings)){$c.Enabled=$false}
 function ShowError($text){$script:pollPaused=$true;$detail.ForeColor=[Drawing.Color]::Firebrick;$detail.Text=$text+"`r`n可直接在本視窗重試、重新檢查網路或切換僅代理模式。不會安裝全機斷網規則。"}
+function WriteGuiInput($writer,$payload){
+ # One writer owns encoding, payload and EOF. Never mix BaseStream with StreamWriter.
+ $writer.Write(($payload|ConvertTo-Json -Depth 20 -Compress));$writer.Close()
+}
+function TaskError($kind,$text){
+ if($kind -eq 'preflight'){
+  $network.Text='網路預檢失敗；背景工作已結束。可按重新檢查。'
+  $next.Enabled=$false;$script:preflight=$null
+  $script:lastProbe=@{state='failed';stage='preflight';running=$false}
+ }
+ ShowError $text
+}
 function BeginTask($action,$payload,$kind){
  if($script:job){return}
  $script:pollPaused=$false
@@ -87,15 +99,19 @@ function BeginTask($action,$payload,$kind){
  $p.StartInfo.StandardErrorEncoding=New-Object Text.UTF8Encoding($false)
  $contain=$null
  try {
+ # Windows PowerShell/.NET Framework derives stdin writer encoding from Console.
+ # Core also exposes StandardInputEncoding; set it when available.
+ [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
+ if($p.StartInfo.PSObject.Properties['StandardInputEncoding']){$p.StartInfo.StandardInputEncoding=New-Object Text.UTF8Encoding($false)}
  [void]$p.Start()
  # Only read-only preflight is killable. Never kill install/service operations.
  if($action -eq 'preflight'){$contain=New-Object MarkoProbeJob($p)}
  $progress=New-Object MarkoProgress;$progress.Attach($p)
  $stdout=$p.StandardOutput.ReadToEndAsync()
- $bytes=[Text.Encoding]::UTF8.GetBytes(($payload|ConvertTo-Json -Depth 20 -Compress));$p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length);$p.StandardInput.Close()
+ WriteGuiInput $p.StandardInput $payload
  $script:job=@{process=$p;stdout=$stdout;progress=$progress;kind=$kind;action=$action;contain=$contain;clock=[Diagnostics.Stopwatch]::StartNew();exitedAt=$null;limit=$(if($action -eq 'preflight'){90}else{300})}
  $cancel.Enabled=($action -eq 'preflight');$rescan.Enabled=$false;$retry.Enabled=$false
- }catch{if($contain){$contain.Dispose()};try{if(-not $p.HasExited){$p.Kill()}}catch{};$p.Dispose();ShowError ('背景工作啟動失敗：'+$_.Exception.Message);return}
+ }catch{if($contain){$contain.Dispose()};try{if(-not $p.HasExited){$p.Kill()}}catch{};$p.Dispose();TaskError $kind ('背景工作啟動失敗：'+$_.Exception.Message);return}
  $detail.ForeColor=[Drawing.Color]::FromArgb(45,55,70);$detail.Text='正在處理，請稍候…';$form.UseWaitCursor=$true
 }
 function WaitState($elapsed,$limit,$exited,$complete,$exitAge){
@@ -176,7 +192,7 @@ $timer.Add_Tick({
  try{
   $out=$j.stdout.GetAwaiter().GetResult();$err='最後階段：'+$j.progress.Stage+'；'+$j.progress.Errors
   if(-not $out){throw ('背景工作沒有回應。'+$err)}
-  $r=$out|ConvertFrom-Json;if(-not $r.ok){throw $r.error};$v=$r.value
+  try{$r=$out.TrimStart([char]0xFEFF)|ConvertFrom-Json}catch{throw 'worker -> GUI stdout：不是有效 JSON 回覆；未記錄回覆內容。'};if(-not $r.ok){throw $r.error};$v=$r.value
   $detail.ForeColor=[Drawing.Color]::FromArgb(45,55,70);$detail.Text='已完成。全系統接管不是 kill switch；停止後恢復一般網路。'
   switch($j.kind){
    'preflight'{
@@ -203,9 +219,9 @@ $timer.Add_Tick({
    'select' {RenderNodes $v;$detail.Text='節點選擇已由服務讀回確認。'}
    default {$script:dirty=$false;$script:nodes=$null;Control @{op='status'} 'status'}
   }
- }catch{ShowError $_.Exception.Message}
+ }catch{TaskError $j.kind $_.Exception.Message}
  EndTask $j
- }catch{$failure=$_.Exception.Message;if($script:job){EndTask $script:job};ShowError ('背景工作監視失敗：'+$failure)}
+ }catch{$failure=$_.Exception.Message;if($script:job){EndTask $script:job};TaskError $j.kind ('背景工作監視失敗：'+$failure)}
 })
 $cancel.Add_Click({CancelProbe})
 $rescan.Add_Click({BeginTask 'preflight' @{} 'preflight'})
