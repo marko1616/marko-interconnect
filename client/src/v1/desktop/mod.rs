@@ -5,8 +5,286 @@ mod json_boundary;
 #[cfg(any(windows, test))]
 mod probe;
 pub use contract::{
-    Credentials, Mode, PortableBrokerStage, Preferences, Request, VerifiedPreferences,
+    Credentials, MixedListenerConfig, Mode, ObservedProcess, PortableBrokerStage, Preferences,
+    ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, Request, RuntimeState,
+    VerifiedMixedListener, VerifiedPreferences,
 };
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self::Proxy
+    }
+}
+
+impl Default for MixedListenerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "127.0.0.1".into(),
+            port: 0,
+            allow_lan: false,
+            username: "interconn".into(),
+            auth_required: true,
+        }
+    }
+}
+
+impl VerifiedMixedListener {
+    pub fn validate(raw: &MixedListenerConfig, default_user: &str) -> Result<Self, &'static str> {
+        let addr_text = raw.listen_addr.trim();
+        let bind_ip: std::net::Ipv4Addr = if addr_text.is_empty() {
+            if raw.allow_lan {
+                std::net::Ipv4Addr::UNSPECIFIED
+            } else {
+                std::net::Ipv4Addr::LOCALHOST
+            }
+        } else {
+            addr_text
+                .parse()
+                .map_err(|_| "invalid mixed proxy listen IPv4 address")?
+        };
+        if !bind_ip.is_loopback() && !raw.allow_lan {
+            return Err("non-loopback listen address requires enabling LAN sharing explicitly");
+        }
+        if raw.allow_lan && !raw.auth_required {
+            return Err("LAN sharing requires proxy authentication (username and password)");
+        }
+        let user_raw = raw.username.trim();
+        let username = if user_raw.is_empty() {
+            default_user.to_owned()
+        } else {
+            user_raw.to_owned()
+        };
+        if raw.auth_required
+            && (username.is_empty()
+                || username.len() > 64
+                || !username
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b':'))
+        {
+            return Err("proxy username must be 1-64 printable ASCII characters without ':'");
+        }
+        Ok(Self {
+            bind_ip,
+            port: raw.port,
+            allow_lan: raw.allow_lan,
+            username,
+            auth_required: raw.auth_required,
+        })
+    }
+    pub fn bind_ip(&self) -> std::net::Ipv4Addr {
+        self.bind_ip
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub fn allow_lan(&self) -> bool {
+        self.allow_lan
+    }
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+    pub fn auth_required(&self) -> bool {
+        self.auth_required
+    }
+}
+
+impl Preferences {
+    pub fn tun_enabled(&self) -> bool {
+        self.tun_capture.unwrap_or(self.mode == Mode::Capture)
+    }
+    pub fn normalized(mut self, default_user: &str) -> Result<Self, &'static str> {
+        let v = VerifiedMixedListener::validate(&self.mixed, default_user)?;
+        let tun = self.tun_enabled();
+        self.tun_capture = Some(tun);
+        self.mode = if tun { Mode::Capture } else { Mode::Proxy };
+        self.mixed = MixedListenerConfig {
+            listen_addr: v.bind_ip.to_string(),
+            port: v.port,
+            allow_lan: v.allow_lan,
+            username: v.username,
+            auth_required: v.auth_required,
+        };
+        Ok(self)
+    }
+}
+
+pub fn validate_proxy_password(password: &str) -> Result<(), &'static str> {
+    if password.len() < 8
+        || password.len() > 128
+        || !password
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'\r' && b != b'\n')
+    {
+        return Err("proxy password must be 8-128 printable ASCII characters without spaces");
+    }
+    Ok(())
+}
+
+fn norm_path(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('\\');
+    stripped.to_ascii_lowercase()
+}
+
+fn path_under_root(image: &str, root: &str) -> bool {
+    let img = norm_path(image);
+    let rt = norm_path(root);
+    !rt.is_empty()
+        && img.len() > rt.len()
+        && img.starts_with(&rt)
+        && img.as_bytes().get(rt.len()) == Some(&b'\\')
+}
+
+pub fn is_owned_capture_adapter_name(name: &str) -> bool {
+    let suffix = name
+        .strip_prefix("Interconn-")
+        .or_else(|| name.strip_prefix("Marko-"));
+    suffix.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+impl RuntimeState {
+    pub fn plan_recovery(
+        state: Option<&Self>,
+        current_root: &str,
+        observe_process: impl Fn(u32) -> ObservedProcess,
+        live_adapters: &[String],
+    ) -> RecoveryPlan {
+        let preserves = "Preserves data/preferences.json, data/draft.json, and data/session.json. Never touches other directories, Windows services, unrelated WireGuard tunnels, adapters, or routes.".to_owned();
+        let Some(st) = state else {
+            return RecoveryPlan {
+                needed: false,
+                foreign_ignored: false,
+                requires_elevation: false,
+                run_id: None,
+                items: Vec::new(),
+                summary: "Instance is clean. No leftover processes, adapters, or crash markers were found for this directory.".into(),
+                preserves,
+            };
+        };
+        if norm_path(&st.root_dir) != norm_path(current_root) {
+            return RecoveryPlan {
+                needed: false,
+                foreign_ignored: true,
+                requires_elevation: false,
+                run_id: None,
+                items: Vec::new(),
+                summary: "Found a runtime-state record created in a different folder (copied package). It was ignored and no foreign processes or adapters will be touched.".into(),
+                preserves,
+            };
+        }
+        let mut items = Vec::new();
+        let mut requires_elevation = false;
+        let all_receipts = st.broker.iter().chain(st.children.iter());
+        for rec in all_receipts {
+            if !path_under_root(&rec.image, current_root) {
+                continue;
+            }
+            let obs = observe_process(rec.pid);
+            if obs.alive
+                && obs.create_time == rec.create_time
+                && norm_path(&obs.image) == norm_path(&rec.image)
+            {
+                if obs.access_denied {
+                    requires_elevation = true;
+                }
+                items.push(RecoveryItem {
+                    kind: RecoveryItemKind::TerminateOwnedProcess,
+                    role: rec.role.clone(),
+                    label: format!(
+                        "Stop leftover {} process owned by this folder (PID {})",
+                        rec.role, rec.pid
+                    ),
+                    pid: Some(rec.pid),
+                    create_time: Some(rec.create_time),
+                    image: Some(rec.image.clone()),
+                    adapter: None,
+                    requires_elevation: obs.access_denied,
+                });
+            } else {
+                items.push(RecoveryItem {
+                    kind: RecoveryItemKind::StaleExitedProcess,
+                    role: rec.role.clone(),
+                    label: format!(
+                        "Record stale exited {} entry (PID {} no longer matches this instance; will not signal)",
+                        rec.role, rec.pid
+                    ),
+                    pid: Some(rec.pid),
+                    create_time: Some(rec.create_time),
+                    image: None,
+                    adapter: None,
+                    requires_elevation: false,
+                });
+            }
+        }
+        if let Some(adapter) = &st.capture_adapter {
+            if is_owned_capture_adapter_name(adapter)
+                && live_adapters.iter().any(|a| a.eq_ignore_ascii_case(adapter))
+            {
+                requires_elevation = true;
+                items.push(RecoveryItem {
+                    kind: RecoveryItemKind::RemoveOwnedAdapter,
+                    role: "capture-adapter".into(),
+                    label: format!("Remove leftover TUN capture adapter owned by this run ({adapter})"),
+                    pid: None,
+                    create_time: None,
+                    image: None,
+                    adapter: Some(adapter.clone()),
+                    requires_elevation: true,
+                });
+            }
+        }
+        let has_live = items.iter().any(|x| {
+            matches!(
+                x.kind,
+                RecoveryItemKind::TerminateOwnedProcess | RecoveryItemKind::RemoveOwnedAdapter
+            )
+        });
+        let needed = !st.clean_exit || has_live;
+        if needed {
+            items.push(RecoveryItem {
+                kind: RecoveryItemKind::ClearRuntimeState,
+                role: "runtime-state".into(),
+                label: "Clear data/runtime-state.json unclean-exit marker".into(),
+                pid: None,
+                create_time: None,
+                image: None,
+                adapter: None,
+                requires_elevation: false,
+            });
+        }
+        let summary = if !needed {
+            "Previous session exited cleanly. No recovery needed.".into()
+        } else if has_live {
+            let live_count = items
+                .iter()
+                .filter(|x| {
+                    matches!(
+                        x.kind,
+                        RecoveryItemKind::TerminateOwnedProcess
+                            | RecoveryItemKind::RemoveOwnedAdapter
+                    )
+                })
+                .count();
+            format!(
+                "Unclean previous exit detected for this folder ({live_count} verified owned resource(s) still active). Click Recover to clean only these owned items and clear the crash marker."
+            )
+        } else {
+            "Unclean previous exit detected for this folder (no owned processes or capture adapters remain active). Click Recover to clear the stale crash marker and resume.".into()
+        };
+        RecoveryPlan {
+            needed,
+            foreign_ignored: false,
+            requires_elevation,
+            run_id: Some(st.run_id.clone()),
+            items,
+            summary,
+            preserves,
+        }
+    }
+}
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -16,17 +294,17 @@ impl Credentials {
     pub fn parse(input: &str, token: &str) -> Result<Self, String> {
         let input = input.trim();
         let mut key = token.trim().to_owned();
-        let base = if input.starts_with("marko://") {
-            let u = url::Url::parse(input).map_err(|_| "連線字串無效")?;
+        let base = if input.starts_with("interconn://") || input.starts_with("marko://") {
+            let u = url::Url::parse(input).map_err(|_| "Invalid connection string")?;
             let mut base = None;
             for (k, v) in u.query_pairs() {
                 match k.as_ref() {
                     "url" if base.is_none() => base = Some(v.into_owned()),
                     "token" if key.is_empty() => key = v.into_owned(),
-                    _ => return Err("連線字串含重複或未知欄位".into()),
+                    _ => return Err("Connection string contains duplicate or unknown fields".into()),
                 }
             }
-            base.ok_or("連線字串缺少 url")?
+            base.ok_or("Connection string is missing the url field")?
         } else {
             let lines: Vec<_> = input.split_whitespace().collect();
             if lines.len() == 2 && key.is_empty() {
@@ -51,7 +329,8 @@ impl VerifiedPreferences {
         if !candidates.contains(&raw.uplink) {
             return Err("uplink is not a current verified candidate");
         }
-        Ok(Self(raw))
+        let normalized = raw.normalized("interconn")?;
+        Ok(Self(normalized))
     }
 }
 pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
@@ -60,8 +339,8 @@ pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
     }
     let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid JSON")?;
     let object = value.as_object().ok_or("object required")?;
-    let keys: &[&str] = match value["op"].as_str() {
-        Some("configure") => &["op", "preferences"],
+    let allowed: &[&str] = match value["op"].as_str() {
+        Some("configure") => &["op", "preferences", "proxy_password"],
         Some("select") => &["op", "group", "member"],
         Some(
             "status" | "topology" | "start" | "stop_forward" | "start_wg" | "stop_wg" | "stop_all"
@@ -69,7 +348,13 @@ pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
         ) => &["op"],
         _ => return Err("unknown control operation"),
     };
-    if object.len() != keys.len() || object.keys().any(|k| !keys.contains(&k.as_str())) {
+    if object.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err("unknown control field");
+    }
+    if value["op"].as_str() == Some("configure") && !object.contains_key("preferences") {
+        return Err("missing configure preferences");
+    }
+    if value["op"].as_str() == Some("select") && object.len() != 3 {
         return Err("unknown control field");
     }
     serde_json::from_value(value).map_err(|_| "unknown or invalid control request")
@@ -100,7 +385,9 @@ mod tests {
         let p = Preferences {
             profile: "blacklist-full".into(),
             mode: Mode::Capture,
+            tun_capture: Some(true),
             uplink: "tun0".into(),
+            mixed: MixedListenerConfig::default(),
         };
         assert!(VerifiedPreferences::validate(p, &["vEthernet (Bridge)".into()]).is_err());
     }
@@ -235,7 +522,9 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
             Preferences {
                 profile: "blacklist-full".into(),
                 mode: Mode::Proxy,
-                uplink: name.clone()
+                tun_capture: Some(false),
+                uplink: name.clone(),
+                mixed: MixedListenerConfig::default(),
             },
             &candidates
         )
@@ -245,9 +534,190 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
         Preferences {
             profile: "blacklist-full".into(),
             mode: Mode::Capture,
-            uplink: "tun0".into()
+            tun_capture: Some(true),
+            uplink: "tun0".into(),
+            mixed: MixedListenerConfig::default(),
         },
         &candidates
     )
     .is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_listener_validation_legacy_compat_and_lan_opt_in() {
+    // Legacy Preferences JSON without tun_capture or mixed deserializes cleanly.
+    let old_capture: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"vEthernet (Bridge)"}"#,
+    )
+    .unwrap();
+    assert!(old_capture.tun_enabled());
+    assert_eq!(old_capture.mixed.listen_addr, "127.0.0.1");
+    assert!(!old_capture.mixed.allow_lan);
+    assert!(old_capture.mixed.auth_required);
+
+    let old_proxy: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"proxy","uplink":"vEthernet (Bridge)"}"#,
+    )
+    .unwrap();
+    assert!(!old_proxy.tun_enabled());
+
+    // Non-loopback without explicit LAN opt-in must be rejected.
+    let rejected_lan = MixedListenerConfig {
+        listen_addr: "0.0.0.0".into(),
+        port: 10808,
+        allow_lan: false,
+        username: "interconn".into(),
+        auth_required: true,
+    };
+    assert!(VerifiedMixedListener::validate(&rejected_lan, "interconn").is_err());
+
+    // LAN opt-in without auth must be rejected.
+    let unauth_lan = MixedListenerConfig {
+        listen_addr: "0.0.0.0".into(),
+        port: 10808,
+        allow_lan: true,
+        username: "interconn".into(),
+        auth_required: false,
+    };
+    assert!(VerifiedMixedListener::validate(&unauth_lan, "interconn").is_err());
+
+    // Valid LAN opt-in with auth and explicit port passes.
+    let valid_lan = MixedListenerConfig {
+        listen_addr: "0.0.0.0".into(),
+        port: 10808,
+        allow_lan: true,
+        username: "alice".into(),
+        auth_required: true,
+    };
+    let v = VerifiedMixedListener::validate(&valid_lan, "interconn").unwrap();
+    assert_eq!(v.bind_ip(), std::net::Ipv4Addr::UNSPECIFIED);
+    assert_eq!(v.port(), 10808);
+    assert!(v.allow_lan());
+    assert_eq!(v.username(), "alice");
+
+    // interconn:// and legacy marko:// connection strings both work.
+    let c = Credentials::parse(
+        "interconn://connect?url=https%3A%2F%2Fexample.invalid&token=synthetic",
+        "",
+    )
+    .unwrap();
+    assert_eq!(c.token, "synthetic");
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_plan_targets_only_owned_instance_and_ignores_foreign_copy_and_reused_pid() {
+    let dir_a = r"C:\Portable\A";
+    let dir_b = r"C:\Portable\B";
+    let state = RuntimeState {
+        schema: 1,
+        root_dir: dir_a.into(),
+        run_id: "0123456789abcdef0123456789abcdef".into(),
+        clean_exit: false,
+        broker: Some(ProcessReceipt {
+            role: "broker".into(),
+            pid: 1001,
+            create_time: 777,
+            image: r"C:\Portable\A\interconn-client.exe".into(),
+        }),
+        children: vec![
+            ProcessReceipt {
+                role: "sing-box".into(),
+                pid: 2002,
+                create_time: 888,
+                image: r"C:\Portable\A\bin\sing-box.exe".into(),
+            },
+            ProcessReceipt {
+                role: "capture".into(),
+                pid: 3003,
+                create_time: 999,
+                image: r"C:\Portable\A\bin\marko-capture.exe".into(),
+            },
+            // Tampered receipt outside root_dir must never be targeted.
+            ProcessReceipt {
+                role: "foreign".into(),
+                pid: 4004,
+                create_time: 111,
+                image: r"C:\Windows\System32\svchost.exe".into(),
+            },
+        ],
+        capture_adapter: Some("Interconn-0123456789abcdef0123456789abcdef".into()),
+    };
+
+    // 1. Another folder B must completely ignore A's state.
+    let foreign = RuntimeState::plan_recovery(
+        Some(&state),
+        dir_b,
+        |_| ObservedProcess {
+            alive: true,
+            create_time: 777,
+            image: r"C:\Portable\A\interconn-client.exe".into(),
+            access_denied: false,
+        },
+        &["Interconn-0123456789abcdef0123456789abcdef".into()],
+    );
+    assert!(!foreign.needed && foreign.foreign_ignored && foreign.items.is_empty());
+
+    // 2. Folder A: PID 1001 matches exact create_time+image; PID 2002 was reused by notepad; PID 3003 exited.
+    let plan = RuntimeState::plan_recovery(
+        Some(&state),
+        dir_a,
+        |pid| match pid {
+            1001 => ObservedProcess {
+                alive: true,
+                create_time: 777,
+                image: r"C:\Portable\A\interconn-client.exe".into(),
+                access_denied: false,
+            },
+            2002 => ObservedProcess {
+                alive: true,
+                create_time: 55555,
+                image: r"C:\Windows\notepad.exe".into(),
+                access_denied: false,
+            },
+            _ => ObservedProcess {
+                alive: false,
+                create_time: 0,
+                image: String::new(),
+                access_denied: false,
+            },
+        },
+        &[
+            "Interconn-0123456789abcdef0123456789abcdef".into(),
+            "wg0".into(),
+            "vEthernet (Bridge)".into(),
+        ],
+    );
+    assert!(plan.needed && !plan.foreign_ignored && plan.requires_elevation);
+    let killed: Vec<_> = plan
+        .items
+        .iter()
+        .filter(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess)
+        .collect();
+    assert_eq!(killed.len(), 1);
+    assert_eq!(killed[0].pid, Some(1001));
+    let adapters: Vec<_> = plan
+        .items
+        .iter()
+        .filter(|x| x.kind == RecoveryItemKind::RemoveOwnedAdapter)
+        .collect();
+    assert_eq!(adapters.len(), 1);
+    assert_eq!(
+        adapters[0].adapter.as_deref(),
+        Some("Interconn-0123456789abcdef0123456789abcdef")
+    );
+    assert!(plan
+        .items
+        .iter()
+        .any(|x| x.kind == RecoveryItemKind::ClearRuntimeState));
+
+    // 3. Repeat recovery after state is cleared is an idempotent no-op.
+    let clean = RuntimeState::plan_recovery(
+        None,
+        dir_a,
+        |_| unreachable!(),
+        &["wg0".into(), "vEthernet (Bridge)".into()],
+    );
+    assert!(!clean.needed && clean.items.is_empty());
 }

@@ -26,7 +26,7 @@ def build_desktop(root):
     compiler = os.environ.get('MARKO_BUILD_PWSH') or shutil.which('pwsh')
     if not compiler:
         raise RuntimeError('Build requires PowerShell 7 with its shipped Roslyn assemblies (MARKO_BUILD_PWSH); target does not require PowerShell')
-    output = root / 'client/target/Marko.Native.exe'
+    output = root / 'client/target/interconn-client-ui.exe'
     subprocess.run([compiler, '-NoProfile', '-File', str(root / 'client/windows-desktop/build.ps1'),
                     '-References', str(refs / 'build/.NETFramework/v4.8'), '-Output', str(output)],
                    check=True, env=dict(os.environ, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1'))

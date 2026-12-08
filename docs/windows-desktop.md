@@ -1,71 +1,53 @@
-# Marko Windows 便攜版 — 僅供監工驗收的候選
+# interconn-client (Windows x64 Portable)
 
-## 解壓與開啟
-完整解壓後雙擊 **Marko.exe**。預設就是便攜模式，不需要旗標、安裝服務、
-手填路徑／SID／本機密碼／HTTPX。以 Marko.exe 所在目錄為根，與啟動時 cwd 無關。
-元件在 `bin/`，偏好與草稿在 `data/`。不要只搬 EXE，也不要在運行中搬動目錄。
-Windows AMD64，需已安裝 .NET Framework 4.8（WinForms/WMI/DPAPI）。
+## Extract and Launch
+Extract the complete ZIP archive and double-click **interconn-client.exe**.
+Portable mode is the default: no CLI flags, Windows service installation, manual paths, SIDs, or local secrets are required.
+The application roots itself at the directory containing `interconn-client.exe`, independent of the current working directory.
+Components live in `bin/`; preferences, drafts, encrypted session data, and runtime recovery state live in `data/`.
+Do not move `interconn-client.exe` without `bin/`, and do not move the folder while it is running.
+Requires Windows AMD64 with .NET Framework 4.8 installed (WinForms/WMI/DPAPI).
 
-開窗是編譯期生成的 WinForms 程式，沒有啟動時 PowerShell `-Command`、Add-Type
-或下載編譯器。舊 Defender 事件仍未定性；不是誤報保證，不修改安全產品設定。
-明確選用服務安裝，以及 capture 路由修改的既有固定腳本仍會用系統 PowerShell 5.1；
-不宣稱整個產品完全沒有腳本。首次視窗、庫存預檢、身份及 DPAPI 查詢不走這些腳本。
+The window is a build-time compiled WinForms executable (`bin/interconn-client-ui.exe`); no runtime PowerShell `-Command`, `Add-Type`, or downloaded compiler is used to launch the GUI, run native inventory preflight, or perform identity/DPAPI queries.
+Opt-in Windows Service installation and TUN capture route scripts still invoke fixed Windows PowerShell 5.1 scripts.
 
-## 預檢與出口選擇
-先檢查元件雜湊與原生網卡快照，再輸入共享設備憑證。只貼 HTTPS API + Token，
-或原有連線字串；Forward/WG 共用一份憑證。唯一自動確認且有同族地址+預設路由的
-出口自選；多個可用或只有待手動確認者，列出名稱、地址族／預設路由及確認狀態，請單選。
-選擇／取消本身不改網路。不可用項在同窗說明原因，tun0 不因有預設路由而獲准。
+## Preflight and Uplink Selection
+Startup verifies embedded component hashes and runs a read-only native adapter/address/route snapshot before accepting server credentials.
+Paste an `interconn://` (or legacy `marko://`) connection string, or an HTTPS API base URL and device token (shared by Forward and WireGuard).
+An uplink is auto-selected only when it is the single automatically verified candidate with usable address and default route; otherwise choose one uplink explicitly.
+Selecting an uplink does not modify network settings until you start or apply.
 
-關聯使用 MSFT_NetAdapter GUID、ComponentID 與 LowerLayerInterfaceIndices，
-不使用 MAC 唯一性、顯示名或預設路由猜身份。支援有可證實下層物理堆疊的
-vms_mp / ms_bridge。已連線且 L3 可用的已知主機 vNIC，缺圖／缺成員時可手動選，
-明示尚未確認實體關聯；已知循環／隧道／未知虛擬類型仍不進候選。沒有聲稱使用者的
-22/12/6 真機圖已讀取或通過。本次沒有訪問 VM/RDP/截圖。
+Adapter association uses `MSFT_NetAdapter` GUID, `ComponentID`, and `LowerLayerInterfaceIndices` (never MAC-only or display-name guessing).
+External Windows adapter display names are shown verbatim and are never rewritten.
+Known connected host vNICs (such as `vEthernet (Bridge)`) with usable IPv4/IPv6 default routes may be manually selected when lower stack members are not reported; pre-start connectivity probing is still required.
+IPv4 and IPv6 socket binding (`IP_UNICAST_IF` network byte order, `IPV6_UNICAST_IF` host byte order) are checked independently per address family.
 
-普通預檢上限90秒，原生庫存子程序30秒，退出後 stdout EOF 最多再等2秒。
-可取消／重試。快速失敗會清除上方「執行中」標籤。權限不足可選唯讀提升查詢；
-提升查詢是單次工作，未安裝服務、不改路由，返回後退出。診斷不匯出 token／原配置。
+## Mixed HTTP/SOCKS5 Listener and TUN Capture
+HTTP/SOCKS5 mixed proxying and TUN system capture are configured independently:
+- **HTTP / SOCKS5 Mixed Listener** runs whenever Forward is running, regardless of whether TUN capture is enabled or disabled.
+  - Configurable **Listen IP** (default `127.0.0.1` loopback), **Port** (`0` = auto-assign, or `1-65535`), **Username** (default `interconn`; legacy saved sessions preserve `marko`), and **Password** (auto-generated when left blank on setup; kept when left blank on update; never written to logs or `preferences.json`).
+  - **Allow LAN sharing (non-loopback)** is off by default and requires explicit opt-in plus proxy authentication.
+  - Click **Copy Proxy URL** to copy active `socks5://` and `http://` URLs to the clipboard.
+- **Enable TUN System Capture (requires UAC)** is an independent opt-in layer:
+  - When **OFF**: apps must configure a proxy pointing at the HTTP/SOCKS5 mixed listener.
+  - When **ON**: system traffic is captured through an instance-owned Wintun adapter (`Interconn-<nonce>`) while the HTTP/SOCKS5 mixed listener remains active simultaneously.
 
-選定後會使用綁定所選出口的 sing-box 對 bootstrap DoH 發起實際連線測試；
-IPv4 與 IPv6 各自獨立驗證 socket 綁定（`IP_UNICAST_IF` 網路位元組序、`IPV6_UNICAST_IF` 主機位元組序），
-任一地址族失敗時僅停用該地址族，不會假報可用，接管模式也只安裝已確認地址族的路由。
-套用前測試失敗不會停止舊工作或修改路由；接管啟動後會再驗證一次，失敗則回收本次捕獲介面並恢復路由。
-畫面日誌會直接列出檢查項目、逐地址族結果、影響與下一步。
+The status header displays actual live runtime state for Mixed HTTP/SOCKS5 (running/stopped, bind address:port, Auth, LAN), TUN Capture, and WireGuard.
+There is no kill switch; stopping restores normal routing.
 
-## 日常便攜使用
-預設僅本機代理；明確選「全系統接管」才改本次持有的 Wintun 路由。
-設備配置 WG 或選用接管時會要求臨時 UAC；是同一使用者的提升子程序，不是 LocalSystem。
-目前不同帳戶代輸管理員的 over-the-shoulder 提升不支持：不保存該帳戶憑證、
-不啟動網路工作，明確報錯。已提升一次的本視窗後續控制不重複提升。
+## Crash Recovery and Safe Restart
+While running, the unprivileged GUI records this folder's owned broker/child PIDs, process creation times, executable paths, and exact owned capture adapter name in `data/runtime-state.json`, and clears it on clean exit.
+- If the GUI, broker, core, or capture process crashes or is killed, the next startup detects the unclean exit automatically (without depending on any dead control pipe) and highlights **Recover**.
+- Clicking **Recover** shows the exact verified owned items to clean, what will be preserved (`data/preferences.json`, `data/draft.json`, `data/session.json`), and whether the instance is ready to start/retry.
+- Recovery verifies `root_dir`, process PID + creation time + executable path under this folder, and exact owned capture adapter name before signaling anything. Another portable folder copy, Windows services, and unrelated WireGuard tunnels, adapters, or routes are never modified.
+- Repeating **Recover** on a clean folder is a safe no-op.
 
-本視窗擁有獨立 Forward/WG 子程序與隨機本地管道；驗證對端 PID 後才送憑證。
-停止 Forward 保留自己的 WG；停止 WG／全部停止先停止依賴 WG 的 Forward。
-關閉視窗會等待停止自己的核心及恢復本次路由，**不**讓它常駐。
-異常退出時控制程序監視 GUI 程序句柄並清理。整個控制程序或系統被強殺／斷電的
-孤兒路由不自動刪除；不能證明所有權就保留並報衝突，不按歷史鍵清理別人的路由。
-沒有 kill switch，停止後恢復普通網路；不保證核心退出時全機斷網。
+## Portability and Legacy `data/` Compatibility
+- Existing `data/draft.json`, `data/preferences.json`, and `data/session.json` created by previous portable builds remain compatible: old `mode: "capture" | "proxy"` maps to the TUN capture toggle with default loopback mixed listener settings, and legacy saved sessions preserve their existing proxy credentials.
+- `data/session.json` is encrypted with `CurrentUser` DPAPI and checked against local `MachineGuid`; copying to another machine or Windows user preserves preferences and prompts only for device credentials and uplink selection.
+- **Clear Credentials** stops this portable instance and removes only this folder's `data/session.json`; preferences remain intact and Windows services are untouched.
+- **Service Mode (Opt-In)** remains explicitly opt-in and isolated from portable folders.
 
-憑證變更先驗證候選；啟動失敗嘗試恢復舊偏好與原本在跑的兩個子程序，恢復失敗會
-明說，不假報成功。更換出口會短暫停本實例兩條資料鏈；切 profile 只重啟正向。
-成功換核可能中斷既有 TCP/UDP。接管模式仍沒有熱刷新／物理出口熱切換。
-
-## 搬移、複製與舊安裝
-- `data/draft.json` / `preferences.json`：可拷貝 API 位址、規則、模式偏好；不保存
-  token、連線字串或機器網卡選擇。草稿拒絕含 query/userinfo/fragment 的 URL。
-- `data/session.json`：CurrentUser DPAPI 密文，內含本機憑證與網卡 GUID。
-  **不是跨機可用憑證**，並只讀核對本機 MachineGuid（不寫登錄檔）。新機／新使用者解不開時保留偏好，只要求該設備憑證及出口重選。
-  不默認明文保存 token／WG 私鑰；核心配置只走子程序 stdin。
-- 同機同使用者整包移動可重新定位依賴；GUID 仍須重新觀測匹配。另一份目錄有獨立
-  草稿與 runtime.lock，但複製來的同一 WG 身份不應兩機同時使用：新機請用獨立測試設備。
-- 舊 ProgramData/SCM 安裝不會被預設便攜模式讀取、接管、停止或刪除。若其 WG／TUN
-  已在運行，便攜版拒絕同名介面／接管衝突，不當成自己的資源。設備要求 WG 而同名介面已存在時，本包啟動會失敗；不會偷偷接管舊隧道。
-- 「清除本包憑證」先停本實例，僅刪本目錄 session.json；偏好保留。
-- 若確需常駐，啟動後明確勾選「常駐服務模式」。該模式另行 UAC，將驗證過的依賴
-  複製到受保護 ProgramData；LocalSystem 不從普通可寫便攜目錄載入依賴。
-  舊服務遷移仍須明確勾選接管，沒有自動刪除／升級。服務模式關閉 GUI 不停服務。
-
-## 證據邊界
-候選在宿主測共享模型、真實回環 TLS/sing-box 與交叉鏈接；Windows GUI、WMI 圖、
-DPAPI 搬移／UAC／管道 ACL、實際路由恢復、Defender 及既有服務共存仍須監工實測。
-沒有要求使用者再測，沒有操作 VM 或現網。模型通過不是 Windows 已通過。
+## Verification Scope
+Host-side automated suites verify shared Rust/Go/C# models, crash/recovery ownership planning, mixed listener auth/LAN rules, legacy `data/` compatibility, pipe policy/lifecycle, and Windows AMD64 PE cross-linking.
+Real Windows runtime behaviors (WinForms UI, NPFS/UAC/MIC, WMI adapter stack, DPAPI, Wintun/route teardown, and Authenticode signing) are not executed in the Linux build container.

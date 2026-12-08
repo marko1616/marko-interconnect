@@ -75,7 +75,14 @@ impl Source {
             .into_reader()
             .take(LIMIT + 1)
             .read_to_end(&mut body)
-            .map_err(|_| "response read failed")?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::TimedOut => "API response read timed out",
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => "API response connection interrupted before EOF",
+                _ => "API response read failed",
+            })?;
         if body.len() as u64 > LIMIT {
             return Err("response too large");
         }

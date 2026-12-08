@@ -7,7 +7,7 @@ namespace MarkoDesktop {
 static class NativeSystem {
  public static string Run(Dictionary<string,object> p){
   switch(Json.Text(p,"op")){
-   case "machine":using(var k=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography",false)){string id=Convert.ToString(k==null?null:k.GetValue("MachineGuid"));Guid g;if(!Guid.TryParse(id,out g)||g==Guid.Empty)throw new InvalidOperationException("無法讀取本機身份；未保存可重用憑證");return g.ToString("D");}
+   case "machine":using(var k=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography",false)){string id=Convert.ToString(k==null?null:k.GetValue("MachineGuid"));Guid g;if(!Guid.TryParse(id,out g)||g==Guid.Empty)throw new InvalidOperationException("Unable to read local machine identity; no reusable credential was saved");return g.ToString("D");}
    case "root":return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"MarkoDesktop");
    case "protect-user":return Convert.ToBase64String(ProtectedData.Protect(Convert.FromBase64String(Json.Text(p,"data")),null,DataProtectionScope.CurrentUser));
    case "unprotect-user":return Convert.ToBase64String(ProtectedData.Unprotect(Convert.FromBase64String(Json.Text(p,"data")),null,DataProtectionScope.CurrentUser));

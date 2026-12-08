@@ -89,26 +89,26 @@ func ApplySocketChecks(candidates []Candidate, rejected []Rejection, confirm fun
 		if c.IPv4 || c.IPv6 {
 			if err4 != nil {
 				warnings = append(warnings, fmt.Sprintf(
-					"%s (ifIndex %d) IPv4 socket 綁定失敗（%v）；影響：此出口僅啟用 IPv6，不會綁定或接管 IPv4 流量。",
+					"%s (ifIndex %d) IPv4 socket bind failed (%v); impact: this uplink enables IPv6 only and will not bind or capture IPv4 traffic.",
 					c.Name, c.Index, err4,
 				))
 			}
 			if err6 != nil {
 				warnings = append(warnings, fmt.Sprintf(
-					"%s (ifIndex %d) IPv6 socket 綁定失敗（%v）；影響：此出口僅啟用 IPv4，不會綁定或接管 IPv6 流量。",
+					"%s (ifIndex %d) IPv6 socket bind failed (%v); impact: this uplink enables IPv4 only and will not bind or capture IPv6 traffic.",
 					c.Name, c.Index, err6,
 				))
 			}
 			good = append(good, c)
 		} else {
-			reason := "socket 綁定失敗"
+			reason := "socket bind failed"
 			switch {
 			case err4 != nil && err6 != nil:
-				reason = fmt.Sprintf("IPv4 與 IPv6 socket 綁定均失敗（IPv4: %v；IPv6: %v）", err4, err6)
+				reason = fmt.Sprintf("both IPv4 and IPv6 socket binds failed (IPv4: %v; IPv6: %v)", err4, err6)
 			case err4 != nil:
-				reason = fmt.Sprintf("IPv4 socket 綁定失敗（%v）", err4)
+				reason = fmt.Sprintf("IPv4 socket bind failed (%v)", err4)
 			case err6 != nil:
-				reason = fmt.Sprintf("IPv6 socket 綁定失敗（%v）", err6)
+				reason = fmt.Sprintf("IPv6 socket bind failed (%v)", err6)
 			}
 			outRejected = append(outRejected, Rejection{Name: c.Name, Index: c.Index, Reason: reason})
 		}

@@ -78,7 +78,7 @@ func TestApplySocketChecksPerFamilyDecisions(t *testing.T) {
 	if len(good) != 1 || !good[0].IPv4 || good[0].IPv6 || good[0].IPv6Error == "" || len(rej) != 0 || len(warn) != 1 {
 		t.Fatalf("v4-only fallback failed: %+v %+v %+v", good, rej, warn)
 	}
-	if !strings.Contains(warn[0], "僅啟用 IPv4") {
+	if !strings.Contains(warn[0], "enables IPv4 only") {
 		t.Fatalf("warning missing concrete impact: %q", warn[0])
 	}
 

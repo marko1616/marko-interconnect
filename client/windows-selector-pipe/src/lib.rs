@@ -37,9 +37,19 @@ pub fn operator_pipe_sddl(sid: &str) -> Result<String, &'static str> {
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub alive: bool,
+    pub create_time: u64,
+    pub image: String,
+    pub access_denied: bool,
+}
+
 #[cfg(windows)]
 mod native {
-    use super::{operator_pipe_sddl, valid_operator_sid, PipeOpError, OPERATOR_PIPE_ACCESS};
+    use super::{
+        operator_pipe_sddl, valid_operator_sid, PipeOpError, ProcessIdentity, OPERATOR_PIPE_ACCESS,
+    };
     use std::{
         ffi::c_void,
         io,
@@ -295,7 +305,7 @@ mod native {
                 detail: e.into(),
             })?;
             let name = format!(
-                r"\\.\pipe\MarkoPortable-{}-{}",
+                r"\\.\pipe\InterconnPortable-{}-{}",
                 nonce,
                 if selector { "selector" } else { "control" }
             );
@@ -494,7 +504,7 @@ mod native {
         }
         exchange_named(
             &format!(
-                r"\\.\pipe\MarkoPortable-{}-{}",
+                r"\\.\pipe\InterconnPortable-{}-{}",
                 nonce,
                 if selector { "selector" } else { "control" }
             ),
@@ -502,9 +512,139 @@ mod native {
             || Ok(pid),
         )
     }
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn GetProcessTimes(
+            process: Handle,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+    }
+    fn norm_win_path(p: &str) -> String {
+        let t = p.trim().replace('/', "\\");
+        t.strip_prefix(r"\\?\")
+            .unwrap_or(&t)
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    fn query_handle_identity(h: Handle) -> Option<(u64, String)> {
+        let mut create = FileTime { low: 0, high: 0 };
+        let mut exit = FileTime { low: 0, high: 0 };
+        let mut kernel = FileTime { low: 0, high: 0 };
+        let mut user = FileTime { low: 0, high: 0 };
+        if unsafe { GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let ct = ((create.high as u64) << 32) | (create.low as u64);
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let image = String::from_utf16_lossy(&buf[..len as usize]);
+        Some((ct, image))
+    }
+    pub fn inspect_process(pid: u32) -> ProcessIdentity {
+        if pid == 0 {
+            return ProcessIdentity {
+                alive: false,
+                create_time: 0,
+                image: String::new(),
+                access_denied: false,
+            };
+        }
+        // PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+        let h = unsafe { OpenProcess(0x0010_1000, 0, pid) };
+        if h.is_null() {
+            let denied = io::Error::last_os_error().raw_os_error() == Some(5);
+            return ProcessIdentity {
+                alive: denied,
+                create_time: 0,
+                image: String::new(),
+                access_denied: denied,
+            };
+        }
+        let alive = unsafe { WaitForSingleObject(h, 0) == 258 };
+        let (create_time, image) = if alive {
+            query_handle_identity(h).unwrap_or((0, String::new()))
+        } else {
+            (0, String::new())
+        };
+        unsafe { CloseHandle(h) };
+        // Also check whether we have PROCESS_TERMINATE right without signaling.
+        let can_term = if alive {
+            let th = unsafe { OpenProcess(0x0000_0001, 0, pid) };
+            if !th.is_null() {
+                unsafe { CloseHandle(th) };
+                true
+            } else {
+                io::Error::last_os_error().raw_os_error() != Some(5)
+            }
+        } else {
+            true
+        };
+        ProcessIdentity {
+            alive,
+            create_time,
+            image,
+            access_denied: alive && !can_term,
+        }
+    }
+    pub fn terminate_verified_process(
+        pid: u32,
+        expected_create_time: u64,
+        expected_image: &str,
+    ) -> io::Result<bool> {
+        if pid == 0 || expected_create_time == 0 || expected_image.is_empty() {
+            return Ok(false);
+        }
+        // Open once with QUERY_LIMITED | TERMINATE | SYNCHRONIZE to prevent PID reuse TOCTOU.
+        let h = unsafe { OpenProcess(0x0010_1001, 0, pid) };
+        if h.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(87) {
+                return Ok(false); // already exited
+            }
+            return Err(err);
+        }
+        let result = (|| {
+            if unsafe { WaitForSingleObject(h, 0) } != 258 {
+                return Ok(false); // already exited
+            }
+            let Some((ct, image)) = query_handle_identity(h) else {
+                return Err(io::Error::last_os_error());
+            };
+            if ct != expected_create_time || norm_win_path(&image) != norm_win_path(expected_image)
+            {
+                return Ok(false); // PID reused by unrelated process; never terminate
+            }
+            if unsafe { TerminateProcess(h, 1) } == 0 {
+                let err = io::Error::last_os_error();
+                if unsafe { WaitForSingleObject(h, 0) } != 258 {
+                    return Ok(true);
+                }
+                return Err(err);
+            }
+            let _ = unsafe { WaitForSingleObject(h, 5000) };
+            Ok(true)
+        })();
+        unsafe { CloseHandle(h) };
+        result
     }
     pub struct ProcessWatch(Handle);
     impl ProcessWatch {
@@ -713,7 +853,7 @@ mod native {
             MessageBoxW(
                 null_mut(),
                 text.as_ptr(),
-                wide("Marko — Forward Proxy").as_ptr(),
+                wide("interconn-client").as_ptr(),
                 if choose { 0x23 } else { 0 },
             )
         }
@@ -722,8 +862,9 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     create_private_file, dialog, elevate, exchange, exchange_manager, exchange_portable,
-    exchange_wg, installation_active, service_error, system_directory, takeover_active,
-    InstallationGuard, Pipe, ProcessWatch, TakeoverGuard,
+    exchange_wg, inspect_process, installation_active, service_error, system_directory,
+    takeover_active, terminate_verified_process, InstallationGuard, Pipe, ProcessWatch,
+    TakeoverGuard,
 };
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,

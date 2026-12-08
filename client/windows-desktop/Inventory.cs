@@ -12,7 +12,7 @@ static class Inventory {
  static uint Num(ManagementBaseObject o,string n){return Convert.ToUInt32(Val(o,n)??0);}
  static bool Bool(ManagementBaseObject o,string n){return Val(o,n) is bool&&(bool)Val(o,n);}
  static List<ManagementObject> Query(string ns,string query){
-  Console.Error.WriteLine("MARKO_STAGE:原生 WMI 唯讀查詢 "+query.Split(' ').Last());
+  Console.Error.WriteLine("MARKO_STAGE:Native read-only WMI query "+query.Split(' ').Last());
   var opts=new EnumerationOptions{ReturnImmediately=false,Rewindable=false,Timeout=TimeSpan.FromSeconds(10)};
   using(var search=new ManagementObjectSearcher(new ManagementScope(ns),new ObjectQuery(query),opts))
   using(var result=search.Get())return result.Cast<ManagementObject>().ToList();
@@ -31,7 +31,7 @@ static class Inventory {
     if(!a.Physical)associations.Add(Json.Map("reason",proof.Reason,"host_indices",new[]{a.Index},"physical_indices",proof.Members));
    }
    bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
-   var stale=model.Where(a=>a.Name.StartsWith("Marko-",StringComparison.OrdinalIgnoreCase)||a.Name=="MarkoV1ForwardTun").Select(a=>a.Name).ToArray();
+   var stale=model.Where(a=>a.Name.StartsWith("Interconn-",StringComparison.OrdinalIgnoreCase)||a.Name.StartsWith("Marko-",StringComparison.OrdinalIgnoreCase)||a.Name=="MarkoV1ForwardTun").Select(a=>a.Name).ToArray();
    var collision=addresses.Where(a=>Text(a,"IPAddress").StartsWith("172.31.255.")||Text(a,"IPAddress").StartsWith("fd7a:6d61:726b:ffff:",StringComparison.OrdinalIgnoreCase)).Select(a=>Text(a,"InterfaceAlias")).Distinct().ToArray();
    return Json.Map("adapters",rows,"stale",stale,"collision",collision,"warnings",new string[0],"probe",Json.Map("elevated",elevated,"hyperv","native-interface-stack","external_switches",null,"management_adapters",model.Count(a=>String.Equals(a.Component,"vms_mp",StringComparison.OrdinalIgnoreCase)),"associations",associations));
   }finally{foreach(var a in adapters.Concat(addresses).Concat(routes))a.Dispose();}

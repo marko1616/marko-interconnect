@@ -255,6 +255,17 @@ pub(super) fn wg_process_owned(
     ready: impl FnOnce() -> Result<(), &'static str>,
     status_service: bool,
 ) -> Result<(), &'static str> {
+    wg_process_owned_with_pid(exe, config, binding, stop, ready, status_service, |_| {})
+}
+pub(super) fn wg_process_owned_with_pid(
+    exe: &Path,
+    config: &serde_json::Value,
+    binding: Option<super::egress::Binding>,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+    status_service: bool,
+    on_pid: impl FnOnce(u32),
+) -> Result<(), &'static str> {
     let spawn = |action| -> Result<forward::Running, &'static str> {
         use std::os::windows::process::CommandExt;
         let mut child = forward::Running(
@@ -289,6 +300,7 @@ pub(super) fn wg_process_owned(
         thread::sleep(Duration::from_millis(40));
     }
     let mut child = spawn("run")?;
+    on_pid(child.0.id());
     thread::sleep(Duration::from_secs(1));
     if child
         .0

@@ -80,9 +80,9 @@ impl UplinkFamilies {
     pub(super) fn label(self) -> &'static str {
         match (self.ipv4, self.ipv6) {
             (true, true) => "IPv4 + IPv6",
-            (true, false) => "僅 IPv4",
-            (false, true) => "僅 IPv6",
-            (false, false) => "無",
+            (true, false) => "IPv4 only",
+            (false, true) => "IPv6 only",
+            (false, false) => "none",
         }
     }
 }
@@ -105,13 +105,13 @@ pub(super) fn check_wg_families(
         {
             Some("ipv6_only") if !families.ipv6() => {
                 return Err(format!(
-                    "WireGuard 端點要求僅使用 IPv6（ipv6_only），但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：恢復該出口的 IPv6 綁定／路由，或改選具備 IPv6 的出口。",
+                    "WireGuard endpoint requires IPv6 only (ipv6_only), but uplink '{name}' currently confirms only {} usable. Impact: WG was not started. Next step: restore IPv6 routing/binding on this uplink or select an uplink with IPv6.",
                     families.label()
                 ));
             }
             Some("ipv4_only") if !families.ipv4() => {
                 return Err(format!(
-                    "WireGuard 端點要求僅使用 IPv4（ipv4_only），但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：恢復該出口的 IPv4 綁定／路由，或改選具備 IPv4 的出口。",
+                    "WireGuard endpoint requires IPv4 only (ipv4_only), but uplink '{name}' currently confirms only {} usable. Impact: WG was not started. Next step: restore IPv4 routing/binding on this uplink or select an uplink with IPv4.",
                     families.label()
                 ));
             }
@@ -127,7 +127,7 @@ pub(super) fn check_wg_families(
                     if !families.supports(addr) {
                         let need = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
                         return Err(format!(
-                            "WireGuard 節點位址 {addr} 需要 {need}，但出口「{name}」目前僅確認 {} 可用。影響：未啟動 WG。下一步：確認該出口的 {need} 連線或改選其他出口。",
+                            "WireGuard peer address {addr} requires {need}, but uplink '{name}' currently confirms only {} usable. Impact: WG was not started. Next step: verify {need} connectivity on this uplink or choose another uplink.",
                             families.label()
                         ));
                     }

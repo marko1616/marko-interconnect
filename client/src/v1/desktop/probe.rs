@@ -75,7 +75,7 @@ pub(super) fn collect(mut child: Child, budget: Duration) -> Result<Output, Stri
             thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Err("唯讀預檢逾時或子工作保留輸出管道；未確認拓撲，請在視窗重新檢查".into());
+            return Err("Read-only preflight timed out or child held its output pipe open; topology was not confirmed. Click Rescan to retry.".into());
         }
         thread::sleep(Duration::from_millis(20));
     }

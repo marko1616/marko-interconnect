@@ -323,34 +323,77 @@ fn relay_cancellable(
         down.map(|_| ())
     })
 }
-pub(super) struct IngressAuth([u8; 48]);
+pub(super) struct IngressAuth {
+    username: Vec<u8>,
+    password: Vec<u8>,
+}
 impl IngressAuth {
-    #[cfg(windows)]
+    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                == 0
+    }
+    #[cfg(any(windows, test))]
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let token = bytes
             .strip_suffix(b"\r\n")
             .or_else(|| bytes.strip_suffix(b"\n"))
             .unwrap_or(bytes);
-        if !token
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        if token.len() != 48
+            || !token
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
         {
             return Err("expected a private 48-hex-character ingress password file");
         }
-        Ok(Self(
-            token
-                .try_into()
-                .map_err(|_| "invalid ingress password length")?,
-        ))
+        Ok(Self {
+            username: b"marko".to_vec(),
+            password: token.to_vec(),
+        })
     }
-    fn verify(&self, input: &[u8]) -> bool {
-        input.len() == self.0.len()
-            && self
-                .0
+    #[cfg(any(windows, test))]
+    pub(super) fn custom(username: &str, password: &[u8]) -> Result<Self, &'static str> {
+        let pass = password
+            .strip_suffix(b"\r\n")
+            .or_else(|| password.strip_suffix(b"\n"))
+            .unwrap_or(password);
+        if username.is_empty()
+            || username.len() > 64
+            || !username
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b':')
+        {
+            return Err("invalid ingress username");
+        }
+        if pass.len() < 8
+            || pass.len() > 128
+            || !pass
                 .iter()
-                .zip(input)
-                .fold(0, |acc, (a, b)| acc | (a ^ b))
-                == 0
+                .all(|b| b.is_ascii_graphic() && *b != b'\r' && *b != b'\n')
+        {
+            return Err("invalid ingress password");
+        }
+        Ok(Self {
+            username: username.as_bytes().to_vec(),
+            password: pass.to_vec(),
+        })
+    }
+    pub(super) fn username_str(&self) -> Result<&str, &'static str> {
+        std::str::from_utf8(&self.username).map_err(|_| "invalid ingress username")
+    }
+    pub(super) fn password_str(&self) -> Result<&str, &'static str> {
+        std::str::from_utf8(&self.password).map_err(|_| "invalid ingress password")
+    }
+    fn verify_pair(&self, user: &[u8], pass: &[u8]) -> bool {
+        Self::ct_eq(&self.username, user) && Self::ct_eq(&self.password, pass)
+    }
+    fn verify_basic(&self, bytes: &[u8]) -> bool {
+        let Some(pos) = bytes.iter().position(|b| *b == b':') else {
+            return false;
+        };
+        self.verify_pair(&bytes[..pos], &bytes[pos + 1..])
     }
 }
 
@@ -410,13 +453,9 @@ fn http_connect_cancel(
             .and_then(|v| v.split_once(' '))
             .filter(|(s, _)| s.eq_ignore_ascii_case("basic"))
             .and_then(|(_, v)| STANDARD.decode(v).ok())
-            .is_some_and(|bytes| {
-                bytes
-                    .strip_prefix(b"marko:")
-                    .is_some_and(|p| auth.verify(p))
-            });
+            .is_some_and(|bytes| auth.verify_basic(&bytes));
         if !accepted {
-            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Marko\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"interconn-client\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
@@ -525,7 +564,7 @@ pub(super) fn handle_with_dns_cancel(
         let [n] = read_n(&mut stream)?;
         let mut password = vec![0; n as usize];
         stream.read_exact(&mut password)?;
-        let accepted = version == 1 && user == b"marko" && auth.verify(&password);
+        let accepted = version == 1 && auth.verify_pair(&user, &password);
         stream.write_all(&[1, u8::from(!accepted)])?;
         if !accepted {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -695,12 +734,44 @@ pub(super) fn supervise_bound(
     exe: &Path,
     listen: NonZeroU16,
     auth: Option<IngressAuth>,
+    pipe: Option<SelectorPipe>,
+    capture_exe: Option<&Path>,
+    refresh: Option<(super::Source, String, String)>,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+    binding: Option<super::egress::Binding>,
+) -> Result<(), &'static str> {
+    supervise_bound_with_options(
+        pair,
+        exe,
+        Ipv4Addr::LOCALHOST,
+        listen,
+        auth,
+        pipe,
+        capture_exe,
+        refresh,
+        stop,
+        ready,
+        binding,
+        |_, _, _| {},
+    )
+}
+
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn supervise_bound_with_options(
+    pair: Pair,
+    exe: &Path,
+    bind_ip: Ipv4Addr,
+    listen: NonZeroU16,
+    auth: Option<IngressAuth>,
     mut pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
     refresh: Option<(super::Source, String, String)>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
     binding: Option<super::egress::Binding>,
+    on_runtime: impl Fn(Option<u32>, Option<u32>, Option<String>),
 ) -> Result<(), &'static str> {
     #[cfg(not(windows))]
     let _ = &mut pipe;
@@ -712,8 +783,23 @@ pub(super) fn supervise_bound(
     }
     let _shutdown = StopOnExit(Arc::clone(&stop));
     let error = |_| "forward runtime failed";
-    let ingress = TcpListener::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+    let ingress = TcpListener::bind((bind_ip, listen.get())).map_err(error)?;
     ingress.set_nonblocking(true).map_err(error)?;
+    // If TUN capture is enabled while mixed listener binds a specific non-loopback LAN IP,
+    // also open an internal loopback bridge listener so capture always connects over 127.0.0.1.
+    let capture_bridge = if capture_exe.is_some() && !bind_ip.is_loopback() && !bind_ip.is_unspecified()
+    {
+        let b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
+        b.set_nonblocking(true).map_err(error)?;
+        Some(b)
+    } else {
+        None
+    };
+    let capture_port = capture_bridge
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or_else(|| listen.get());
     let managed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
     managed.set_nonblocking(true).map_err(error)?;
     #[cfg(windows)]
@@ -726,15 +812,18 @@ pub(super) fn supervise_bound(
         b.check(&pair.policy().private_prefixes())?;
     }
     let (mut core, mut addr, dial) = start_core(&pair, exe)?;
+    on_runtime(Some(core.0.id()), None, None);
     let mut capture = if let Some(exe) = capture_exe {
-        let password = auth
-            .as_ref()
-            .ok_or("capture requires authenticated ingress")?;
+        let (cap_user, cap_pass) = match auth.as_ref() {
+            Some(a) => (a.username_str()?, a.password_str()?),
+            None => ("", ""),
+        };
         let start = || {
             super::capture::Capture::start_bound(
                 exe,
-                listen.get(),
-                std::str::from_utf8(&password.0).map_err(|_| "invalid capture password")?,
+                capture_port,
+                cap_user,
+                cap_pass,
                 pair.policy().private_prefixes(),
                 binding.as_ref().map(|b| b.name()).unwrap_or(""),
             )
@@ -747,9 +836,9 @@ pub(super) fn supervise_bound(
                         &dial,
                         addr,
                         if post {
-                            "捕獲啟動後探測"
+                            "Post-capture probe"
                         } else {
-                            "捕獲啟動前探測"
+                            "Pre-capture probe"
                         },
                     )
                 },
@@ -760,13 +849,20 @@ pub(super) fn supervise_bound(
         })
     } else {
         if pair.egress_name().is_some() {
-            super::path_probe::verify(&pair, &dial, addr, "僅代理啟動探測")
-                .map_err(|_| "所選出口實際資料探測失敗")?;
+            super::path_probe::verify(&pair, &dial, addr, "Mixed proxy startup probe")
+                .map_err(|_| "Selected uplink data-path probe failed")?;
         }
         None
     };
+    on_runtime(
+        Some(core.0.id()),
+        capture.as_ref().map(super::capture::Capture::pid),
+        capture
+            .as_ref()
+            .and_then(|c| c.adapter_name().map(str::to_owned)),
+    );
     ready()?;
-    eprintln!("v1 mixed TCP/UDP and managed UDP DNS ready on loopback");
+    eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let refresh_egress = pair.egress_name().map(str::to_owned);
     let refresh_families = pair.egress_families();
     let mut identity = pair.dial_identity();
@@ -818,7 +914,7 @@ pub(super) fn supervise_bound(
                         continue;
                     };
                     if pair.egress_name().is_some()
-                        && super::path_probe::verify(&pair, &staged.2, staged.1, "刷新候選／未切換")
+                        && super::path_probe::verify(&pair, &staged.2, staged.1, "Refresh candidate (not switched)")
                             .is_err()
                     {
                         continue;
@@ -853,6 +949,13 @@ pub(super) fn supervise_bound(
                         identity = candidate_identity;
                         *shared_identity.lock().map_err(|_| "identity unavailable")? = identity;
                         core = candidate_core;
+                        on_runtime(
+                            Some(core.0.id()),
+                            capture.as_ref().map(super::capture::Capture::pid),
+                            capture
+                                .as_ref()
+                                .and_then(|c| c.adapter_name().map(str::to_owned)),
+                        );
                     }
                 }
             } else {
@@ -900,47 +1003,54 @@ pub(super) fn supervise_bound(
                 }
             }
         }
-        match ingress.accept() {
-            Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
-                let state = Arc::clone(&state);
-                let counter = Arc::clone(&count);
-                let auth = Arc::clone(&auth);
-                let dns = Arc::clone(&dns);
-                let stop = Arc::clone(&stop);
-                count.fetch_add(1, Ordering::Relaxed);
-                if std::thread::Builder::new()
-                    .spawn(move || {
-                        let _ = handle_with_dns_cancel(
-                            stream,
-                            &state.1,
-                            addr,
-                            auth.as_ref().as_ref(),
-                            |dest| {
-                                plan_resolved(
-                                    &state.0.inspect(Clone::clone)?,
-                                    &state.1,
-                                    addr,
-                                    &dns,
-                                    dest,
-                                )
-                            },
-                            |query| {
-                                dns.answer(&state.0.inspect(Clone::clone)?, &state.1, addr, query)
-                            },
-                            &stop,
-                        );
-                        counter.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    count.fetch_sub(1, Ordering::Relaxed);
+        let mut accepted_any = false;
+        for listener in std::iter::once(&ingress).chain(capture_bridge.iter()) {
+            match listener.accept() {
+                Ok((stream, _)) if count.load(Ordering::Relaxed) < 64 => {
+                    accepted_any = true;
+                    let state = Arc::clone(&state);
+                    let counter = Arc::clone(&count);
+                    let auth = Arc::clone(&auth);
+                    let dns = Arc::clone(&dns);
+                    let stop = Arc::clone(&stop);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if std::thread::Builder::new()
+                        .spawn(move || {
+                            let _ = handle_with_dns_cancel(
+                                stream,
+                                &state.1,
+                                addr,
+                                auth.as_ref().as_ref(),
+                                |dest| {
+                                    plan_resolved(
+                                        &state.0.inspect(Clone::clone)?,
+                                        &state.1,
+                                        addr,
+                                        &dns,
+                                        dest,
+                                    )
+                                },
+                                |query| {
+                                    dns.answer(&state.0.inspect(Clone::clone)?, &state.1, addr, query)
+                                },
+                                &stop,
+                            );
+                            counter.fetch_sub(1, Ordering::Relaxed);
+                        })
+                        .is_err()
+                    {
+                        count.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
+                Ok(_) => {
+                    accepted_any = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(_) => return Err("forward accept failed"),
             }
-            Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(30))
-            }
-            Err(_) => return Err("forward accept failed"),
+        }
+        if !accepted_any {
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
     Ok(())
@@ -1009,7 +1119,7 @@ mod tests {
                     stream,
                     &dial,
                     addr,
-                    Some(&IngressAuth([b'a'; 48])),
+                    Some(&IngressAuth::parse(&[b'a'; 48]).unwrap()),
                     |_| panic!("unauthorized policy request")
                 )
                 .is_err());
@@ -1022,6 +1132,76 @@ mod tests {
                 .write_all(&[1, 5, b'm', b'a', b'r', b'k', b'o', 1, b'x'])
                 .unwrap();
             assert_eq!(read_n::<2>(&mut client).unwrap(), [1, 1]);
+        });
+    }
+    #[test]
+    fn custom_mixed_credentials_work_for_http_connect_and_socks5() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let auth = IngressAuth::custom("alice", b"MySecretPass123!").unwrap();
+        assert!(IngressAuth::custom("bad:user", b"MySecretPass123!").is_err());
+        assert!(IngressAuth::custom("alice", b"short").is_err());
+
+        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = ingress.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Wrong username over HTTP CONNECT -> 407 with interconn-client realm
+                let (stream, _) = ingress.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                assert!(http_connect(stream, Some(&auth), |_| panic!("wrong user")).is_err());
+                // Correct custom username + password over HTTP CONNECT -> 200 relay
+                let (stream, _) = ingress.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                http_connect(stream, Some(&auth), |_| TcpStream::connect(destination)).unwrap();
+                // Wrong username over SOCKS5 -> auth fail [1, 1]
+                let (stream, _) = ingress.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let (pair, _) = fixture(None);
+                let dial = pair.prepare_dial(12345.try_into().unwrap()).unwrap();
+                assert!(handle(stream, &dial, address, Some(&auth), |_| panic!("wrong user")).is_err());
+            });
+            scope.spawn(|| {
+                let (mut s, _) = upstream.accept().unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"ping");
+                s.write_all(b"pong").unwrap();
+            });
+            // 1. HTTP CONNECT with wrong user
+            let mut c1 = TcpStream::connect(address).unwrap();
+            c1.set_read_timeout(Some(WAIT)).unwrap();
+            let bad = STANDARD.encode("marko:MySecretPass123!");
+            write!(c1, "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {bad}\r\n\r\n").unwrap();
+            let mut resp = Vec::new();
+            c1.read_to_end(&mut resp).unwrap();
+            let resp_text = String::from_utf8_lossy(&resp);
+            assert!(resp_text.contains("407 Proxy Authentication Required") && resp_text.contains("interconn-client"));
+            // 2. HTTP CONNECT with custom user+pass
+            let mut c2 = TcpStream::connect(address).unwrap();
+            c2.set_read_timeout(Some(WAIT)).unwrap();
+            let good = STANDARD.encode("alice:MySecretPass123!");
+            write!(c2, "CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {good}\r\n\r\n").unwrap();
+            let mut head = [0u8; 39];
+            c2.read_exact(&mut head).unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            c2.write_all(b"ping").unwrap();
+            let mut pong = [0u8; 4];
+            c2.read_exact(&mut pong).unwrap();
+            assert_eq!(&pong, b"pong");
+            drop(c2);
+            // 3. SOCKS5 with wrong user
+            let mut c3 = TcpStream::connect(address).unwrap();
+            c3.set_read_timeout(Some(WAIT)).unwrap();
+            c3.write_all(&[5, 1, 2]).unwrap();
+            assert_eq!(read_n::<2>(&mut c3).unwrap(), [5, 2]);
+            let mut req = vec![1, 5];
+            req.extend_from_slice(b"marko");
+            req.push(16);
+            req.extend_from_slice(b"MySecretPass123!");
+            c3.write_all(&req).unwrap();
+            assert_eq!(read_n::<2>(&mut c3).unwrap(), [1, 1]);
         });
     }
     #[test]
@@ -1049,7 +1229,7 @@ mod tests {
         let address = ingress.local_addr().unwrap();
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let destination = upstream.local_addr().unwrap();
-        let auth = IngressAuth([b'a'; 48]);
+        let auth = IngressAuth::parse(&[b'a'; 48]).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let (stream, _) = ingress.accept().unwrap();

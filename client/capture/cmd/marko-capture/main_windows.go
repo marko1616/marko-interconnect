@@ -22,6 +22,7 @@ func run(input *bufio.Reader) error {
 	}
 	var config struct {
 		Ingress  netip.AddrPort
+		Username string
 		Password string
 		Private  []netip.Prefix
 		Egress   string
@@ -31,12 +32,20 @@ func run(input *bufio.Reader) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	port, err := capture.New(ctx, config.Ingress, &proxy.Auth{User: "marko", Password: config.Password}, config.Private)
+	var auth *proxy.Auth
+	if config.Password != "" {
+		user := config.Username
+		if user == "" {
+			user = "marko"
+		}
+		auth = &proxy.Auth{User: user, Password: config.Password}
+	}
+	port, err := capture.New(ctx, config.Ingress, auth, config.Private)
 	if err != nil {
 		return err
 	}
 	defer port.Close()
-	ring, err := openRing(config.Egress, config.Private)
+	ring, adapterName, err := openRing(config.Egress, config.Private)
 	if err != nil {
 		return err
 	}
@@ -71,7 +80,11 @@ func run(input *bufio.Reader) error {
 			}
 		}
 	}()
-	if _, err = fmt.Fprintln(os.Stdout, "ready"); err != nil {
+	if adapterName != "" {
+		if _, err = fmt.Fprintf(os.Stdout, "ready %s\n", adapterName); err != nil {
+			return err
+		}
+	} else if _, err = fmt.Fprintln(os.Stdout, "ready"); err != nil {
 		return err
 	}
 	return <-errs
@@ -95,6 +108,13 @@ func main() {
 			os.Exit(1)
 		}
 		os.Stdout.Write(data)
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--remove-adapter" {
+		if err := removeOwnedAdapter(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(bufio.NewReaderSize(os.Stdin, 65536)); err != nil {

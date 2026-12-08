@@ -10,9 +10,9 @@ fn register(name: &str, mode: &str, adopt: bool) -> Result<(), String> {
     let info = ServiceInfo {
         name: name.into(),
         display_name: match name {
-            MANAGER => "Marko 控制服務",
-            WG => "Marko WireGuard 內網",
-            _ => "Marko 正向代理",
+            MANAGER => "interconn-client Control Service",
+            WG => "interconn-client WireGuard Service",
+            _ => "interconn-client Forward Proxy",
         }
         .into(),
         service_type: ServiceType::OWN_PROCESS,
@@ -32,7 +32,7 @@ fn register(name: &str, mode: &str, adopt: bool) -> Result<(), String> {
             let old = s.query_config().map_err(error)?;
             let text = old.executable_path.to_string_lossy();
             if !super::super::owned_command(&text, &exe.to_string_lossy(), mode) && !adopt {
-                return Err(format!("LEGACY_SERVICE: {name} 仍指向舊解壓目錄。請在本視窗選擇『接管舊版服務』；沒有修改原註冊。"));
+                return Err(format!("LEGACY_SERVICE: {name} still points to an older extracted folder. Check 'Adopt previously registered Windows services' in this window to take it over; existing registration was left untouched."));
             }
             if s.query_status().map_err(error)?.current_state != ServiceState::Stopped {
                 return Err(format!("{name} must be stopped before upgrade"));
@@ -63,13 +63,13 @@ fn stage_probe(
         .map_err(error)?;
     for n in [
         "marko-capture.exe",
-        "Marko.Native.exe",
+        "interconn-client-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
     ] {
         let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
         if files.get(n) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
-            return Err(format!("預檢元件雜湊不符：{n}"));
+            return Err(format!("Preflight payload hash mismatch: {n}"));
         }
         std::fs::write(stage.path().join(n), bytes).map_err(error)?;
     }
@@ -110,19 +110,19 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     let required = [
         CLIENT,
         "marko-capture.exe",
-        "Marko.Native.exe",
+        "interconn-client-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
         "wintun.dll",
     ];
     if files.len() != required.len() || required.iter().any(|n| !files.contains_key(*n)) {
-        return Err("此建置沒有完整的內嵌元件清單；請使用完整 ZIP".into());
+        return Err("This build lacks a complete embedded payload manifest; use the complete release ZIP".into());
     }
     let mut verified = Vec::new();
     for name in required {
         let bytes = std::fs::read(app.join("bin").join(name)).map_err(error)?;
         if format!("{:x}", Sha256::digest(&bytes)) != files[name] {
-            return Err(format!("元件雜湊不符：{name}；沒有安裝"));
+            return Err(format!("Payload hash mismatch for {name}; installation aborted"));
         }
         verified.push((name, bytes));
     }
@@ -139,17 +139,17 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
         serde_json::from_value(p["preferences"].clone()).map_err(error)?
     };
     let pref = VerifiedPreferences::validate(pref, &candidates(&t)).map_err(error)?;
-    if pref.0.mode == Mode::Capture
+    if pref.0.tun_enabled()
         && status(FORWARD).ok() != Some(ServiceState::Running)
         && (!t["stale"].as_array().is_some_and(Vec::is_empty)
             || !t["collision"].as_array().is_some_and(Vec::is_empty))
     {
-        return Err("偵測到既有 Marko 介面或位址衝突；沒有安裝路由，請改用僅代理或先恢復".into());
+        return Err("Detected an existing capture adapter or address collision; routes were not installed. Turn off TUN capture or run Recover first.".into());
     }
     let families = t["candidates"]
         .as_array()
         .and_then(|a| a.iter().find(|c| c["name"] == pref.0.uplink))
-        .ok_or("所選出口已不可用")
+        .ok_or("Selected uplink is no longer available")
         .and_then(|c| {
             crate::v1::egress::UplinkFamilies::new(
                 c["ipv4"].as_bool().unwrap_or(false),
@@ -187,7 +187,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
                 mode,
             ) && (name == MANAGER || p["adopt_legacy"] != true)
             {
-                return Err(format!("LEGACY_SERVICE: {name} 不屬於此受保護安裝；沒有停止或改寫。請確認『接管先前註冊的 Marko 服務』後再啟用。"));
+                return Err(format!("LEGACY_SERVICE: {name} does not belong to this protected installation; not stopped or modified. Check 'Adopt previously registered Windows services' to take it over."));
             }
         }
     }
@@ -201,12 +201,12 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
                 stop_service(name)?;
             }
         }
-        if pref.0.mode == Mode::Capture {
+        if pref.0.tun_enabled() {
             let after = topology(&probe_path)?;
             if !after["stale"].as_array().is_some_and(Vec::is_empty)
                 || !after["collision"].as_array().is_some_and(Vec::is_empty)
             {
-                return Err("仍有未知 Marko 介面／位址衝突；未開始接管".into());
+                return Err("An unknown capture adapter or address collision remains; TUN takeover aborted".into());
             }
         }
         for (name, bytes) in verified {
@@ -268,7 +268,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
                 json!({"op":"restore"}),
                 include_str!("install-transaction.ps1"),
             );
-            Err(format!("安裝失敗：{e}；還原結果：{recovery:?}"))
+            Err(format!("Installation failed: {e}; rollback result: {recovery:?}"))
         }
     }
 }
@@ -307,5 +307,5 @@ pub(super) fn uninstall() -> Result<Value, String> {
     // Removal never touches any adapter or historical route.
     let r = root()?;
     std::fs::remove_dir_all(&r).map_err(error)?;
-    Ok(json!("服務與受保護憑證已移除；沒有刪除任何既有網卡或路由"))
+    Ok(json!("Windows services and protected credentials removed; no existing network adapters or routes were deleted"))
 }

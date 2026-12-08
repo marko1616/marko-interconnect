@@ -1,4 +1,8 @@
-//! Default user-owned portable runtime. No SCM, ProgramData or registry mutation.
+//! Default user-owned portable runtime. No Windows service, ProgramData or registry mutation.
+use super::super::{
+    MixedListenerConfig, ObservedProcess, ProcessReceipt, RecoveryItemKind, RecoveryPlan,
+    RuntimeState, VerifiedMixedListener,
+};
 use super::*;
 use fs2::FileExt;
 use std::sync::{mpsc, Mutex};
@@ -40,13 +44,22 @@ fn load_local() -> Result<Option<(Installation, String)>, String> {
         )
         .map_err(error)?;
     let data = user_crypto(&bytes, false).map_err(|_| {
-        "此憑證只綁定原 Windows 使用者／電腦；保留偏好，請重新輸入設備憑證".to_string()
+        "Saved credential is bound to another Windows user or computer; preferences were kept. Re-enter your device token.".to_string()
     })?;
     let v: Value = serde_json::from_slice(&data).map_err(error)?;
     if v["machine_id"].as_str() != Some(native_query(json!({"op":"machine"}))?.trim()) {
-        return Err("本包來自另一部電腦；保留偏好，請重新輸入此設備憑證與選擇出口".into());
+        return Err("This folder came from another computer; preferences were kept. Re-enter the device token and choose an uplink.".into());
     }
-    let i: Installation = serde_json::from_value(v["installation"].clone()).map_err(error)?;
+    let had_mixed = v["installation"]["preferences"].get("mixed").is_some();
+    let mut i: Installation = serde_json::from_value(v["installation"].clone()).map_err(error)?;
+    if !had_mixed {
+        // Legacy data/session.json predates configurable mixed username; preserve "marko" for existing password.
+        i.preferences.mixed.username = "marko".into();
+        i.preferences.mixed.port = i.port;
+    }
+    if i.preferences.tun_capture.is_none() {
+        i.preferences.tun_capture = Some(i.preferences.mode == Mode::Capture);
+    }
     Source::new(&i.base, "validate-only".into()).map_err(error)?;
     if !crate::v1::transport::PROFILES.contains(&i.preferences.profile.as_str()) {
         return Err("invalid saved portable profile".into());
@@ -56,12 +69,57 @@ fn load_local() -> Result<Option<(Installation, String)>, String> {
         v["uplink_guid"].as_str().unwrap_or("").to_owned(),
     )))
 }
+fn read_runtime_state() -> Option<RuntimeState> {
+    let p = home().ok()?.join("data/runtime-state.json");
+    let raw = std::fs::read(p).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+fn observe_live_process(pid: u32) -> ObservedProcess {
+    let id = marko_windows_selector_pipe::inspect_process(pid);
+    ObservedProcess {
+        alive: id.alive,
+        create_time: id.create_time,
+        image: id.image,
+        access_denied: id.access_denied,
+    }
+}
+fn live_adapter_names(t: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(arr) = t["adapters"].as_array() {
+        for a in arr {
+            if let Some(n) = a["name"].as_str() {
+                names.push(n.to_owned());
+            }
+        }
+    }
+    if let Some(arr) = t["stale"].as_array() {
+        for a in arr {
+            if let Some(n) = a.as_str() {
+                if !names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                    names.push(n.to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+fn build_recovery_plan(t: &Value) -> Result<RecoveryPlan, String> {
+    let root_dir = home()?.to_string_lossy().into_owned();
+    let state = read_runtime_state();
+    let adapters = live_adapter_names(t);
+    Ok(RuntimeState::plan_recovery(
+        state.as_ref(),
+        &root_dir,
+        observe_live_process,
+        &adapters,
+    ))
+}
 pub(super) fn inventory(manifest: &str) -> Result<Value, String> {
-    eprintln!("MARKO_STAGE:校驗相對目錄元件（未讀憑證）");
+    eprintln!("MARKO_STAGE:Verifying portable folder components (no credentials read)");
     verify_payload(manifest)?;
-    eprintln!("MARKO_STAGE:原生網卡／地址／路由快照（子工作上限30秒）");
+    eprintln!("MARKO_STAGE:Reading native adapter, address, and route snapshot (30s limit)");
     let t = topology(&payload("marko-capture.exe")?)?;
-    eprintln!("MARKO_STAGE:核對本機密文狀態（不輸出內容）");
+    eprintln!("MARKO_STAGE:Checking saved session state and crash recovery journal");
     let (loaded, warning) = match load_local() {
         Ok(Some(_)) => (true, String::new()),
         Ok(None) => (false, String::new()),
@@ -71,9 +129,18 @@ pub(super) fn inventory(manifest: &str) -> Result<Value, String> {
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(json!({}));
-    Ok(
-        json!({"topology":t,"port":super::super::free_port().map_err(error)?,"installed":loaded,"active_capture":false,"update_available":false,"portable":true,"saved_preferences":pref,"credential_warning":warning}),
-    )
+    let recovery = build_recovery_plan(&t)?;
+    Ok(json!({
+        "topology": t,
+        "port": super::super::free_port().map_err(error)?,
+        "installed": loaded,
+        "active_capture": false,
+        "update_available": false,
+        "portable": true,
+        "saved_preferences": pref,
+        "credential_warning": warning,
+        "recovery": recovery,
+    }))
 }
 fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -82,13 +149,13 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     let required = [
         CLIENT,
         "marko-capture.exe",
-        "Marko.Native.exe",
+        "interconn-client-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
         "wintun.dll",
     ];
     if files.len() != required.len() {
-        return Err("需要完整便攜 ZIP 元件清單".into());
+        return Err("Complete portable release ZIP payload manifest is required".into());
     }
     let mut guards = Vec::new();
     for n in required {
@@ -102,12 +169,172 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
         let mut b = Vec::new();
         f.read_to_end(&mut b).map_err(error)?;
         if format!("{:x}", Sha256::digest(b)) != *h {
-            return Err(format!("便攜元件雜湊不符：{n}；未執行"));
+            return Err(format!("Portable component hash mismatch: {n}; refused to run"));
         }
         guards.push(f);
     }
     Ok(guards)
 }
+
+pub(super) fn recover_elevated(manifest: &str) -> Result<(), String> {
+    // Elevated one-shot cleanup: read-only on data/runtime-state.json; never writes user files.
+    let _payload = verify_payload(manifest)?;
+    let t = topology(&payload("marko-capture.exe")?)?;
+    let plan = build_recovery_plan(&t)?;
+    if plan.foreign_ignored || !plan.needed {
+        return Ok(());
+    }
+    for item in &plan.items {
+        match item.kind {
+            RecoveryItemKind::TerminateOwnedProcess => {
+                if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image)
+                {
+                    marko_windows_selector_pipe::terminate_verified_process(pid, ct, img)
+                        .map_err(|e| format!("Failed to stop owned PID {pid}: {e}"))?;
+                }
+            }
+            RecoveryItemKind::RemoveOwnedAdapter => {
+                if let Some(adapter) = &item.adapter {
+                    if !super::super::is_owned_capture_adapter_name(adapter) {
+                        return Err("Refusing to remove non-owned adapter name".into());
+                    }
+                    let out = Command::new(payload("marko-capture.exe")?)
+                        .args(["--remove-adapter", adapter])
+                        .creation_flags(0x08000000)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .map_err(|e| format!("Failed to run owned adapter cleanup: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "Owned adapter cleanup failed for {adapter}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn recover(manifest: &str) -> Result<Value, String> {
+    eprintln!("MARKO_STAGE:Verifying portable components for recovery");
+    let _payload = verify_payload(manifest)?;
+    eprintln!("MARKO_STAGE:Inspecting this folder's runtime state and owned processes");
+    let t = topology(&payload("marko-capture.exe")?)?;
+    let plan = build_recovery_plan(&t)?;
+    if plan.foreign_ignored {
+        return Ok(json!({
+            "cleaned": [],
+            "remaining": [],
+            "preserved": plan.preserves,
+            "ready_to_start": true,
+            "summary": plan.summary,
+        }));
+    }
+    if !plan.needed {
+        return Ok(json!({
+            "cleaned": [],
+            "remaining": [],
+            "preserved": plan.preserves,
+            "ready_to_start": true,
+            "summary": "Instance is already clean; nothing to recover. Ready to start.",
+        }));
+    }
+    let mut cleaned = Vec::new();
+    let mut need_uac = plan.requires_elevation;
+    for item in &plan.items {
+        if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
+            if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
+                match marko_windows_selector_pipe::terminate_verified_process(pid, ct, img) {
+                    Ok(true) => cleaned.push(format!("Stopped leftover {} (PID {pid})", item.role)),
+                    Ok(false) => cleaned.push(format!(
+                        "Verified {} (PID {pid}) had already exited",
+                        item.role
+                    )),
+                    Err(e) if e.raw_os_error() == Some(5) => {
+                        need_uac = true;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to stop leftover {} (PID {pid}): {e}",
+                            item.role
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if need_uac {
+        eprintln!("MARKO_STAGE:Requesting UAC to clean elevated owned process or capture adapter");
+        let exe = std::env::current_exe().map_err(error)?;
+        let code = marko_windows_selector_pipe::elevate(&exe, "--portable-recover").map_err(|e| {
+            if e.raw_os_error() == Some(1223) {
+                "Administrator approval was canceled; owned elevated leftover was not cleaned yet. Click Recover to retry.".into()
+            } else {
+                format!("Failed to launch elevated recovery helper: {e}")
+            }
+        })?;
+        if code != 0 {
+            return Err(format!(
+                "Elevated recovery helper exited with code {code}; owned leftover may still be active."
+            ));
+        }
+        for item in &plan.items {
+            if item.kind == RecoveryItemKind::TerminateOwnedProcess && item.requires_elevation {
+                if let Some(pid) = item.pid {
+                    cleaned.push(format!(
+                        "Stopped elevated leftover {} (PID {pid})",
+                        item.role
+                    ));
+                }
+            } else if item.kind == RecoveryItemKind::RemoveOwnedAdapter {
+                if let Some(adapter) = &item.adapter {
+                    cleaned.push(format!("Removed owned capture adapter {adapter}"));
+                }
+            }
+        }
+    }
+    // Re-verify before clearing data/runtime-state.json.
+    let t_after = topology(&payload("marko-capture.exe")?)?;
+    let after = build_recovery_plan(&t_after)?;
+    let remaining: Vec<String> = after
+        .items
+        .iter()
+        .filter(|x| {
+            matches!(
+                x.kind,
+                RecoveryItemKind::TerminateOwnedProcess | RecoveryItemKind::RemoveOwnedAdapter
+            )
+        })
+        .map(|x| x.label.clone())
+        .collect();
+    if !remaining.is_empty() {
+        return Ok(json!({
+            "cleaned": cleaned,
+            "remaining": remaining,
+            "preserved": plan.preserves,
+            "ready_to_start": false,
+            "summary": "Some owned resources are still active; crash marker was kept so you can retry Recover.",
+        }));
+    }
+    let state_path = home()?.join("data/runtime-state.json");
+    if state_path.exists() {
+        std::fs::remove_file(&state_path).map_err(error)?;
+        cleaned.push("Cleared data/runtime-state.json crash marker".into());
+    }
+    Ok(json!({
+        "cleaned": cleaned,
+        "remaining": [],
+        "preserved": plan.preserves,
+        "ready_to_start": true,
+        "summary": "Recovery succeeded. Owned leftovers and crash marker were cleared; preferences and credentials were preserved. Ready to start.",
+    }))
+}
+
 struct Owned {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
@@ -155,8 +382,28 @@ fn spawn(
         }
         Err(_) => {
             let _ = owned.stop();
-            Err("便攜核心未在期限內就緒".into())
+            Err("Portable core did not become ready before timeout".into())
         }
+    }
+}
+#[derive(Default)]
+struct LiveReceipts {
+    core: Option<ProcessReceipt>,
+    capture: Option<ProcessReceipt>,
+    wg: Option<ProcessReceipt>,
+    capture_adapter: Option<String>,
+}
+fn receipt_for(role: &str, pid: u32, fallback_image: &Path) -> ProcessReceipt {
+    let id = marko_windows_selector_pipe::inspect_process(pid);
+    ProcessReceipt {
+        role: role.into(),
+        pid,
+        create_time: id.create_time,
+        image: if id.image.is_empty() {
+            fallback_image.to_string_lossy().into_owned()
+        } else {
+            id.image
+        },
     }
 }
 struct Broker {
@@ -164,24 +411,69 @@ struct Broker {
     guid: String,
     nonce: String,
     sid: String,
+    root_dir: String,
+    broker_receipt: ProcessReceipt,
     forward: Option<Owned>,
     wg: Option<Owned>,
     wg_receipt: Arc<Mutex<Option<Vec<u8>>>>,
+    live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
 }
 impl Broker {
-    fn stop_forward(&mut self) -> Result<(), String> {
-        if let Some(mut x) = self.forward.take() {
-            x.stop()?
+    fn runtime_state_value(&self, clean_exit: bool) -> Value {
+        let mut children = Vec::new();
+        let mut capture_adapter = None;
+        if let Ok(live) = self.live.lock() {
+            if self.forward.as_ref().is_some_and(Owned::running) {
+                if let Some(c) = &live.core {
+                    children.push(c.clone());
+                }
+                if let Some(c) = &live.capture {
+                    children.push(c.clone());
+                }
+                capture_adapter = live.capture_adapter.clone();
+            }
+            if self.wg.as_ref().is_some_and(Owned::running) {
+                if let Some(c) = &live.wg {
+                    children.push(c.clone());
+                }
+            }
         }
-        Ok(())
+        serde_json::to_value(RuntimeState {
+            schema: 1,
+            root_dir: self.root_dir.clone(),
+            run_id: self.nonce.clone(),
+            clean_exit,
+            broker: Some(self.broker_receipt.clone()),
+            children,
+            capture_adapter,
+        })
+        .unwrap_or(Value::Null)
+    }
+    fn stop_forward(&mut self) -> Result<(), String> {
+        let res = if let Some(mut x) = self.forward.take() {
+            x.stop()
+        } else {
+            Ok(())
+        };
+        if let Ok(mut live) = self.live.lock() {
+            live.core = None;
+            live.capture = None;
+            live.capture_adapter = None;
+        }
+        res
     }
     fn stop_wg(&mut self) -> Result<(), String> {
-        if let Some(mut x) = self.wg.take() {
-            x.stop()?
-        }
+        let res = if let Some(mut x) = self.wg.take() {
+            x.stop()
+        } else {
+            Ok(())
+        };
         *self.wg_receipt.lock().map_err(error)? = None;
-        Ok(())
+        if let Ok(mut live) = self.live.lock() {
+            live.wg = None;
+        }
+        res
     }
     fn stop_all(&mut self) -> Result<(), String> {
         self.stop_forward()?;
@@ -190,7 +482,7 @@ impl Broker {
     fn i(&self) -> Result<&Installation, String> {
         self.installation
             .as_ref()
-            .ok_or("尚未輸入此電腦可用的設備憑證".into())
+            .ok_or("No usable device credentials saved for this computer yet".into())
     }
     fn bound(&self) -> Result<crate::v1::egress::Binding, String> {
         let i = self.i()?;
@@ -198,9 +490,9 @@ impl Broker {
         let c = t["candidates"]
             .as_array()
             .and_then(|a| a.iter().find(|c| c["name"] == i.preferences.uplink))
-            .ok_or("所選出口已不可用；請在本窗重新單選出口")?;
+            .ok_or("Selected uplink is no longer available; choose an uplink in this window")?;
         if c["guid"].as_str() != Some(self.guid.as_str()) {
-            return Err("網卡身份已變更；保留偏好，請重新選出口並套用".into());
+            return Err("Adapter identity changed; preferences were kept. Re-select the uplink and apply.".into());
         }
         crate::v1::egress::Binding::from_helper(
             payload("marko-capture.exe")?,
@@ -210,7 +502,7 @@ impl Broker {
     }
     fn require_admin(&self) -> Result<(), String> {
         if native_query(json!({"op":"admin"}))?.trim() != "true" {
-            return Err("此操作需要一次明確 UAC 授權；未安裝服務或改路由".into());
+            return Err("This operation requires explicit UAC approval; no Windows service or route was modified".into());
         }
         Ok(())
     }
@@ -250,32 +542,42 @@ impl Broker {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|a| a["name"] == ep["name"]))
             {
-                return Err("已存在同名 WG 介面；便攜版不接管或重配其他實例".into());
+                return Err("A WireGuard adapter with the same name already exists; portable mode will not adopt or modify other instances".into());
             }
         }
         let receipt = b.wg_status(&config).map_err(error)?;
         let shared = self.wg_receipt.clone();
+        let live = self.live.clone();
         let exe = payload("sing-box.exe")?;
+        let exe_for_receipt = exe.clone();
         self.wg = Some(spawn(move |stop, ready| {
-            struct Clear(Arc<Mutex<Option<Vec<u8>>>>);
+            struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
             impl Drop for Clear {
                 fn drop(&mut self) {
                     if let Ok(mut r) = self.0.lock() {
                         *r = None;
                     }
+                    if let Ok(mut l) = self.1.lock() {
+                        l.wg = None;
+                    }
                 }
             }
-            let _clear = Clear(shared.clone());
-            crate::v1::service::wg_process_owned(
+            let _clear = Clear(shared.clone(), live.clone());
+            crate::v1::service::wg_process_owned_with_pid(
                 &exe,
                 &config,
                 Some(b),
                 stop,
                 || {
                     *shared.lock().map_err(|_| "WG receipt unavailable")? = Some(receipt);
-                    ready.send(Ok(())).map_err(|_| "UI left")
+                    ready.send(Ok(())).map_err(|_| "UI closed")
                 },
                 false,
+                move |pid| {
+                    if let Ok(mut l) = live.lock() {
+                        l.wg = Some(receipt_for("wg", pid, &exe_for_receipt));
+                    }
+                },
             )
             .map_err(error)
         })?);
@@ -286,17 +588,39 @@ impl Broker {
             return Ok(());
         }
         self.stop_forward()?;
-        let port = self.i()?.port;
-        let available = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            .and_then(|_tcp| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)))
+        let mixed = {
+            let i = self.i()?;
+            VerifiedMixedListener::validate(&i.preferences.mixed, "marko").map_err(error)?
+        };
+        let requested_port = if mixed.port() != 0 {
+            mixed.port()
+        } else {
+            self.i()?.port
+        };
+        let bind_ip = mixed.bind_ip();
+        let bind_ok = std::net::TcpListener::bind((bind_ip, requested_port))
+            .and_then(|_tcp| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, requested_port)))
             .is_ok();
-        if !available {
-            self.installation.as_mut().unwrap().port = super::super::free_port().map_err(error)?;
+        let active_port = if bind_ok {
+            requested_port
+        } else if mixed.port() == 0 {
+            let fresh = super::super::free_port().map_err(error)?;
+            self.installation.as_mut().unwrap().port = fresh;
+            self.persist()?;
+            fresh
+        } else {
+            return Err(format!(
+                "Configured mixed proxy port {bind_ip}:{requested_port} is unavailable or already in use. Choose another port or set port 0 for auto-selection."
+            ));
+        };
+        if self.i()?.port != active_port {
+            self.installation.as_mut().unwrap().port = active_port;
             self.persist()?;
         }
         let i = self.i()?;
-        if i.preferences.mode == Mode::Capture {
-            self.require_admin()?
+        let capture = i.preferences.tun_enabled();
+        if capture {
+            self.require_admin()?;
         }
         let source = source(i)?;
         let b = self.bound()?;
@@ -307,23 +631,41 @@ impl Broker {
             .map_err(error)?;
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
-        let capture = i.preferences.mode == Mode::Capture;
-        let port = std::num::NonZeroU16::new(i.port).ok_or("invalid portable port")?;
-        let auth = crate::v1::forward::IngressAuth::parse(&user_crypto(&i.password, false)?)
-            .map_err(error)?;
+        let port = std::num::NonZeroU16::new(active_port).ok_or("invalid portable port")?;
+        let auth = if mixed.auth_required() {
+            let pw = user_crypto(&i.password, false)?;
+            Some(crate::v1::forward::IngressAuth::custom(mixed.username(), &pw).map_err(error)?)
+        } else {
+            None
+        };
         let nonce = self.nonce.clone();
         let sid = self.sid.clone();
         let helper = payload("marko-capture.exe")?;
         let exe = payload("sing-box.exe")?;
+        let helper_for_rec = helper.clone();
+        let exe_for_rec = exe.clone();
+        let live = self.live.clone();
         let b = b.for_portable(self.wg_receipt.clone());
         self.forward = Some(spawn(move |stop, ready| {
+            struct ClearForward(Arc<Mutex<LiveReceipts>>);
+            impl Drop for ClearForward {
+                fn drop(&mut self) {
+                    if let Ok(mut l) = self.0.lock() {
+                        l.core = None;
+                        l.capture = None;
+                        l.capture_adapter = None;
+                    }
+                }
+            }
+            let _clear = ClearForward(live.clone());
             let pipe =
                 marko_windows_selector_pipe::Pipe::portable(&sid, &nonce, true).map_err(error)?;
-            crate::v1::forward::supervise_bound(
+            crate::v1::forward::supervise_bound_with_options(
                 pair,
                 &exe,
+                bind_ip,
                 port,
-                Some(auth),
+                auth,
                 Some(pipe),
                 if capture {
                     Some(helper.as_path())
@@ -332,8 +674,15 @@ impl Broker {
                 },
                 Some((source, device, profile)),
                 stop,
-                || ready.send(Ok(())).map_err(|_| "UI left"),
+                || ready.send(Ok(())).map_err(|_| "UI closed"),
                 if capture { Some(b) } else { None },
+                move |core_pid, cap_pid, adapter| {
+                    if let Ok(mut l) = live.lock() {
+                        l.core = core_pid.map(|p| receipt_for("sing-box", p, &exe_for_rec));
+                        l.capture = cap_pid.map(|p| receipt_for("capture", p, &helper_for_rec));
+                        l.capture_adapter = adapter;
+                    }
+                },
             )
             .map_err(error)
         })?);
@@ -346,13 +695,25 @@ impl Broker {
     fn persist(&mut self) -> Result<(), String> {
         let i = self.i()?;
         let bytes = user_crypto(
-            &serde_json::to_vec(&json!({"installation":i,"uplink_guid":self.guid,"machine_id":native_query(json!({"op":"machine"}))?.trim()}))
-                .map_err(error)?,
+            &serde_json::to_vec(&json!({
+                "installation": i,
+                "uplink_guid": self.guid,
+                "machine_id": native_query(json!({"op":"machine"}))?.trim()
+            }))
+            .map_err(error)?,
             true,
         )?;
-        self.storage = Some(
-            json!({"credential":B64.encode(bytes),"preferences":{"profile":i.preferences.profile,"mode":i.preferences.mode,"base":i.base}}),
-        );
+        // Never persist proxy password or device token in preferences.json.
+        self.storage = Some(json!({
+            "credential": B64.encode(bytes),
+            "preferences": {
+                "profile": i.preferences.profile,
+                "mode": i.preferences.mode,
+                "tun_capture": i.preferences.tun_enabled(),
+                "mixed": i.preferences.mixed,
+                "base": i.base
+            }
+        }));
         Ok(())
     }
     fn selected_uplink(
@@ -363,7 +724,7 @@ impl Broker {
         let c = t["candidates"]
             .as_array()
             .and_then(|a| a.iter().find(|c| c["name"] == pref.uplink))
-            .ok_or("所選出口目前不在可用清單中；請重新檢查或更換出口")?;
+            .ok_or("Selected uplink is no longer in the available candidate list; click Rescan or choose another uplink")?;
         let guid = c["guid"]
             .as_str()
             .map(str::to_owned)
@@ -382,7 +743,9 @@ impl Broker {
         )?;
         let s = c.source().map_err(error)?;
         let dir = s.catalog().map_err(error)?;
-        let pref: Preferences = serde_json::from_value(p["preferences"].clone()).map_err(error)?;
+        let raw_pref: Preferences =
+            serde_json::from_value(p["preferences"].clone()).map_err(error)?;
+        let pref = raw_pref.normalized("interconn").map_err(error)?;
         let (guid, families) = Self::selected_uplink(&pref)?;
         let pair = s
             .ready_pair(&dir.device_id, &pref.profile)
@@ -395,15 +758,26 @@ impl Broker {
             crate::v1::egress::check_wg_families(w.config(), &pref.uplink, families)?;
         }
         let wg = matches!(wg_cfg, WireGuard::Configured(_));
-        if wg || pref.mode == Mode::Capture {
+        if wg || pref.tun_enabled() {
             self.require_admin()?
         }
-        let mut random = [0u8; 24];
-        getrandom::getrandom(&mut random).map_err(error)?;
-        let password = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let custom_pw = p["proxy_password"].as_str().unwrap_or("").trim();
+        let password = if !custom_pw.is_empty() {
+            super::super::validate_proxy_password(custom_pw).map_err(error)?;
+            custom_pw.to_owned()
+        } else {
+            let mut random = [0u8; 24];
+            getrandom::getrandom(&mut random).map_err(error)?;
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let port = if pref.mixed.port != 0 {
+            pref.mixed.port
+        } else {
+            super::super::free_port().map_err(error)?
+        };
         let i = Installation {
             base: c.base,
             device: dir.device_id,
@@ -411,7 +785,7 @@ impl Broker {
             token: user_crypto(c.token.as_bytes(), true)?,
             password: user_crypto(password.as_bytes(), true)?,
             wg,
-            port: super::super::free_port().map_err(error)?,
+            port,
             preferences: pref,
         };
         let was_f = self.forward.as_ref().is_some_and(Owned::running);
@@ -435,11 +809,11 @@ impl Broker {
                 Ok::<_, String>(())
             })();
             return Err(match restore {
-                Ok(()) => format!("新設定啟動失敗；已恢復先前狀態：{e}"),
-                Err(r) => format!("新設定啟動失敗：{e}；保留舊偏好但恢復失敗：{r}"),
+                Ok(()) => format!("Failed to start with new configuration; restored previous state: {e}"),
+                Err(r) => format!("Failed to start with new configuration: {e}; kept previous preferences, but restore failed: {r}"),
             });
         }
-        Ok(json!("便攜執行已就緒；未安裝服務"))
+        Ok(json!("Portable interconn-client is running (no Windows service installed)"))
     }
     fn control(&mut self, raw: Value) -> Result<Value, String> {
         let req = super::super::parse_request(&serde_json::to_vec(&raw).map_err(error)?)
@@ -447,28 +821,78 @@ impl Broker {
         match req {
             Request::Status => {
                 let i = self.i()?;
-                Ok(
-                    json!({"forward":if self.forward.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg":if self.wg.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg_configured":i.wg,"device":i.device,"preferences":i.preferences,"port":i.port,"portable":true,"path_probe":crate::v1::diagnostics::path_snapshot(),"forward_error":if self.forward.as_ref().is_some_and(|x|!x.running()){crate::v1::diagnostics::snapshot()}else{String::new()}}),
-                )
+                let f_running = self.forward.as_ref().is_some_and(Owned::running);
+                let w_running = self.wg.as_ref().is_some_and(Owned::running);
+                let tun_enabled = i.preferences.tun_enabled();
+                let (tun_running, capture_adapter) = self
+                    .live
+                    .lock()
+                    .ok()
+                    .map(|l| {
+                        (
+                            f_running && tun_enabled && l.capture.is_some(),
+                            l.capture_adapter.clone(),
+                        )
+                    })
+                    .unwrap_or((false, None));
+                let mixed = VerifiedMixedListener::validate(&i.preferences.mixed, "marko")
+                    .unwrap_or_else(|_| {
+                        VerifiedMixedListener::validate(&MixedListenerConfig::default(), "interconn")
+                            .unwrap()
+                    });
+                Ok(json!({
+                    "forward": if f_running { "Running" } else { "Stopped" },
+                    "wg": if w_running { "Running" } else { "Stopped" },
+                    "wg_configured": i.wg,
+                    "device": i.device,
+                    "preferences": i.preferences,
+                    "port": i.port,
+                    "mixed_running": f_running,
+                    "listen_addr": mixed.bind_ip().to_string(),
+                    "allow_lan": mixed.allow_lan(),
+                    "username": mixed.username(),
+                    "auth_required": mixed.auth_required(),
+                    "tun_enabled": tun_enabled,
+                    "tun_running": tun_running,
+                    "capture_adapter": capture_adapter,
+                    "portable": true,
+                    "path_probe": crate::v1::diagnostics::path_snapshot(),
+                    "forward_error": if self.forward.as_ref().is_some_and(|x| !x.running()) {
+                        crate::v1::diagnostics::snapshot()
+                    } else {
+                        String::new()
+                    }
+                }))
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
             Request::Start => {
                 self.start()?;
-                Ok(json!("便攜執行已啟動"))
+                Ok(json!("Portable interconn-client started"))
             }
             Request::StartWg => {
                 self.start_wg()?;
-                Ok(json!("獨立便攜 WG 已啟動"))
+                Ok(json!("Portable WireGuard started"))
             }
             Request::StopForward => {
                 self.stop_forward()?;
-                Ok(json!("正向已停止；本實例 WG 未停止"))
+                Ok(json!("Forward stopped; portable WireGuard kept running"))
             }
             Request::StopWg | Request::StopAll => {
                 self.stop_all()?;
-                Ok(json!("本實例已停止；未操作常駐服務或其他資料夾"))
+                Ok(json!("Portable instance stopped; no Windows services or other folders were modified"))
             }
-            Request::Configure { preferences } => {
+            Request::Configure {
+                preferences,
+                proxy_password,
+            } => {
+                let default_user = self
+                    .installation
+                    .as_ref()
+                    .map(|x| x.preferences.mixed.username.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("interconn")
+                    .to_owned();
+                let preferences = preferences.normalized(&default_user).map_err(error)?;
                 let (guid, families) = Self::selected_uplink(&preferences)?;
                 let i = self.i()?;
                 let pair = source(i)?
@@ -477,11 +901,19 @@ impl Broker {
                     .with_egress_families(&preferences.uplink, families)
                     .map_err(error)?;
                 crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
-                if preferences.mode == Mode::Capture {
+                if preferences.tun_enabled() {
                     self.require_admin()?
                 }
+                let new_pw_enc = if let Some(pw) = proxy_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    super::super::validate_proxy_password(pw).map_err(error)?;
+                    Some(user_crypto(pw.as_bytes(), true)?)
+                } else {
+                    None
+                };
                 let old = i.preferences.clone();
                 let old_guid = self.guid.clone();
+                let old_pw = i.password.clone();
+                let old_port = i.port;
                 let was_f = self.forward.as_ref().is_some_and(Owned::running);
                 let was_w = self.wg.as_ref().is_some_and(Owned::running);
                 let changed = old.uplink != preferences.uplink || old_guid != guid;
@@ -489,7 +921,16 @@ impl Broker {
                 if changed {
                     self.stop_wg()?
                 }
-                self.installation.as_mut().unwrap().preferences = preferences;
+                {
+                    let inst = self.installation.as_mut().unwrap();
+                    inst.preferences = preferences.clone();
+                    if let Some(enc) = new_pw_enc {
+                        inst.password = enc;
+                    }
+                    if preferences.mixed.port != 0 {
+                        inst.port = preferences.mixed.port;
+                    }
+                }
                 self.guid = guid;
                 let result = (|| {
                     if changed && was_w {
@@ -506,7 +947,12 @@ impl Broker {
                     if changed {
                         self.stop_wg()?
                     }
-                    self.installation.as_mut().unwrap().preferences = old;
+                    {
+                        let inst = self.installation.as_mut().unwrap();
+                        inst.preferences = old;
+                        inst.password = old_pw;
+                        inst.port = old_port;
+                    }
                     self.guid = old_guid;
                     let restored = (|| {
                         if changed && was_w {
@@ -518,22 +964,45 @@ impl Broker {
                         Ok::<_, String>(())
                     })();
                     return Err(format!(
-                        "候選失敗：{e}；已恢復舊偏好，重啟結果：{restored:?}"
+                        "Candidate configuration failed: {e}; restored previous settings, restart result: {restored:?}"
                     ));
                 }
-                Ok(json!("所選單一出口及偏好已套用"))
+                Ok(json!("Applied profile, uplink, mixed listener, and TUN capture settings"))
             }
             Request::ProxyAccess => {
                 let i = self.i()?;
-                let password =
-                    String::from_utf8(user_crypto(&i.password, false)?).map_err(error)?;
-                Ok(
-                    json!({"socks":format!("socks5://marko:{password}@127.0.0.1:{}",i.port),"http":format!("http://marko:{password}@127.0.0.1:{}",i.port)}),
-                )
+                let mixed = VerifiedMixedListener::validate(&i.preferences.mixed, "marko")
+                    .map_err(error)?;
+                let host = if mixed.bind_ip().is_unspecified() {
+                    "127.0.0.1".to_owned()
+                } else {
+                    mixed.bind_ip().to_string()
+                };
+                let (socks, http) = if mixed.auth_required() {
+                    let password =
+                        String::from_utf8(user_crypto(&i.password, false)?).map_err(error)?;
+                    (
+                        format!("socks5://{}:{password}@{host}:{}", mixed.username(), i.port),
+                        format!("http://{}:{password}@{host}:{}", mixed.username(), i.port),
+                    )
+                } else {
+                    (
+                        format!("socks5://{host}:{}", i.port),
+                        format!("http://{host}:{}", i.port),
+                    )
+                };
+                Ok(json!({
+                    "socks": socks,
+                    "http": http,
+                    "listen_addr": mixed.bind_ip().to_string(),
+                    "port": i.port,
+                    "allow_lan": mixed.allow_lan(),
+                    "auth_required": mixed.auth_required(),
+                }))
             }
             Request::Nodes | Request::Select { .. } => {
                 if !self.forward.as_ref().is_some_and(Owned::running) {
-                    return Err("正向未運行".into());
+                    return Err("Forward is not running".into());
                 }
                 let exchange = |b: &[u8]| {
                     marko_windows_selector_pipe::exchange_portable(
@@ -550,14 +1019,14 @@ impl Broker {
                             .map_err(error)?,
                     )? != b"ok"
                     {
-                        return Err("節點選擇被拒絕".into());
+                        return Err("Node selection was rejected".into());
                     }
                     let v: Value =
                         serde_json::from_slice(&exchange(br#"{"op":"view"}"#)?).map_err(error)?;
                     if v["groups"][&group]["selected"]
                         != serde_json::to_value(member).map_err(error)?
                     {
-                        return Err("讀回不一致，未報成功".into());
+                        return Err("Node selection read-back mismatch; not reported as succeeded".into());
                     }
                     Ok(v)
                 } else {
@@ -576,10 +1045,10 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     use super::super::PortableBrokerStage as Stage;
     let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
     let current_sid = native_query(json!({"op":"sid"}))
-        .map_err(|e| Stage::SidMismatch.format_error(format!("無法查詢目前 Windows 使用者 SID：{e}")))?;
+        .map_err(|e| Stage::SidMismatch.format_error(format!("Unable to query current Windows user SID: {e}")))?;
     if current_sid.trim() != sid {
         return Err(Stage::SidMismatch.format_error(
-            "臨時提升必須使用同一 Windows 使用者；未啟動網路工作或保存憑證",
+            "Temporary elevation must use the same Windows user account; no network runtime was started or credential saved",
         ));
     }
     let watch = marko_windows_selector_pipe::ProcessWatch::open(parent)
@@ -588,7 +1057,9 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     let lock = std::fs::File::open(home()?.join("data/runtime.lock"))
         .map_err(|e| Stage::RuntimeLock.format_error(e))?;
     lock.try_lock_exclusive().map_err(|e| {
-        Stage::RuntimeLock.format_error(format!("此資料夾已由另一個便攜視窗使用（{e}）"))
+        Stage::RuntimeLock.format_error(format!(
+            "This portable directory is locked by another running instance ({e}); click Recover if a previous window crashed"
+        ))
     })?;
     let mut pipe = marko_windows_selector_pipe::Pipe::portable_detailed(sid, nonce, false)
         .map_err(|e| Stage::PipeCreate.format_error(e))?;
@@ -596,14 +1067,19 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     let (installation, guid) = initial
         .map(|(i, g)| (Some(i), g))
         .unwrap_or((None, String::new()));
+    let self_exe = std::env::current_exe().map_err(error)?;
+    let broker_receipt = receipt_for("broker", std::process::id(), &self_exe);
     let mut b = Broker {
         installation,
         guid,
         nonce: nonce.into(),
         sid: sid.into(),
+        root_dir: home()?.to_string_lossy().into_owned(),
+        broker_receipt,
         forward: None,
         wg: None,
         wg_receipt: Arc::new(Mutex::new(None)),
+        live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,
     };
     let mut shutdown = false;
@@ -631,9 +1107,10 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
                 }
             })();
             let storage = b.storage.take();
+            let instance_state = b.runtime_state_value(shutdown);
             serde_json::to_vec(&match result {
-                Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
-                Err(e) => json!({"ok":false,"error":e,"storage":storage}),
+                Ok(v) => json!({"ok":true,"value":v,"storage":storage,"instance_state":instance_state}),
+                Err(e) => json!({"ok":false,"error":e,"storage":storage,"instance_state":instance_state}),
             })
             .unwrap_or_default()
         })

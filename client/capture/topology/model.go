@@ -59,15 +59,15 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 	reject := func(a Adapter, why string) { rejected = append(rejected, Rejection{a.Name, a.Index, why}) }
 	for _, a := range all {
 		if !a.Up {
-			reject(a, "介面未連線")
+			reject(a, "interface is disconnected")
 			continue
 		}
 		if a.Guid == "" {
-			reject(a, "缺少介面 GUID")
+			reject(a, "missing interface GUID")
 			continue
 		}
 		if !a.IPv4 && !a.IPv6 {
-			reject(a, "無可用 IPv4/IPv6 位址與預設路由")
+			reject(a, "no usable IPv4/IPv6 address and default route")
 			continue
 		}
 		carrier := []string{}
@@ -91,7 +91,7 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 				carrier = append(carrier, p.Name)
 			}
 			if !valid {
-				reject(a, "下層實體網卡不存在、未連線或非實體介面")
+				reject(a, "lower physical adapter missing, disconnected, or non-physical")
 				continue
 			}
 		}
@@ -112,16 +112,16 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 func associationRejectionReason(reason string) string {
 	switch reason {
 	case "tunnel-or-loopback-interface":
-		return "隧道或迴環介面"
+		return "tunnel or loopback interface"
 	case "unsupported-virtual-component":
-		return "不支援的虛擬網卡類型"
+		return "unsupported virtual adapter type"
 	case "interface-stack-cycle":
-		return "介面堆疊出現循環"
+		return "interface stack cycle detected"
 	case "stack-member-down-or-tunnel":
-		return "下層成員未連線或為隧道介面"
+		return "lower stack member is down or is a tunnel interface"
 	case "duplicate-interface-index", "interface-guid-ambiguous", "stack-interface-guid-ambiguous", "duplicate-stack-member":
-		return "介面識別或堆疊成員資訊重複／無效"
+		return "duplicate or invalid interface identity or stack membership"
 	default:
-		return "缺少可用的下層實體網卡關聯"
+		return "no verified lower physical adapter association"
 	}
 }

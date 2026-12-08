@@ -44,11 +44,11 @@ fn native_binary() -> Result<PathBuf, String> {
     Ok(
         if exe
             .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b"Marko.exe"))
+            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b"interconn-client.exe"))
         {
-            dir.join("bin/Marko.Native.exe")
+            dir.join("bin/interconn-client-ui.exe")
         } else {
-            dir.join("Marko.Native.exe")
+            dir.join("interconn-client-ui.exe")
         },
     )
 }
@@ -60,11 +60,11 @@ fn lock_native(manifest: &str) -> Result<std::fs::File, String> {
         .read(true)
         .share_mode(1)
         .open(native_binary()?)
-        .map_err(|e| format!("GUI 啟動／開啟編譯後桌面元件：{e}；尚未啟動預檢"))?;
+        .map_err(|e| format!("GUI startup / open compiled UI component: {e}; preflight not started"))?;
     let mut b = Vec::new();
     f.read_to_end(&mut b).map_err(error)?;
-    if files.get("Marko.Native.exe") != Some(&format!("{:x}", Sha256::digest(b))) {
-        return Err("編譯後桌面元件雜湊不符，未執行".into());
+    if files.get("interconn-client-ui.exe") != Some(&format!("{:x}", Sha256::digest(b))) {
+        return Err("Compiled desktop UI component hash mismatch; refused to run".into());
     }
     Ok(f)
 }
@@ -193,7 +193,7 @@ fn topology(helper: &Path) -> Result<Value, String> {
     if o.stdout.len() > 1024 * 1024 {
         return Err("topology output too large".into());
     }
-    super::json_boundary::object(&o.stdout, "拓撲 helper stdout")
+    super::json_boundary::object(&o.stdout, "topology helper stdout")
 }
 fn candidates(t: &Value) -> Vec<String> {
     t["candidates"]
@@ -296,14 +296,14 @@ pub fn service_run(
                 crate::v1::egress::check_wg_families(c.config(), b.name(), b.families()).map_err(
                     |msg| {
                         crate::v1::diagnostics::path_note(&msg);
-                        "出口地址族與 WG 設定不相容；未啟動 WG"
+                        "Uplink address families are incompatible with WireGuard configuration; WG was not started"
                     },
                 )?;
                 let pair = source
                     .ready_pair(&i.device, &i.preferences.profile)?
                     .with_egress_families(b.name(), b.families())?;
                 crate::v1::path_probe::before_change(&pair, &exe)
-                    .map_err(|_| "所選出口探測失敗；未啟動 WG，詳見探測訊息")?;
+                    .map_err(|_| "Selected uplink path probe failed; WG was not started (see probe details)")?;
                 let mut c = c.config().clone();
                 crate::v1::egress::bind_config(&mut c, b.name())?;
                 crate::v1::service::wg_process(&exe, &c, Some(b), stop, ready)
@@ -314,7 +314,7 @@ pub fn service_run(
         let pair = source
             .ready_pair(&i.device, &i.preferences.profile)?
             .with_egress_families(observed.name(), observed.families())?;
-        let b = if i.preferences.mode == Mode::Capture {
+        let b = if i.preferences.tun_enabled() {
             Some(observed)
         } else {
             None
@@ -367,7 +367,7 @@ fn request(req: Request) -> Result<Value, String> {
                 },
                 false,
             )?;
-            Ok(json!("Forward 已停止；WG 保持原狀"))
+            Ok(json!("Forward stopped; WireGuard kept running"))
         }
         Request::StopAll | Request::StopWg => {
             super::lifecycle::stop(
@@ -376,14 +376,14 @@ fn request(req: Request) -> Result<Value, String> {
                 },
                 true,
             )?;
-            Ok(json!("Forward 與 WG 已停止"))
+            Ok(json!("Forward and WireGuard stopped"))
         }
         Request::StartWg => {
             if !i.wg {
-                return Err("此設備未設定 WireGuard".into());
+                return Err("WireGuard is not configured for this device".into());
             }
             start_service(WG)?;
-            Ok(json!("WireGuard 核心已就緒"))
+            Ok(json!("WireGuard core is ready"))
         }
         Request::Start => {
             let wg = i.wg;
@@ -393,15 +393,15 @@ fn request(req: Request) -> Result<Value, String> {
                 },
                 wg,
             )?;
-            Ok(json!("本機服務已就緒；無 kill switch"))
+            Ok(json!("Local Windows services are ready (no kill switch)"))
         }
-        Request::Configure { preferences } => {
+        Request::Configure { preferences, .. } => {
             let t = topology(&bin("marko-capture.exe")?)?;
             let v = VerifiedPreferences::validate(preferences, &candidates(&t)).map_err(error)?;
             let families = t["candidates"]
                 .as_array()
                 .and_then(|a| a.iter().find(|c| c["name"] == v.0.uplink))
-                .ok_or("所選出口已不可用")
+                .ok_or("Selected uplink is no longer available")
                 .and_then(|c| {
                     crate::v1::egress::UplinkFamilies::new(
                         c["ipv4"].as_bool().unwrap_or(false),
@@ -427,7 +427,7 @@ fn request(req: Request) -> Result<Value, String> {
                 f,
                 w,
             )?;
-            Ok(json!({"preferences":i.preferences,"message":"設定已套用；換核可能中斷既有連線"}))
+            Ok(json!({"preferences":i.preferences,"message":"Settings applied; core restart may interrupt active connections"}))
         }
         Request::ProxyAccess => {
             let password = String::from_utf8(crypto(&i.password, false)?).map_err(error)?;
@@ -440,14 +440,14 @@ fn request(req: Request) -> Result<Value, String> {
             let r = serde_json::to_vec(&json!({"op":"select","group":group,"member":member}))
                 .map_err(error)?;
             if selector(&r)? != b"ok" {
-                return Err("節點選擇被拒絕".into());
+                return Err("Node selection was rejected".into());
             }
             let after: Value =
                 serde_json::from_slice(&selector(br#"{"op":"view"}"#)?).map_err(error)?;
             if after["groups"][&group]["selected"]
                 != serde_json::to_value(&member).map_err(error)?
             {
-                return Err("選擇讀回不一致，未確認成功".into());
+                return Err("Node selection read-back mismatch; not confirmed".into());
             }
             Ok(after)
         }
@@ -492,7 +492,7 @@ fn manager_main(_: Vec<OsString>) {
                     if !matches!(r, Request::Status | Request::Topology)
                         && marko_windows_selector_pipe::installation_active().map_err(error)?
                     {
-                        return Err("安裝或恢復正在進行，請稍候再操作".into());
+                        return Err("Installation or recovery is in progress; please wait".into());
                     }
                     request(r)
                 });
@@ -521,31 +521,31 @@ fn inventory(manifest: &str) -> Result<Value, String> {
     let files: std::collections::BTreeMap<String, String> =
         serde_json::from_str(manifest).map_err(error)?;
     if files.len() != 6 {
-        return Err("請使用包含所有元件的完整 Windows ZIP".into());
+        return Err("Use the complete Windows release ZIP containing all components".into());
     }
     for (n, h) in &files {
-        eprintln!("MARKO_STAGE:校驗元件 {n}");
+        eprintln!("MARKO_STAGE:Verifying component {n}");
         if n.contains(['/', '\\']) {
             return Err("invalid built-in manifest".into());
         }
         let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
         if format!("{:x}", Sha256::digest(bytes)) != *h {
-            return Err(format!("元件損壞：{n}；請重新解壓完整 ZIP"));
+            return Err(format!("Corrupted component: {n}; re-extract the complete ZIP"));
         }
     }
     // After reboot the on-demand broker may be stopped. Starting the installed
     // broker is already granted to the operator and does not start either worker.
-    eprintln!("MARKO_STAGE:查詢管理服務狀態");
+    eprintln!("MARKO_STAGE:Querying Windows manager service status");
     if status(MANAGER).ok() == Some(ServiceState::Stopped) {
         start_service(MANAGER)?;
     }
-    eprintln!("MARKO_STAGE:讀取網卡、Hyper-V 橋接及雙棧路由（冷啟可能較慢）");
+    eprintln!("MARKO_STAGE:Reading adapters, Hyper-V bridges, and dual-stack routes");
     let t = if status(MANAGER).ok() == Some(ServiceState::Running) {
         let b = marko_windows_selector_pipe::exchange_manager(br#"{"op":"topology"}"#, || {
             service_pid(MANAGER)
         })
         .map_err(error)?;
-        let r = super::json_boundary::object(&b, "管理服務 topology 回覆")?;
+        let r = super::json_boundary::object(&b, "manager service topology reply")?;
         if r["ok"] == true {
             r["value"].clone()
         } else {
@@ -554,7 +554,7 @@ fn inventory(manifest: &str) -> Result<Value, String> {
     } else {
         topology(&app.join("bin/marko-capture.exe"))?
     };
-    eprintln!("MARKO_STAGE:整理拓撲與安裝狀態");
+    eprintln!("MARKO_STAGE:Summarizing topology and service installation state");
     inventory_value(t, manifest)
 }
 fn inventory_value(t: Value, manifest: &str) -> Result<Value, String> {
@@ -583,7 +583,7 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
                 || service_pid(MANAGER),
             )
             .map_err(error)?;
-            let r = super::json_boundary::object(&r, "管理服務 control 回覆")?;
+            let r = super::json_boundary::object(&r, "manager service control reply")?;
             if r["ok"] == true {
                 Ok(r["value"].clone())
             } else {
@@ -626,20 +626,20 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
             let _ = std::fs::remove_file(&pending);
             let code = elevated.map_err(|e| {
                 if e.raw_os_error() == Some(1223) {
-                    "已取消管理員授權，未套用變更".into()
+                    "Administrator approval was canceled; no changes were applied".into()
                 } else {
                     error(e)
                 }
             })?;
             if action == "remove" && code == 0 {
-                return Ok(json!("服務與受保護憑證已移除"));
+                return Ok(json!("Windows services and protected credentials removed"));
             }
-            let result=std::fs::read(root()?.join("public").join(format!("install-{nonce}.json"))).map_err(|_|format!("安裝程序退出碼 {code}，沒有可信結果；可能是受保護目錄衝突。未將未知目錄當成本程式安裝。"))?;
-            let r = super::json_boundary::object(&result, "提升工作結果檔")?;
+            let result=std::fs::read(root()?.join("public").join(format!("install-{nonce}.json"))).map_err(|_|format!("Installer exited with code {code} without a trusted result; protected directory conflict may exist."))?;
+            let r = super::json_boundary::object(&result, "elevated task result file")?;
             if r["ok"] == true {
                 Ok(r["value"].clone())
             } else {
-                Err(r["error"].as_str().unwrap_or("安裝失敗").to_owned())
+                Err(r["error"].as_str().unwrap_or("installation failed").to_owned())
             }
         }
         _ => Err("unknown GUI action".into()),
@@ -670,6 +670,9 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         } else {
             portable::broker(nonce, sid, parent, manifest)
         };
+    }
+    if args.get(1).map(String::as_str) == Some("--portable-recover") {
+        return portable::recover_elevated(manifest);
     }
     if args.get(1).map(String::as_str) == Some("--install") {
         let _install = marko_windows_selector_pipe::InstallationGuard::acquire().map_err(error)?;
@@ -726,7 +729,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
             .take(65537)
             .read_to_end(&mut raw)
             .map_err(error)?;
-        eprintln!("MARKO_STAGE:解析 GUI 請求（UTF-8 JSON）");
+        eprintln!("MARKO_STAGE:Parsing GUI request (UTF-8 JSON)");
         let r = if raw.len() > 65536 {
             Err("oversized GUI input".into())
         } else {
@@ -736,7 +739,8 @@ pub fn entry(manifest: &str) -> Result<(), String> {
                     match action {
                         "preflight" => portable::inventory(manifest),
                         "connect" => task("connect", v, manifest),
-                        _ => Err("便攜控制需要本視窗擁有的控制程序".into()),
+                        "recover" => portable::recover(manifest),
+                        _ => Err("Portable control requires the broker process owned by this window".into()),
                     }
                 } else {
                     task(action, v, manifest)
@@ -750,7 +754,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         serde_json::to_writer(std::io::stdout(), &reply).map_err(error)?;
         return Ok(());
     }
-    let exe = std::env::current_exe().map_err(|e| format!("GUI 啟動／定位自身程式：{e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("GUI startup / locate executable: {e}"))?;
     let path = native_binary()?;
     let files: std::collections::BTreeMap<String, String> =
         serde_json::from_str(manifest).map_err(error)?;
@@ -759,11 +763,11 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         .read(true)
         .share_mode(1)
         .open(&path)
-        .map_err(|e| format!("GUI 啟動／開啟編譯後桌面元件：{e}"))?;
+        .map_err(|e| format!("GUI startup / open compiled UI component: {e}"))?;
     let mut bytes = Vec::new();
     guard.read_to_end(&mut bytes).map_err(error)?;
-    if files.get("Marko.Native.exe") != Some(&format!("{:x}", Sha256::digest(bytes))) {
-        return Err("GUI 啟動／桌面元件雜湊不符；沒有執行".into());
+    if files.get("interconn-client-ui.exe") != Some(&format!("{:x}", Sha256::digest(bytes))) {
+        return Err("GUI startup / UI component hash mismatch; refused to run".into());
     }
     let mut child = Command::new(&path)
         .arg("--ui")
@@ -771,14 +775,14 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| {
-            format!("GUI 啟動／建立編譯後桌面程序失敗：{e}。尚未開始預檢；請保留原防護設定。")
+            format!("GUI startup / failed to launch compiled desktop UI: {e}. Preflight was not started.")
         })?;
     let status = child
         .wait()
-        .map_err(|e| format!("GUI 啟動／等待桌面程序：{e}"))?;
+        .map_err(|e| format!("GUI startup / waiting for desktop UI: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "GUI 程序退出：{:?}；不能單憑退出碼判定安全產品結果",
+            "Desktop UI exited with code {:?}; do not infer antivirus outcome from exit code alone",
             status.code()
         ));
     }
@@ -818,7 +822,7 @@ impl super::contract::ControlBackend for NativeControl<'_> {
                 return Ok(());
             }
             if Instant::now() > until {
-                return Err("WG 狀態管道未就緒；未啟動 Forward".into());
+                return Err("WireGuard status pipe did not become ready; Forward was not started".into());
             }
             thread::sleep(Duration::from_millis(100));
         }

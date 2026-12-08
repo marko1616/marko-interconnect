@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -82,7 +83,7 @@ func discover() (*topologyReport, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(exe), "Marko.Native.exe"), "--inventory")
+	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(exe), "interconn-client-ui.exe"), "--inventory")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.WaitDelay = 2 * time.Second
 	data, err := cmd.Output()
@@ -190,50 +191,50 @@ func (r *ring) call(name string, args ...uintptr) (uintptr, error) {
 	}
 	return v, nil
 }
-func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, error) {
+func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string, error) {
 	var u uplink
 	var routes []netip.Prefix
 	var err error
 	if egress != "" {
 		data, e := probe(egress)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 		if err = json.Unmarshal(data, &u); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		routes, err = capture.RoutePrefixes(private, u.IPv4, u.IPv6)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	if egress != "" {
-		_, err = powershell(`$ErrorActionPreference='Stop'; if(@(Get-NetAdapter -IncludeHidden | Where-Object {$_.Name -like 'Marko-*' -or $_.Name -eq 'MarkoV1ForwardTun'}).Count){throw 'old Marko adapter exists; inspect it before recovery'}
+		_, err = powershell(`$ErrorActionPreference='Stop'; if(@(Get-NetAdapter -IncludeHidden | Where-Object {$_.Name -like 'Interconn-*' -or $_.Name -like 'Marko-*' -or $_.Name -eq 'MarkoV1ForwardTun'}).Count){throw 'an existing interconn-client/Marko capture adapter is present; run Recover or inspect it before starting TUN capture'}
 if(@(Get-NetIPAddress | Where-Object {$_.IPAddress -like '172.31.255.*' -or $_.IPAddress -like 'fd7a:6d61:726b:ffff:*'}).Count){throw 'capture address collision'}`, nil)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	r := &ring{dll: windows.NewLazyDLL(filepath.Join(filepath.Dir(exe), "wintun.dll"))}
 	if err = r.dll.Load(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	nonce := make([]byte, 16)
 	if _, err = rand.Read(nonce); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	name := "Marko-" + hex.EncodeToString(nonce)
+	name := "Interconn-" + hex.EncodeToString(nonce)
 	n, _ := windows.UTF16PtrFromString(name)
-	kind, _ := windows.UTF16PtrFromString("MarkoForward")
+	kind, _ := windows.UTF16PtrFromString("InterconnForward")
 	r.adapter, err = r.call("WintunCreateAdapter", uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), 0)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	fail := func(e error) (io.ReadWriteCloser, error) { r.Close(); return nil, e }
+	fail := func(e error) (io.ReadWriteCloser, string, error) { r.Close(); return nil, "", e }
 	r.session, err = r.call("WintunStartSession", r.adapter, 0x800000)
 	if err != nil {
 		return fail(err)
@@ -252,11 +253,57 @@ if(@(Get-NetIPAddress | Where-Object {$_.IPAddress -like '172.31.255.*' -or $_.I
 			_, e := powershell(routeScript, map[string]any{"Name": name, "Routes": strs, "V4": u.IPv4, "V6": u.IPv6})
 			return e
 		}); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	// On route failure CloseAdapter removes only this freshly created interface.
-	return r, nil
+	return r, name, nil
+}
+
+func isOwnedAdapterName(name string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(name, "Interconn-"):
+		rest = strings.TrimPrefix(name, "Interconn-")
+	case strings.HasPrefix(name, "Marko-"):
+		rest = strings.TrimPrefix(name, "Marko-")
+	default:
+		return false
+	}
+	if len(rest) != 32 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeOwnedAdapter(name string) error {
+	if !isOwnedAdapterName(name) {
+		return fmt.Errorf("refusing to remove non-owned adapter name")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	dll := windows.NewLazyDLL(filepath.Join(filepath.Dir(exe), "wintun.dll"))
+	if err = dll.Load(); err != nil {
+		return err
+	}
+	n, _ := windows.UTF16PtrFromString(name)
+	adapter, _, callErr := dll.NewProc("WintunOpenAdapter").Call(uintptr(unsafe.Pointer(n)))
+	if adapter == 0 {
+		if callErr == windows.ERROR_FILE_NOT_FOUND || callErr == windows.ERROR_NOT_FOUND {
+			return nil
+		}
+		return fmt.Errorf("WintunOpenAdapter(%s): %w", name, callErr)
+	}
+	_, _, _ = dll.NewProc("WintunCloseAdapter").Call(adapter)
+	return nil
 }
 func (r *ring) Read(b []byte) (int, error) {
 	r.entry.Lock()

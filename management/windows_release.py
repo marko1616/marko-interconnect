@@ -23,7 +23,9 @@ ASSETS = (
      {'wintun/bin/amd64/wintun.dll': 'wintun.dll', 'wintun/LICENSE.txt': 'licenses/wintun.txt'}),
 )
 CLIENT = 'marko-interconnect-dispatcher-client.exe'
-GUI = 'Marko.exe'
+GUI = 'interconn-client.exe'
+NATIVE_UI = 'interconn-client-ui.exe'
+RELEASE_ZIP = 'interconn-client-windows-x64.zip'
 
 
 def verified_asset(cache, url, digest):
@@ -60,13 +62,13 @@ def build_windows_release(root, source_revision=None):
     from .windows_desktop import build_desktop
     desktop = build_desktop(root)
     binaries = root / 'client/target' / TARGETS['windows'] / 'release'
-    dest = dist / 'marko-windows-x64.zip'
+    dest = dist / RELEASE_ZIP
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
         stage = Path(tmp) / 'payload'; stage.mkdir()
         (stage / 'bin').mkdir()
         shutil.copy2(binaries / CLIENT, stage / 'bin' / CLIENT)
         shutil.copy2(capture, stage / 'bin/marko-capture.exe')
-        shutil.copy2(desktop, stage / 'bin/Marko.Native.exe')
+        shutil.copy2(desktop, stage / 'bin' / NATIVE_UI)
         for archive, members in assets:
             with ZipFile(archive) as src:
                 for member, name in members.items():

@@ -14,10 +14,10 @@ pub(super) fn object(raw: &[u8], boundary: &str) -> Result<Value, String> {
         "UTF-8"
     };
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!(
-        "{boundary}：JSON 解碼失敗；encoding={encoding}, bytes={}, category={:?}, line={}, column={}。未記錄輸入內容；可在視窗重試。",
+        "{boundary}: JSON decode failed (encoding={encoding}, bytes={}, category={:?}, line={}, column={}). Payload content was not logged; retry in the window.",
         raw.len(), e.classify(), e.line(), e.column()))?;
     if !v.is_object() {
-        return Err(format!("{boundary}：需要 JSON object；未記錄輸入內容"));
+        return Err(format!("{boundary}: expected a JSON object (content not logged)"));
     }
     Ok(v)
 }

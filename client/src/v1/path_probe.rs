@@ -40,9 +40,9 @@ fn exchange(
 ) -> Result<String, String> {
     let name = pair
         .egress_name()
-        .ok_or("出口探測缺少明確介面綁定；未修改路由")?;
+        .ok_or("Path probe requires an explicit interface binding; no routes were modified")?;
     if dial.credentials("direct").is_none() {
-        return Err("出口探測缺少綁定 direct 拨號；不回退系統直連".into());
+        return Err("Path probe is missing a bound direct outbound; refusing system direct fallback".into());
     }
     let direct = dial.config()["outbounds"]
         .as_array()
@@ -53,42 +53,42 @@ fn exchange(
             && d.get("detour").is_none()
     }) {
         return Err(
-            "出口探測 direct 沒有精確綁定所選介面或仍有 detour；未採用代理／其他出口作證明".into(),
+            "Path probe direct outbound is not strictly bound to the selected interface or has a detour; refusing proxy/other-uplink proof".into(),
         );
     }
 
     let (ip, _) = pair
         .policy()
         .doh(Dns::Bootstrap, &Route::Direct)
-        .ok_or("缺少 bootstrap DoH 探測目的")?;
+        .ok_or("Missing bootstrap DoH probe target")?;
     let target_family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
     if let Some(families) = pair.egress_families() {
         if !families.supports(ip) {
             return Err(format!(
-                "出口「{name}」目前僅確認 {} 可用，但 bootstrap DoH 目標 {ip} 為 {target_family}。影響：無法透過此出口驗證連通性，未修改路由。下一步：恢復此出口的 {target_family} 連線，或改選具備 {target_family} 的出口。",
+                "Uplink '{name}' currently confirms only {} usable, but bootstrap DoH target {ip} is {target_family}. Impact: connectivity cannot be verified on this uplink; no routes were modified. Next step: restore {target_family} connectivity on this uplink or select an uplink with {target_family}.",
                 families.label()
             ));
         }
     }
     let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut nonce).map_err(|_| "無法產生探測 nonce")?;
+    getrandom::getrandom(&mut nonce).map_err(|_| "Failed to generate probe nonce")?;
     let q =
-        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>() + ".marko-preflight.invalid";
-    let request = dns_wire::query(&q, 1).map_err(|_| "無法建立出口探測")?;
+        nonce.iter().map(|b| format!("{b:02x}")).collect::<String>() + ".interconn-preflight.invalid";
+    let request = dns_wire::query(&q, 1).map_err(|_| "Failed to build path probe query")?;
     // The configured numeric bootstrap endpoint is reached through the actual sing-box
     // direct outbound with bind_interface; no proxy selection or OS DNS fallback.
     dns.exchange(pair.policy(),dial,addr,Dns::Bootstrap,&Route::Direct,&request)
-        .map_err(|e|format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 失敗（{}）。影響：本次未套用或已撤回路由。下一步：確認該出口對 {ip}:443 的連通性，或改選其他出口。",e.kind()))?;
+        .map_err(|e|format!("Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' failed ({}). Impact: routes were not applied or were rolled back. Next step: verify connectivity to {ip}:443 on this uplink or choose another uplink.",e.kind()))?;
     let note = match pair.egress_families() {
         Some(f) if f.ipv4() && f.ipv6() => {
             let other = if ip.is_ipv4() { "IPv6" } else { "IPv4" };
-            format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功；{other} 已通過本機 socket 綁定確認，尚未執行 {other} 遠端探測。")
+            format!("Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' succeeded; {other} passed local socket-bind check (remote {other} probe not run).")
         }
         Some(f) => format!(
-            "經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功（此出口啟用：{}）。",
+            "Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' succeeded (active families: {}).",
             f.label()
         ),
-        None => format!("經出口「{name}」連線 {target_family} bootstrap DoH ({ip}) 成功。"),
+        None => format!("Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' succeeded."),
     };
     Ok(note)
 }
@@ -101,17 +101,17 @@ pub(super) fn verify(
     let (ip, _) = pair
         .policy()
         .doh(Dns::Bootstrap, &Route::Direct)
-        .ok_or("缺少 bootstrap DoH")?;
+        .ok_or("Missing bootstrap DoH target")?;
     let result = if permitted_target(pair, ip) {
         exchange(pair, dial, addr, &DnsRuntime::new())
     } else {
         Err(format!(
-            "bootstrap DoH 目標 {ip} 屬於本機／私網／捕獲網段，不能作為外網出口探測目標。"
+            "Bootstrap DoH target {ip} is in a local, private, or capture range and cannot be used for external uplink probing."
         ))
     };
     let note = match &result {
-        Ok(s) => format!("{phase}：{s}"),
-        Err(e) => format!("{phase}：{e}"),
+        Ok(s) => format!("{phase}: {s}"),
+        Err(e) => format!("{phase}: {e}"),
     };
     super::diagnostics::path_note(&note);
     result.map(|_| ())
@@ -122,7 +122,7 @@ pub(super) fn before_change(pair: &Pair, exe: &Path) -> Result<(), String> {
             if !families.supports(ip) {
                 let target_family = if ip.is_ipv4() { "IPv4" } else { "IPv6" };
                 let msg = format!(
-                    "套用前探測：出口「{name}」目前僅確認 {} 可用，但 bootstrap DoH 目標 {ip} 為 {target_family}。影響：未啟動核心，未修改路由。下一步：確認此出口的 {target_family} 連線，或改選具備 {target_family} 的出口。",
+                    "Pre-apply probe: uplink '{name}' currently confirms only {} usable, but bootstrap DoH target {ip} is {target_family}. Impact: core was not started and routes were not modified. Next step: verify {target_family} connectivity on this uplink or choose another uplink.",
                     families.label()
                 );
                 super::diagnostics::path_note(&msg);
@@ -131,8 +131,8 @@ pub(super) fn before_change(pair: &Pair, exe: &Path) -> Result<(), String> {
         }
     }
     let (_core, addr, dial) = forward::start_core(pair, exe)
-        .map_err(|e| format!("啟動探測用 sing-box 失敗：{e}。影響：未修改既有路由。"))?;
-    verify(pair, &dial, addr, "套用前探測")
+        .map_err(|e| format!("Failed to start probe sing-box core: {e}. Impact: existing routes were not modified."))?;
+    verify(pair, &dial, addr, "Pre-apply probe")
 }
 
 // Owning T is essential: a failed post-route probe drops ONLY this activation's resources.
@@ -140,9 +140,9 @@ pub(super) fn checked_capture<T>(
     mut probe: impl FnMut(bool) -> Result<(), String>,
     start: impl FnOnce() -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-    probe(false).map_err(|_| "套用前出口探測失敗；未安裝捕獲路由")?;
+    probe(false).map_err(|_| "Pre-apply uplink probe failed; capture routes were not installed")?;
     let owned = start()?;
-    probe(true).map_err(|_| "捕獲後出口探測失敗；已回收本次捕獲介面並恢復路由")?;
+    probe(true).map_err(|_| "Post-capture uplink probe failed; owned capture adapter was closed and routes restored")?;
     Ok(owned)
 }
 
@@ -186,7 +186,7 @@ mod tests {
         .unwrap();
         let err = before_change(&pair, Path::new("/nonexistent-sing-box")).unwrap_err();
         assert!(
-            err.contains("僅 IPv6") && err.contains("223.5.5.5"),
+            err.contains("IPv6 only") && err.contains("223.5.5.5"),
             "{err}"
         );
     }

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Text;
 
 namespace MarkoDesktop {
@@ -24,7 +26,7 @@ public sealed class PortablePipeException:IOException {
  }
  static string FormatFull(string stage,string message,int? win32Error,int? brokerExitCode){
   var b=new StringBuilder();
-  if(!String.IsNullOrEmpty(stage))b.Append("階段：").Append(stage).Append("；");
+  if(!String.IsNullOrEmpty(stage))b.Append("Stage: ").Append(stage).Append("; ");
   b.Append(message);
   if(win32Error.HasValue)b.Append(" [Win32 ").Append(win32Error.Value).Append("]");
   if(brokerExitCode.HasValue)b.Append(" [ExitCode ").Append(brokerExitCode.Value).Append("]");
@@ -79,84 +81,164 @@ public static class PortablePipePolicy {
  public static string DescribeBrokerExit(int exitCode,string stderr){
   string reason;
   switch(exitCode){
-   case 21:reason="桌面元件完整性校驗或鎖定失敗";break;
-   case 22:reason="便攜元件雜湊校驗失敗或缺少必要檔案";break;
-   case 23:reason="控制程序 Windows 使用者身分不一致（未啟動網路工作或保存憑證）";break;
-   case 24:reason="控制程序無法監看 GUI 父程序生命週期";break;
-   case 25:reason="此資料夾鎖定失敗或正由另一個便攜視窗使用";break;
-   case 26:reason="便攜控制管道建立或 ACL 套用失敗";break;
-   case 27:reason="便攜控制管道輪詢失敗";break;
-   default:reason="便攜控制程序異常結束";break;
+   case 21:reason="Desktop UI integrity check or file lock failed";break;
+   case 22:reason="Portable component hash verification failed or required file is missing";break;
+   case 23:reason="Elevated broker Windows user SID did not match (no runtime started or credential saved)";break;
+   case 24:reason="Broker could not watch the GUI parent process lifecycle";break;
+   case 25:reason="Portable folder lock failed or is held by another running window (click Recover if a previous window crashed)";break;
+   case 26:reason="Portable control pipe creation or ACL setup failed";break;
+   case 27:reason="Portable control pipe poll failed";break;
+   default:reason="Portable broker process exited unexpectedly";break;
   }
   string clean=SanitizeStderr(stderr);
-  return String.IsNullOrEmpty(clean)?reason:reason+"；詳情："+clean;
+  return String.IsNullOrEmpty(clean)?reason:reason+"; detail: "+clean;
  }
 
  public static PortablePipeException OpenFailure(PipeOpenDecision decision,int win32Error,string nativeMessage,bool elevated){
-  string sys=String.IsNullOrEmpty(nativeMessage)?"":("（"+nativeMessage.Trim()+"）");
+  string sys=String.IsNullOrEmpty(nativeMessage)?"":(" ("+nativeMessage.Trim()+")");
   switch(decision){
    case PipeOpenDecision.FailAccessDenied:
     return new PortablePipeException(
-     "開啟便攜控制管道",
-     "拒絕存取便攜控制管道"+sys+"；未降低 ACL 或對端身分驗證"+(elevated?"（已提升模式）":""),
+     "Opening portable control pipe",
+     "Access denied opening portable control pipe"+sys+"; ACL and peer verification were not weakened"+(elevated?" (elevated mode)":""),
      win32Error);
    case PipeOpenDecision.FailTimeoutNotReady:
     return new PortablePipeException(
-     "等待便攜控制管道就緒",
-     "等待控制管道就緒逾時，控制程序仍在執行但尚未建管"+sys,
+     "Waiting for portable control pipe",
+     "Timed out waiting for control pipe readiness while broker process is still running"+sys,
      win32Error);
    case PipeOpenDecision.FailTimeoutBusy:
     return new PortablePipeException(
-     "等待便攜控制管道釋放",
-     "控制管道持續忙碌逾時，上一筆請求尚未釋放管道"+sys,
+     "Waiting for busy control pipe",
+     "Timed out waiting for busy control pipe to release its previous request"+sys,
      win32Error);
    default:
     return new PortablePipeException(
-     "開啟便攜控制管道",
-     "無法開啟便攜控制管道"+sys,
+     "Opening portable control pipe",
+     "Unable to open portable control pipe"+sys,
      win32Error);
   }
  }
 
  public static PortablePipeException PeerVerificationFailure(int? win32Error,string nativeMessage,uint actualPid,int expectedPid){
   if(win32Error.HasValue){
-   string sys=String.IsNullOrEmpty(nativeMessage)?"":("（"+nativeMessage.Trim()+"）");
+   string sys=String.IsNullOrEmpty(nativeMessage)?"":(" ("+nativeMessage.Trim()+")");
    return new PortablePipeException(
-    "驗證控制程序身分 (PID)",
-    "無法讀取控制管道伺服器 PID"+sys+"；未傳送憑證",
+    "Verifying broker peer identity (PID)",
+    "Failed to query control pipe server PID"+sys+"; credentials were not transmitted",
     win32Error.Value);
   }
   return new PortablePipeException(
-   "驗證控制程序身分 (PID)",
-   "管道對端程序（PID "+actualPid+"）不是本視窗啟動的控制程序（PID "+expectedPid+"）；未傳送憑證");
+   "Verifying broker peer identity (PID)",
+   "Control pipe peer PID ("+actualPid+") does not match the broker started by this window (PID "+expectedPid+"); credentials were not transmitted");
  }
 
- public static bool CanReuseSession(bool disposed,bool brokerExited,bool everConnected,bool connectFailed){
-  if(disposed||brokerExited)return false;
+ public static bool CanReuseSession(bool disposed,bool brokerExited,bool everConnected,bool connectFailed,bool broken){
+  if(disposed||brokerExited||broken)return false;
   if(!everConnected&&connectFailed)return false;
   return true;
  }
 
- public static bool ShouldWaitShutdownOnDispose(bool brokerExited,bool everConnected,bool connectFailed){
-  if(brokerExited)return false;
+ public static bool CanReuseSession(bool disposed,bool brokerExited,bool everConnected,bool connectFailed){
+  return CanReuseSession(disposed,brokerExited,everConnected,connectFailed,false);
+ }
+
+ public static bool ShouldWaitShutdownOnDispose(bool brokerExited,bool everConnected,bool connectFailed,bool broken){
+  if(brokerExited||broken)return false;
   if(!everConnected&&connectFailed)return false;
   return everConnected;
  }
 
+ public static bool ShouldWaitShutdownOnDispose(bool brokerExited,bool everConnected,bool connectFailed){
+  return ShouldWaitShutdownOnDispose(brokerExited,everConnected,connectFailed,false);
+ }
+
  public static string FormatTransportError(bool isPipeSession,string stage,string message){
   if(isPipeSession){
-   if(!String.IsNullOrEmpty(message)&&message.StartsWith("階段："))return "便攜控制管道失敗（"+message+"）";
-   if(!String.IsNullOrEmpty(stage))return "便攜控制管道失敗（階段："+stage+"）："+message;
-   return "便攜控制管道失敗："+message;
+   if(!String.IsNullOrEmpty(message)&&message.StartsWith("Stage: "))return "Portable control pipe failed ("+message+")";
+   if(!String.IsNullOrEmpty(stage))return "Portable control pipe failed (Stage: "+stage+"): "+message;
+   return "Portable control pipe failed: "+message;
   }
-  if(!String.IsNullOrEmpty(stage))return "worker stdout（階段："+stage+"）："+message;
-  return "worker stdout："+message;
+  if(!String.IsNullOrEmpty(stage))return "worker stdout (Stage: "+stage+"): "+message;
+  return "worker stdout: "+message;
  }
 
  public static string FormatInvalidJsonError(bool isPipeSession){
   return isPipeSession
-   ?"便攜控制管道回覆不是有效 JSON（未記錄內容）"
-   :"worker → GUI stdout 不是有效 JSON（未記錄內容）";
+   ?"Portable control pipe reply is not valid JSON (content not logged)"
+   :"worker -> GUI stdout is not valid JSON (content not logged)";
+ }
+
+ public static string ValidateMixedListenerInputs(string listenAddr,string portText,bool allowLan,bool authRequired,string username,string password,out string normalizedAddr,out int port,out string normalizedUser){
+  normalizedAddr="";port=0;normalizedUser="";
+  string addr=(listenAddr??"").Trim();
+  if(addr.Length==0)addr=allowLan?"0.0.0.0":"127.0.0.1";
+  IPAddress ip;
+  if(!IPAddress.TryParse(addr,out ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork)
+   return "Listen address must be a valid IPv4 address (e.g. 127.0.0.1 or 0.0.0.0).";
+  if(!IPAddress.IsLoopback(ip)&&!allowLan)
+   return "Non-loopback listen address requires enabling 'Allow LAN sharing' explicitly.";
+  if(allowLan&&!authRequired)
+   return "LAN sharing requires proxy authentication (username and password).";
+  string ptxt=(portText??"").Trim();
+  if(ptxt.Length==0){port=0;}
+  else if(!Int32.TryParse(ptxt,out port)||port<0||port>65535)
+   return "Listen port must be 0 (auto) or 1-65535.";
+  string u=(username??"").Trim();
+  if(u.Length==0)u="interconn";
+  if(authRequired){
+   if(u.Length>64)return "Proxy username must be 1-64 ASCII characters without ':'.";
+   foreach(char c in u)if(c<33||c>126||c==':')return "Proxy username must be 1-64 printable ASCII characters without spaces or ':'.";
+  }
+  string pw=(password??"").Trim();
+  if(pw.Length>0){
+   if(pw.Length<8||pw.Length>128)return "Proxy password must be 8-128 printable ASCII characters (or leave blank to auto-generate/keep).";
+   foreach(char c in pw)if(c<33||c>126)return "Proxy password must contain only printable ASCII characters without spaces.";
+  }
+  normalizedAddr=ip.ToString();
+  normalizedUser=u;
+  return "";
+ }
+
+ public static string FormatStatusSummary(bool mixedRunning,string listenAddr,int port,bool allowLan,bool authRequired,bool tunEnabled,bool tunRunning,bool wgConfigured,string wgState,string device){
+  string addr=String.IsNullOrEmpty(listenAddr)?"127.0.0.1":listenAddr;
+  string mixedPart=mixedRunning
+   ?("Mixed HTTP/SOCKS5: Running ("+addr+":"+port+", Auth: "+(authRequired?"On":"Off")+", LAN: "+(allowLan?"On":"Off")+")")
+   :("Mixed HTTP/SOCKS5: Stopped (configured "+addr+":"+(port>0?port.ToString():"auto")+")");
+  string tunPart=tunEnabled
+   ?(tunRunning?"TUN Capture: Running (Mixed proxy also active)":"TUN Capture: Enabled / Stopped")
+   :"TUN Capture: Off (apps must configure a proxy)";
+  string wgPart=wgConfigured?("WG: "+(String.IsNullOrEmpty(wgState)?"Stopped":wgState)):"WG: Not configured";
+  return mixedPart+"  |  "+tunPart+"\r\n"+wgPart+"  |  Device: "+(String.IsNullOrEmpty(device)?"(not connected)":device);
+ }
+
+ public static string FormatRecoveryPreview(bool needed,bool foreignIgnored,bool requiresElevation,string summary,string[] itemLabels,string preserves){
+  var lines=new List<string>();
+  lines.Add(summary);
+  if(needed&&itemLabels!=null&&itemLabels.Length>0){
+   lines.Add("Planned actions (scoped to this portable folder only):");
+   foreach(string item in itemLabels)lines.Add("  - "+item);
+  }
+  if(requiresElevation)lines.Add("Elevation: one-shot UAC approval will be requested to stop an owned elevated process or remove an owned capture adapter.");
+  if(!String.IsNullOrEmpty(preserves))lines.Add("Preserved: "+preserves);
+  if(foreignIgnored)lines.Add("Safety: foreign folder state was ignored; no other instance will be modified.");
+  return String.Join("\r\n",lines);
+ }
+
+ public static string FormatRecoveryResult(string[] cleaned,string[] remaining,string preserves,bool readyToStart,string summary){
+  var lines=new List<string>();
+  lines.Add(summary);
+  if(cleaned!=null&&cleaned.Length>0){
+   lines.Add("Cleaned:");
+   foreach(string c in cleaned)lines.Add("  - "+c);
+  }
+  if(remaining!=null&&remaining.Length>0){
+   lines.Add("Still active (retry Recover):");
+   foreach(string r in remaining)lines.Add("  - "+r);
+  }
+  if(!String.IsNullOrEmpty(preserves))lines.Add("Preserved: "+preserves);
+  lines.Add("Restart status: "+(readyToStart?"Ready to start / retry.":"Not yet clean; retry Recover before starting."));
+  return String.Join("\r\n",lines);
  }
 
  // Shared production open -> verify peer PID -> exchange state machine used by PortableSession
@@ -170,13 +252,13 @@ public static class PortablePipePolicy {
   Action<string> onStage,
   Action onVerifiedPeer){
   if(request==null||request.Length==0||request.Length>4096)
-   throw new PortablePipeException("編碼便攜控制請求","便攜控制請求大小無效（上限 4096 位元組，未記錄內容）");
+   throw new PortablePipeException("Encoding portable control request","Portable control request size is invalid (limit 4096 bytes; content not logged)");
   object handle=null;
-  onStage("等待便攜控制管道就緒");
+  onStage("Waiting for portable control pipe");
   while(true){
    if(transport.BrokerHasExited){
     throw new PortablePipeException(
-     "啟動便攜控制程序",
+     "Starting portable broker",
      DescribeBrokerExit(transport.BrokerExitCode,transport.ReadBrokerStderr()),
      null,
      transport.BrokerExitCode);
@@ -185,26 +267,26 @@ public static class PortablePipePolicy {
    if(err==0&&handle!=null)break;
    if(transport.BrokerHasExited){
     throw new PortablePipeException(
-     "啟動便攜控制程序",
+     "Starting portable broker",
      DescribeBrokerExit(transport.BrokerExitCode,transport.ReadBrokerStderr()),
      null,
      transport.BrokerExitCode);
    }
    PipeOpenDecision decision=EvaluateOpenAttempt(err,elapsedSeconds(),waitBudgetSeconds);
    if(decision==PipeOpenDecision.RetryNotReady){
-    onStage("等待便攜控制管道就緒");
+    onStage("Waiting for portable control pipe");
     transport.Sleep(RetryPollMilliseconds);
     continue;
    }
    if(decision==PipeOpenDecision.RetryBusy){
-    onStage("等待便攜控制管道釋放");
+    onStage("Waiting for busy control pipe");
     transport.Sleep(RetryPollMilliseconds);
     continue;
    }
    throw OpenFailure(decision,err,formatWin32Message(err),transport.Elevated);
   }
   try{
-   onStage("驗證控制程序身分 (PID)");
+   onStage("Verifying broker peer identity (PID)");
    uint serverPid;
    int pidErr=transport.TryGetServerPid(handle,out serverPid);
    if(pidErr!=0)throw PeerVerificationFailure(pidErr,formatWin32Message(pidErr),0,transport.BrokerPid);

@@ -103,7 +103,7 @@ pub(super) fn path_note(text: &str) {
         *b = text.chars().take(2048).collect();
     }
     if let Ok(mut b) = buffer().lock() {
-        b.push_str("\n出口探測：");
+        b.push_str("\nPath probe: ");
         b.extend(text.chars().take(2048));
         if b.len() > 16384 {
             let at = b

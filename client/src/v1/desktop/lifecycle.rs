@@ -56,7 +56,7 @@ pub(super) fn configure(
             Ok::<_, String>(())
         })();
         return Err(format!(
-            "候選失敗：{e}；已恢復舊設定，重新啟動結果：{recovered:?}"
+            "Candidate configuration failed: {e}; previous settings restored, restart result: {recovered:?}"
         ));
     }
     Ok(())
@@ -106,7 +106,9 @@ mod tests {
         Preferences {
             profile: profile.into(),
             mode: Mode::Capture,
+            tun_capture: Some(true),
             uplink: "Bridge".into(),
+            mixed: super::super::MixedListenerConfig::default(),
         }
     }
     #[test]

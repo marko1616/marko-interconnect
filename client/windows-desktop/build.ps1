@@ -8,6 +8,6 @@ $trees=[Microsoft.CodeAnalysis.SyntaxTree[]]@(Get-ChildItem $PSScriptRoot -Filte
 })
 $refs=[Microsoft.CodeAnalysis.MetadataReference[]]@(Get-ChildItem $References -Filter '*.dll' | Where-Object {$_.Name -notin @('System.EnterpriseServices.Wrapper.dll','System.EnterpriseServices.Thunk.dll')} | ForEach-Object {[Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($_.FullName)})
 $options=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::WindowsApplication).WithPlatform([Microsoft.CodeAnalysis.Platform]::X64).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
-$c=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('Marko.Native',$trees,$refs,$options)
+$c=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('interconn-client-ui',$trees,$refs,$options)
 $f=[IO.File]::Create($Output)
 try {$r=$c.Emit($f);if(-not $r.Success){throw (($r.Diagnostics|ForEach-Object ToString)-join "`n")}} finally {$f.Dispose()}

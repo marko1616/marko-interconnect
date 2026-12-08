@@ -12,6 +12,7 @@ use std::{
 pub(super) struct Capture {
     child: Child,
     input: Option<ChildStdin>,
+    adapter_name: Option<String>,
 }
 impl Capture {
     #[cfg(test)]
@@ -21,11 +22,12 @@ impl Capture {
         password: &str,
         private: Vec<String>,
     ) -> Result<Self, &'static str> {
-        Self::start_bound(exe, port, password, private, "")
+        Self::start_bound(exe, port, "marko", password, private, "")
     }
     pub(super) fn start_bound(
         exe: &Path,
         port: u16,
+        username: &str,
         password: &str,
         private: Vec<String>,
         egress: &str,
@@ -42,9 +44,15 @@ impl Capture {
         let mut child = Self {
             child: cmd.spawn().map_err(|_| "capture helper unavailable")?,
             input: None,
+            adapter_name: None,
         };
         if let Some(stderr) = child.child.stderr.take() {
-            super::diagnostics::capture(stderr, vec![password.to_owned()], "capture");
+            let secrets = if password.is_empty() {
+                Vec::new()
+            } else {
+                vec![password.to_owned()]
+            };
+            super::diagnostics::capture(stderr, secrets, "capture");
         }
         child.input = child.child.stdin.take();
         let input = child.input.as_mut().ok_or("missing capture input")?;
@@ -52,6 +60,7 @@ impl Capture {
             &mut *input,
             &serde_json::json!({
                 "Ingress": format!("{}:{port}", Ipv4Addr::LOCALHOST),
+                "Username": username,
                 "Password": password,
                 "Private": private,
                 "Egress": egress,
@@ -66,17 +75,39 @@ impl Capture {
         thread::spawn(move || {
             let mut line = Vec::new();
             let mut reader = BufReader::new(stdout);
-            // The helper has one fixed, bounded readiness response.
+            // The helper has one fixed, bounded readiness response: "ready\n" or "ready <adapter>\n".
             use std::io::Read;
-            let ok =
-                reader.by_ref().take(7).read_until(b'\n', &mut line).is_ok() && line == b"ready\n";
-            let _ = tx.send(ok);
+            let parsed = if reader.by_ref().take(96).read_until(b'\n', &mut line).is_ok() {
+                if let Ok(text) = std::str::from_utf8(&line) {
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if trimmed == "ready" {
+                        Some(None)
+                    } else {
+                        trimmed
+                            .strip_prefix("ready ")
+                            .filter(|n| !n.is_empty() && n.len() <= 64)
+                            .map(|n| Some(n.to_owned()))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = tx.send(parsed);
         });
-        if rx.recv_timeout(Duration::from_secs(25)) != Ok(true) {
-            return Err("capture ring did not become ready");
+        match rx.recv_timeout(Duration::from_secs(25)) {
+            Ok(Some(adapter)) => child.adapter_name = adapter,
+            _ => return Err("capture ring did not become ready"),
         }
         child.check()?;
         Ok(child)
+    }
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+    pub(super) fn adapter_name(&self) -> Option<&str> {
+        self.adapter_name.as_deref()
     }
     pub(super) fn check(&mut self) -> Result<(), &'static str> {
         match self.child.try_wait() {

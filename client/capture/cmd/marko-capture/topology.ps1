@@ -26,7 +26,7 @@ if((Get-Command Get-VMSwitch -ErrorAction SilentlyContinue) -and (Get-Command Ge
    if($reason -eq 'verified'){$links[[string]$n[0].ifIndex]=@($members | ForEach-Object {[uint32]$_.ifIndex})}
   }
  } catch {$probe.hyperv='failed';$warnings+=('Hyper-V association: '+$_.Exception.Message)}
-} else {$warnings+='Hyper-V 管理查詢命令不可用；提升權限不會補上缺失模組。'}
+} else {$warnings+='Hyper-V management cmdlets are unavailable; elevation will not install missing modules.'}
 # Snapshot once: avoid four CIM round trips for every hidden/tunnel adapter.
 $addresses=@(Get-NetIPAddress -ErrorAction Stop)
 $routes=@(Get-NetRoute -ErrorAction Stop)
@@ -39,6 +39,6 @@ $rows=@(foreach($a in $all){
  $linked=$links.ContainsKey([string]$i)
  @{name=$a.Name;index=[uint32]$i;guid=$a.InterfaceGuid.ToString();up=($a.Status -eq 'Up');physical=($physical.ifIndex -contains $i);ipv4=$v4;ipv6=$v6;external=$linked;management_os=$linked;members=@(if($linked){$links[[string]$i]})}
 })
-$stale=@($all | Where-Object {$_.Name -like 'Marko-*' -or $_.Name -eq 'MarkoV1ForwardTun'} | ForEach-Object {$_.Name})
+$stale=@($all | Where-Object {$_.Name -like 'Interconn-*' -or $_.Name -like 'Marko-*' -or $_.Name -eq 'MarkoV1ForwardTun'} | ForEach-Object {$_.Name})
 $collision=@($addresses | Where-Object {$_.IPAddress -like '172.31.255.*' -or $_.IPAddress -like 'fd7a:6d61:726b:ffff:*'} | ForEach-Object {$_.InterfaceAlias})
 @{adapters=$rows;stale=$stale;collision=$collision;warnings=$warnings;probe=$probe}|ConvertTo-Json -Depth 6 -Compress
