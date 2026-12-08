@@ -7,12 +7,17 @@ using System.Windows.Forms;
 namespace MarkoDesktop {
 sealed class MainForm:Form {
  readonly string exe;Worker job;PortableSession session,probeSession;bool serviceMode,wgConfigured,closing,closeReady,transitioning,forwardRunning,resumeAfterConfigure;string draftProfile="";CheckBox services,adopt,tunCheck,allowLan,authReq;object preflight,nodes,lastRecovery;bool installed,connected,suppress,dirty,wgRunning,pollPaused;
- string lastApiReadFailure; string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
+ string tunEvents=""; ComboBox logLevel; string lastApiReadFailure; string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
  Label title,network,summary,baseLabel,tokenLabel,tunHint,mixedLabel;TextBox api,token,listenAddr,listenPort,proxyUser,proxyPass,detail;ComboBox profile,uplink,group,member;
  Button next,rescan,bridge,recoverTop,enable,forward,wg,allStop,apply,retry,settings,upgrade,remove,cancel,recover,copy,export;
  readonly List<Control> mutating=new List<Control>();
  public MainForm(string backend){exe=backend;Text="interconn-client";ClientSize=new Size(960,860);MinimumSize=new Size(976,899);StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",9.5f);BackColor=Color.FromArgb(245,247,250);AutoScaleMode=AutoScaleMode.Dpi;
   title=L("interconn-client / Portable",24,14,500,34);title.Font=new Font(Font.FontFamily,16,FontStyle.Bold);
+  title.Width=300; L("TUN log:",324,20,68,24);logLevel=C(392,17,134);
+  logLevel.Items.AddRange(new object[]{"Off","Errors","Debug"});logLevel.SelectedItem="Errors";
+  string levelFile=Path.Combine(Path.GetDirectoryName(exe),"data","tun-log-level.txt");
+  try{if(File.Exists(levelFile)){string level=File.ReadAllText(levelFile).Trim();if(logLevel.Items.Contains(level))logLevel.SelectedItem=level;}}catch(IOException){}
+  logLevel.SelectionChangeCommitted+=(s,e)=>{try{Directory.CreateDirectory(Path.GetDirectoryName(levelFile));File.WriteAllText(levelFile,(string)logLevel.SelectedItem,new System.Text.UTF8Encoding(false));}catch(Exception ex){Error("Cannot save TUN log level: "+ex.Message);}};
   recoverTop=B("Recover",540,14,120,StartRecover);bridge=B("Elevated Check",670,14,135,()=>Begin("preflight_admin",Json.Map(),"preflight"));rescan=B("Rescan",815,14,120,()=>Begin("preflight",Json.Map(),"preflight"));
   network=L("Scanning local adapters and default routes...",24,52,912,38);
   baseLabel=L("Connection string (interconn://...) or HTTPS API base URL",24,94,540,22);api=I(24,118,912);
@@ -159,7 +164,7 @@ sealed class MainForm:Form {
   Begin("recover",Json.Map(),"recover");
  }
  Dictionary<Control,bool> saved;
- async void Begin(string action,object payload,string kind){if(job!=null||transitioning)return;transitioning=true;if(kind!="nodes"){lastAction=action;lastPayload=payload;lastKind=kind;}pollPaused=false;
+ async void Begin(string action,object payload,string kind){if(job!=null||transitioning)return;transitioning=true;if(kind!="nodes"&&kind!="status"){lastAction=action;lastPayload=payload;lastKind=kind;}pollPaused=false;
   try{
    if(!serviceMode&&(action=="install"||action=="control"||action=="forget")){
     string op=Json.Text(payload,"op");bool starts=action=="install"||op=="start"||op=="start_wg"||op=="configure";
@@ -178,10 +183,11 @@ sealed class MainForm:Form {
    }else if(!serviceMode&&action=="preflight_admin"){
     probeSession=new PortableSession(exe,true,true);job=new Worker(probeSession,"preflight",Json.Map(),kind);
    }else job=new Worker(exe,action,payload,kind,serviceMode);
+   if(kind=="status"||kind=="nodes")return;
    saved=mutating.ToDictionary(x=>x,x=>x.Enabled);foreach(var c in mutating)c.Enabled=false;cancel.Enabled=job.ReadOnly;retry.Enabled=rescan.Enabled=false;UseWaitCursor=true;detail.ForeColor=Color.FromArgb(45,55,70);detail.Text="Working ("+job.CurrentStage()+")...";
   }catch(Exception e){job=null;TaskError(kind,"Failed to start background task: "+e.Message);}finally{transitioning=false;}
  }
- void End(Worker w){if(w.Kind!="preflight"&&w.Kind!="status"&&w.Kind!="nodes")network.Text="Operation finished; see log below.";w.Dispose();job=null;if(probeSession!=null){var temp=probeSession;probeSession=null;System.Threading.Tasks.Task.Run(()=>{try{temp.Dispose();}catch{}});}UseWaitCursor=false;cancel.Enabled=false;retry.Enabled=rescan.Enabled=true;if(saved!=null)foreach(var kv in saved)kv.Key.Enabled=kv.Value;saved=null;}
+ void End(Worker w){if(w.Kind!="preflight"&&w.Kind!="status"&&w.Kind!="nodes")network.Text="Operation finished; see log below.";w.Dispose();job=null;if(w.Kind=="status"||w.Kind=="nodes")return;if(probeSession!=null){var temp=probeSession;probeSession=null;System.Threading.Tasks.Task.Run(()=>{try{temp.Dispose();}catch{}});}UseWaitCursor=false;cancel.Enabled=false;retry.Enabled=rescan.Enabled=true;if(saved!=null)foreach(var kv in saved)kv.Key.Enabled=kv.Value;saved=null;}
  void CancelProbe(){if(job==null||!job.ReadOnly)return;var w=job;End(w);preflight=null;next.Enabled=false;network.Text="Preflight canceled; no network changes were made.";Error("Preflight canceled. Impact: no network changes.");}
  void TickWorker(){try{
   if(job==null){
@@ -348,7 +354,9 @@ sealed class MainForm:Form {
   foreach(var c in new Control[]{profile,uplink,enable,forward,wg,allStop,apply,group,member,settings,copy})c.Enabled=true;
   wg.Visible=Json.Yes(v,"wg_configured");wgRunning=Json.Text(v,"wg")=="Running";wg.Text=wgRunning?"Stop WG (Stops Forward)":"Start WG";
   enable.Text="Start Forward";CredentialsVisible(false);
-  if(Json.Text(v,"path_probe")!="")detail.Text=Json.Text(v,"path_probe");
+  tunEvents=Json.Text(v,"tun_events")??"";string display=Json.Text(v,"path_probe");
+  if(tunEvents.Length>0 && (string)logLevel.SelectedItem!="Off")display+="\r\n"+tunEvents.Replace("\n","\r\n");
+  if(!String.IsNullOrEmpty(display)&&detail.Text!=display){detail.Text=display;detail.SelectionStart=detail.TextLength;detail.ScrollToCaret();}
   if(Json.Text(v,"forward")=="Stopped"&&!String.IsNullOrEmpty(Json.Text(v,"forward_error")))detail.Text=Json.Text(v,"forward_error");
  }
  void RenderNodes(object v){string keep=Convert.ToString(group.SelectedItem);suppress=true;nodes=v;group.Items.Clear();member.Items.Clear();foreach(var k in Json.Obj(Json.Get(v,"groups")).Keys)group.Items.Add(k);if(group.Items.Count>0){group.SelectedIndex=0;if(group.Items.Contains(keep))group.SelectedItem=keep;RenderMembers();}suppress=false;}
@@ -416,7 +424,7 @@ sealed class MainForm:Form {
  void Export(){
   string dir=Path.Combine(Path.GetDirectoryName(exe),"data","diagnostics");Directory.CreateDirectory(dir);
   string path=Path.Combine(dir,"interconn-client-"+DateTime.UtcNow.ToString("yyyyMMdd-HHmmss")+".json");
-  File.WriteAllText(path,Json.Codec.Serialize(Json.Map("topology",Json.Get(preflight,"topology"),"recovery",lastRecovery,"last_start_api_read_failure",lastApiReadFailure,"no_kill_switch",true)),new System.Text.UTF8Encoding(false));
+  File.WriteAllText(path,Json.Codec.Serialize(Json.Map("topology",Json.Get(preflight,"topology"),"recovery",lastRecovery,"tun_log_level",logLevel.SelectedItem,"tun_events",tunEvents,"last_start_api_read_failure",lastApiReadFailure,"no_kill_switch",true)),new System.Text.UTF8Encoding(false));
   detail.Text="Exported topology and recovery diagnostics (credentials and proxy passwords excluded): "+path;
  }
 }

@@ -6,6 +6,7 @@ package capture
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -67,8 +68,13 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 			return
 		}
 		dest = dest.Unmap()
+		target := netip.AddrPortFrom(dest, id.LocalPort)
+		flow := nextFlow.Add(1)
+		started := time.Now()
+		note(2, flow, "tcp_intercept", target, started, "", 0)
 		for _, prefix := range excluded {
 			if prefix.Contains(dest) {
+				note(1, flow, "excluded_prefix", target, started, "", 0)
 				r.Complete(true)
 				return
 			}
@@ -76,6 +82,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		var wait waiter.Queue
 		endpoint, e := r.CreateEndpoint(&wait)
 		if e != nil {
+			note(1, flow, "local_endpoint_failed", target, started, "", 0)
 			r.Complete(true)
 			return
 		}
@@ -87,20 +94,29 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 			uplink, err := cd.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dest, id.LocalPort).String())
 			cancel()
 			if err != nil {
+				outcome := "socks_dial_failed"
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					outcome = "socks_timeout"
+				}
+				note(1, flow, outcome, target, started, "", 0)
 				return
-			} // No direct fallback.
+			}
+			note(2, flow, "socks_connected", target, started, "", 0)
 			defer uplink.Close()
 			stop := context.AfterFunc(ctx, func() { client.Close(); uplink.Close() })
 			defer stop()
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				io.Copy(uplink, client)
+				n, _ := io.Copy(uplink, client)
+				note(2, flow, "copy_finished", target, started, "upload", n)
 				if u, ok := uplink.(*net.TCPConn); ok {
 					u.CloseWrite()
 				}
 			}()
-			io.Copy(client, uplink)
+			n, _ := io.Copy(client, uplink)
+			note(2, flow, "copy_finished", target, started, "download", n)
 			client.Close()
 			uplink.Close()
 			<-done

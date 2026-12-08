@@ -856,6 +856,8 @@ impl Broker {
                     "tun_running": tun_running,
                     "capture_adapter": capture_adapter,
                     "portable": true,
+                    "tun_events": crate::v1::diagnostics::snapshot().lines()
+                        .filter(|line| line.starts_with("capture: tun_event ")).collect::<Vec<_>>().join("\n"),
                     "path_probe": crate::v1::diagnostics::path_snapshot(),
                     "forward_error": if self.forward.as_ref().is_some_and(|x| !x.running()) {
                         crate::v1::diagnostics::snapshot()
