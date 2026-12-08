@@ -629,6 +629,8 @@ impl Broker {
             .map_err(error)?
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
+        let mut pair = pair;
+        pair.wg_check = Some(b.portable_wg_check(self.wg_receipt.clone()));
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
         let port = std::num::NonZeroU16::new(active_port).ok_or("invalid portable port")?;

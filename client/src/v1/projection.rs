@@ -21,13 +21,16 @@ const NODE_TYPES: &[&str] = &[
     "naive",
 ];
 
+pub(super) type WgCheck = std::sync::Arc<dyn Fn(&Policy) -> bool + Send + Sync>;
 pub struct Pair {
+    pub(super) wg_check: Option<WgCheck>,
     policy: Policy,
     projection: Value,
     egress: Option<String>,
     egress_families: Option<super::egress::UplinkFamilies>,
 }
 pub struct Dial {
+    pub(super) wg_check: Option<WgCheck>,
     config: Value,
     users: BTreeMap<String, (String, String)>,
 }
@@ -81,6 +84,7 @@ impl Pair {
         Ok(Self {
             policy,
             projection,
+            wg_check: None,
             egress: None,
             egress_families: None,
         })
@@ -147,15 +151,25 @@ impl Pair {
         if wire_users.is_empty() {
             return Err("dial has no authenticated nodes");
         }
-        rules.push(json!({"action":"reject"}));
         let mut config = self.projection.clone();
+        let prefixes = self.policy.private_prefixes();
+        if self.wg_check.is_some() && !prefixes.is_empty() {
+            let user = random_token()?;
+            let password = random_token()?;
+            config["outbounds"].as_array_mut().ok_or("missing outbounds")?.push(
+                json!({"type":"direct","tag":"owned-wg","bind_interface":"wg0"}));
+            rules.push(json!({"auth_user":[user],"ip_cidr":prefixes,"action":"route","outbound":"owned-wg"}));
+            wire_users.push(json!({"username":user,"password":password}));
+            users.insert("owned-wg".into(),(user,password));
+        }
+        rules.push(json!({"action":"reject"}));
         config
             .as_object_mut()
             .expect("validated object")
             .remove("format_version");
         config["inbounds"] = json!([{"type":"socks","listen":Ipv4Addr::LOCALHOST.to_string(),"listen_port":port.get(),"users":wire_users}]);
         config["route"] = json!({"default_domain_resolver":"bootstrap","rules":rules});
-        Ok(Dial { config, users })
+        Ok(Dial { config, users, wg_check:self.wg_check.clone() })
     }
 }
 impl Dial {

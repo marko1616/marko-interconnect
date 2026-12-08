@@ -211,6 +211,14 @@ impl Binding {
         Ok(())
     }
     #[cfg(windows)]
+    pub(super) fn portable_wg_check(&self, receipt: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>) -> super::projection::WgCheck {
+        let observed = self.observed.clone();
+        std::sync::Arc::new(move |policy| receipt.lock().ok().and_then(|guard| {
+            let wg: WgStatus = serde_json::from_slice(guard.as_ref()?).ok()?;
+            validate_wg(&observed, &policy.private_prefixes(), &wg).ok()
+        }).is_some())
+    }
+    #[cfg(windows)]
     pub(super) fn for_portable(
         mut self,
         receipt: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,

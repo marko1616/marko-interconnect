@@ -166,13 +166,14 @@ pub(super) fn plan_resolved(
             policy.hosts(d).and_then(|v| v.first()).copied(),
         ),
     };
+    let owned = || dial.wg_check.as_ref().is_some_and(|check| check(policy));
     let decision = policy.decide(
         Context {
             domain: domain.as_deref(),
             ip,
             ..Context::default()
         },
-        false,
+        ip.is_some_and(|ip| policy.private_address(ip)) && owned(),
     );
     let (route, address) = match decision {
         Decision::Route {
@@ -209,7 +210,7 @@ pub(super) fn plan_resolved(
                     ip: Some(ip),
                     ..Context::default()
                 },
-                false,
+                policy.private_address(ip) && owned(),
             ) else {
                 return Err(invalid());
             };
@@ -217,6 +218,10 @@ pub(super) fn plan_resolved(
         }
     };
     if let Some(ip) = address {
+        if matches!(route, Route::PrivateNetwork(_)) && policy.private_address(ip) && owned() && dial.credentials("owned-wg").is_some() {
+            dest.host = Host::Ip(ip);
+            return Ok((Route::Node("owned-wg".into()),dest));
+        }
         if policy.private_address(ip)
             || policy
                 .fake_pools()
@@ -532,6 +537,7 @@ pub(super) fn handle_with_dns_cancel(
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
+    stream.set_nonblocking(false)?; // Handshake uses blocking read_exact across protocol rounds.
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
     let mut first = [0];
@@ -863,6 +869,7 @@ pub(super) fn supervise_bound_with_options(
     );
     ready()?;
     eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
+    let refresh_wg = pair.wg_check.clone();
     let refresh_egress = pair.egress_name().map(str::to_owned);
     let refresh_families = pair.egress_families();
     let mut identity = pair.dial_identity();
@@ -898,6 +905,8 @@ pub(super) fn supervise_bound_with_options(
                     },
                     (None, _) => pair,
                 };
+                let mut pair = pair;
+                pair.wg_check = refresh_wg.clone();
                 let next = pair.dial_identity();
                 let Ok(current) = live_identity.lock().map(|x| *x) else {
                     return;
@@ -1278,10 +1287,29 @@ mod tests {
     }
 
     fn fixture(socks_port: Option<u16>) -> (Pair, String) {
+        fixture_private(socks_port,false)
+    }
+    #[test]
+    fn owned_wg_route_requires_live_receipt_and_matching_prefix() {
+        let (mut pair, _) = fixture_private(None,true);
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check = live.clone();
+        pair.wg_check = Some(std::sync::Arc::new(move |_| check.load(std::sync::atomic::Ordering::Relaxed)));
+        let dial = pair.prepare_dial(12345.try_into().unwrap()).unwrap();
+        let cfg=dial.config();
+        let wg=cfg["outbounds"].as_array().unwrap().iter().find(|v| v["tag"]=="owned-wg").unwrap();
+        assert_eq!(wg["bind_interface"],"wg0");
+        let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}).map(|r|r.0);
+        assert_eq!(planning("10.77.0.1").unwrap(),Route::Node("owned-wg".into()));
+        assert_ne!(planning("192.0.2.1").unwrap(),Route::Node("owned-wg".into()));
+        live.store(false,std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(planning("10.77.0.1"),Err(_) | Ok(Route::Reject)));
+    }
+    fn fixture_private(socks_port: Option<u16>, private: bool) -> (Pair, String) {
         use serde_json::json;
         let id = "a".repeat(64);
         let alternate = "b".repeat(64);
-        let policy = json!({
+        let mut policy = json!({
             "format_version":1,"device_id":"test","profile_key":"global-full",
             "nodes":{(&id):{"display_name":"test-node"},(&alternate):{"display_name":"alternate"}},
             "groups":{
@@ -1293,6 +1321,10 @@ mod tests {
             "upstream":{"type":"https","server":"192.0.2.2","path":"/dns-query"},
             "fake_ip":{"ipv4_pool":"198.18.0.0/15","ipv6_pool":"fd00:198:18::/48"}}
         });
+        if private {
+            policy["private_networks"]=json!({"overlay":{"prefixes":["10.77.0.0/24"],"on_unavailable":"reject"}});
+            policy["rules"]=json!([{"match":{"any":[{"ip_cidr":["10.77.0.0/24"]}]},"action":{"private_network":"overlay"},"dns":"follow-route"}]);
+        }
         let mut projection = json!({"format_version":1,"dns":{"servers":[{"type":"https","tag":"bootstrap","server":"127.0.0.1"}]},"outbounds":[{"tag":"direct","type":"direct"},
             {"tag":id,"type":"socks"},{"tag":alternate,"type":"socks","server":"127.0.0.1","server_port":1}]});
         if let Some(port) = socks_port {
@@ -1459,6 +1491,7 @@ mod tests {
             });
             scope.spawn(|| {
                 let (stream, _) = client_side.accept().unwrap();
+                stream.set_nonblocking(true).unwrap();
                 handle(stream, &dial, address, None, |dest| {
                     plan(pair.policy(), dest)
                 })
@@ -1468,6 +1501,7 @@ mod tests {
             client.set_read_timeout(Some(WAIT)).unwrap();
             client.write_all(&[5, 1, 0]).unwrap();
             assert_eq!(read_n::<2>(&mut client).unwrap(), [5, 0]);
+            std::thread::sleep(Duration::from_millis(50));
             client
                 .write_all(&[5, 1, 0, 1, 192, 0, 2, 12, 0, 80])
                 .unwrap();
