@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../src/v1/desktop/gui.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw ($errors|Out-String)}
-foreach($name in @('WriteGuiInput','TaskError','WaitState','EndTask')){
+foreach($name in @('WriteGuiInput','TaskError','WaitState','EndTask','PreflightReport')){
  $f=$ast.FindAll({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object Name -eq $name
  Invoke-Expression $f.Extent.Text
 }
@@ -22,6 +22,7 @@ $node=$ast.FindAll({param($x) $x -is [Management.Automation.Language.InvokeMembe
 $tick=Invoke-Expression $node.Arguments[0].Extent.Text
 function ShowError($m){$script:pollPaused=$true;$script:lastError=$m}
 function Disposable(){ $o=[pscustomobject]@{HasExited=$true;Id=123;disposed=$false};$o|Add-Member ScriptMethod Dispose {$this.disposed=$true};return $o }
+$bridgeProbe=@{Enabled=$true}
 $form=@{UseWaitCursor=$true};$cancel=@{Enabled=$true};$rescan=@{Enabled=$false};$retry=@{Enabled=$false};$next=@{Enabled=$true};$network=@{Text='啟動唯讀背景工作 · 0/90 秒'}
 $detail=@{Text='';ForeColor=$null};$mode=@{SelectedIndex=0};$base=@{Visible=$true}
 $uplink=[pscustomobject]@{Items=(New-Object 'Collections.Generic.List[object]');SelectedIndex=-1;SelectedItem='fixture WLAN'}

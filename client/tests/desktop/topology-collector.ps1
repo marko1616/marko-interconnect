@@ -3,7 +3,8 @@ $ErrorActionPreference='Stop'
 function Get-NetAdapter {param([switch]$Physical,[switch]$IncludeHidden)
  $a=@(
  [pscustomobject]@{Name='WLAN';ifIndex=4;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000004';Status='Up';MacAddress='00-11-22-33-44-55';HardwareInterface=$true;InterfaceDescription='Physical WLAN'},
- [pscustomobject]@{Name='vEthernet (Bridge)';ifIndex=9;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000009';Status='Up';MacAddress='66-11-22-33-44-55';HardwareInterface=$false;InterfaceDescription='Hyper-V Ethernet'},
+ [pscustomobject]@{Name='vEthernet (Bridge)';ifIndex=9;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000009';Status='Up';MacAddress='66:11:22:33:44:55';HardwareInterface=$false;InterfaceDescription='Hyper-V Ethernet'},
+ [pscustomobject]@{Name='hidden-no-mac';ifIndex=88;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000088';Status='Down';MacAddress=$null;HardwareInterface=$false;InterfaceDescription='Hidden no MAC'},
  [pscustomobject]@{Name='tun0';ifIndex=20;InterfaceGuid=[guid]'00000000-0000-0000-0000-000000000020';Status='Up';MacAddress='88-11-22-33-44-55';HardwareInterface=$false;InterfaceDescription='Wintun'})
  if($Physical){return @($a|Where-Object HardwareInterface)};return $a
 }
@@ -34,3 +35,6 @@ if(@($r.adapters|Where-Object external).Count -ne 1){throw 'permission recovery 
 'permission denial / restored privileged read: preserved reason, no guessed bridge, recovery passed (mock native APIs)'
 
 if($global:addressCalls -ne 4 -or $global:routeCalls -ne 4){throw 'CIM inventory was not batched once per scan'}
+
+if($r.probe.hyperv -ne 'queried' -or $r.probe.associations[0].reason -ne 'verified'){throw 'lost successful native association evidence'}
+'null hidden MAC / colon host MAC: no collector abort, verified association retained'

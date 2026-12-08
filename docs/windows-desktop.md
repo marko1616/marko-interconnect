@@ -79,3 +79,7 @@ Windows WinForms timer、Job Object、CIM 冷啟及真機根因尚未驗證。
 若預檢快速失敗，上方會立即改為「預檢失敗」，不保留執行中秒數。
 JSON 錯誤會指出 GUI→worker stdin、拓撲 helper stdout 或管理服務回覆等
 邊界及編碼類別，不輸出請求／回覆內容。可直接按重新檢查，不需抓 log。
+
+橋接權限檢查完成後，同窗列出採集程序是否實際具管理員權限、Hyper-V 查詢
+是否執行、External switch／ManagementOS 數量，以及每個排除介面的 ifIndex
+和原因。提升後仍無關聯不再叫你重複提升；查詢模組不可用也會直接說明。

@@ -3,19 +3,30 @@ $all=@(Get-NetAdapter -IncludeHidden)
 $physical=@(Get-NetAdapter -Physical)
 $links=@{}
 $warnings=@()
-if(Get-Command Get-VMSwitch -ErrorAction SilentlyContinue){
+$probe=@{elevated=$null;hyperv='unavailable';external_switches=0;management_adapters=0;associations=@()}
+try {$probe.elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} catch {}
+function NormalizeMac($value){
+ $v=([string]$value -replace '[-:]','').ToUpperInvariant()
+ if($v -match '^[0-9A-F]{12}$' -and $v -ne '000000000000'){return $v};return ''
+}
+if((Get-Command Get-VMSwitch -ErrorAction SilentlyContinue) -and (Get-Command Get-VMNetworkAdapter -ErrorAction SilentlyContinue)){
  try {
   $switches=@(Get-VMSwitch -SwitchType External)
   $hostNics=@(Get-VMNetworkAdapter -ManagementOS)
+  $probe.hyperv='queried';$probe.external_switches=$switches.Count;$probe.management_adapters=$hostNics.Count
   foreach($h in $hostNics){
-   $s=@($switches | Where-Object {$_.Id -eq $h.SwitchId})
-   if($s.Count -ne 1){continue}
-   $n=@($all | Where-Object {$_.MacAddress.Replace('-','') -eq $h.MacAddress -and -not $_.HardwareInterface})
-   $members=@($physical | Where-Object {$s[0].NetAdapterInterfaceDescriptions -contains $_.InterfaceDescription -or $s[0].NetAdapterInterfaceDescription -eq $_.InterfaceDescription})
-   if($n.Count -eq 1 -and $members.Count -gt 0){$links[[string]$n[0].ifIndex]=@($members | ForEach-Object {[uint32]$_.ifIndex})}
+   $switch=@($switches | Where-Object {$_.Id -eq $h.SwitchId})
+   $mac=NormalizeMac $h.MacAddress
+   # IncludeHidden can contain adapters with a null MAC. Never invoke a method on it.
+   $n=@($all | Where-Object {$mac -ne '' -and (NormalizeMac $_.MacAddress) -eq $mac -and -not $_.HardwareInterface})
+   $members=@()
+   if($switch.Count -eq 1){$members=@($physical | Where-Object {$switch[0].NetAdapterInterfaceDescriptions -contains $_.InterfaceDescription -or $switch[0].NetAdapterInterfaceDescription -eq $_.InterfaceDescription})}
+   $reason=if($switch.Count -ne 1){'external-switch-not-unique'}elseif(-not $mac){'management-mac-unavailable'}elseif($n.Count -ne 1){'host-adapter-not-unique'}elseif($members.Count -eq 0){'physical-member-not-found'}else{'verified'}
+   $probe.associations+=@{reason=$reason;host_indices=@($n|ForEach-Object {[uint32]$_.ifIndex});physical_indices=@($members|ForEach-Object {[uint32]$_.ifIndex})}
+   if($reason -eq 'verified'){$links[[string]$n[0].ifIndex]=@($members | ForEach-Object {[uint32]$_.ifIndex})}
   }
- } catch {$warnings+=('Hyper-V association: '+$_.Exception.Message)}
-}
+ } catch {$probe.hyperv='failed';$warnings+=('Hyper-V association: '+$_.Exception.Message)}
+} else {$warnings+='Hyper-V 管理查詢命令不可用；提升權限不會補上缺失模組。'}
 # Snapshot once: avoid four CIM round trips for every hidden/tunnel adapter.
 $addresses=@(Get-NetIPAddress -ErrorAction Stop)
 $routes=@(Get-NetRoute -ErrorAction Stop)
@@ -30,4 +41,4 @@ $rows=@(foreach($a in $all){
 })
 $stale=@($all | Where-Object {$_.Name -like 'Marko-*' -or $_.Name -eq 'MarkoV1ForwardTun'} | ForEach-Object {$_.Name})
 $collision=@($addresses | Where-Object {$_.IPAddress -like '172.31.255.*' -or $_.IPAddress -like 'fd7a:6d61:726b:ffff:*'} | ForEach-Object {$_.InterfaceAlias})
-@{adapters=$rows;stale=$stale;collision=$collision;warnings=$warnings}|ConvertTo-Json -Depth 6 -Compress
+@{adapters=$rows;stale=$stale;collision=$collision;warnings=$warnings;probe=$probe}|ConvertTo-Json -Depth 6 -Compress

@@ -21,3 +21,16 @@ func TestHyperVAndTunnel(t *testing.T) {
 		t.Fatal("duplicate index accepted")
 	}
 }
+
+func TestRejectionEvidenceUsesAcceptancePath(t *testing.T) {
+	all := []Adapter{{Name: "WLAN", Index: 6, Guid: "w", Up: true, Physical: true}, {Name: "vEthernet (Bridge)", Index: 22, Guid: "v", Up: true, IPv4: true, IPv6: true, External: true, ManagementOS: true, Members: []uint32{6}}, {Name: "tun0", Index: 30, Guid: "t", Up: true, IPv6: true}}
+	c, r, e := Evaluate(all)
+	if e != nil || len(c) != 1 || c[0].Index != 22 || len(r) != 2 || r[0].Index != 6 || r[1].Index != 30 {
+		t.Fatal(c, r, e)
+	}
+	all[1].External = false
+	c, r, e = Evaluate(all)
+	if e != nil || len(c) != 0 || len(r) != 3 || r[1].Reason == "" {
+		t.Fatal(c, r, e)
+	}
+}

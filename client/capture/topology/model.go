@@ -25,19 +25,42 @@ type Candidate struct {
 	Carrier []string `json:"carrier"`
 }
 
+type Rejection struct {
+	Name   string `json:"name"`
+	Index  uint32 `json:"index"`
+	Reason string `json:"reason"`
+}
+
 func Candidates(all []Adapter) ([]Candidate, error) {
+	c, _, e := Evaluate(all)
+	return c, e
+}
+
+// Evaluate is the single validation path for acceptance AND UI rejection evidence.
+func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 	seen := map[uint32]bool{}
 	byIndex := map[uint32]Adapter{}
 	for _, a := range all {
 		if a.Index == 0 || seen[a.Index] {
-			return nil, fmt.Errorf("ambiguous interface identity")
+			return nil, nil, fmt.Errorf("ambiguous interface identity")
 		}
 		seen[a.Index] = true
 		byIndex[a.Index] = a
 	}
 	result := []Candidate{}
+	rejected := []Rejection{}
+	reject := func(a Adapter, why string) { rejected = append(rejected, Rejection{a.Name, a.Index, why}) }
 	for _, a := range all {
-		if !a.Up || a.Guid == "" || (!a.IPv4 && !a.IPv6) {
+		if !a.Up {
+			reject(a, "介面未連線")
+			continue
+		}
+		if a.Guid == "" {
+			reject(a, "缺少介面 GUID")
+			continue
+		}
+		if !a.IPv4 && !a.IPv6 {
+			reject(a, "沒有同時具備可用位址與預設路由的地址族")
 			continue
 		}
 		carrier := []string{}
@@ -45,6 +68,7 @@ func Candidates(all []Adapter) ([]Candidate, error) {
 			carrier = append(carrier, a.Name)
 		} else {
 			if !a.External || !a.ManagementOS || len(a.Members) == 0 {
+				reject(a, "未證實 External switch → ManagementOS → 實體成員關係；不是按名稱判定")
 				continue
 			}
 			valid := true
@@ -57,10 +81,11 @@ func Candidates(all []Adapter) ([]Candidate, error) {
 				carrier = append(carrier, p.Name)
 			}
 			if !valid {
+				reject(a, "實體成員不存在、未連線或其實是虛擬介面")
 				continue
 			}
 		}
 		result = append(result, Candidate{a.Name, a.Index, a.Guid, a.IPv4, a.IPv6, carrier})
 	}
-	return result, nil
+	return result, rejected, nil
 }

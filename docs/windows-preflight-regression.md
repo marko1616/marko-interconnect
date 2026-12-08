@@ -69,3 +69,31 @@ quick worker rejection, malformed reply and successful retry; Rust checks safe e
 without echoing a synthetic token. Prior timeout/EOF and topology mocks still pass.
 Windows PS 5.1/WinForms process startup and the exact reported JSON boundary remain
 unverified until the candidate runs there. No user log collection or CLI required.
+
+## Elevated bridge feedback candidate after 5dad542
+
+Scope: source/non-image tests only; supervisor owns VM/RDP and screenshots. No RDP
+connection or VM changes from this worktree. Baseline 5dad542 is retained.
+
+Reproduced source defect: with a hidden adapter whose MacAddress is null, the old
+collector invokes .Replace() on null while enumerating Get-NetAdapter -IncludeHidden.
+The outer Hyper-V catch aborts association, leaving a valid synthetic External switch /
+ManagementOS bridge unassociated. Colon-separated MACs also were not normalized. The new
+collector validates and normalizes both MAC strings, ignores missing/zero/invalid MACs,
+and still requires a unique host adapter, matching External switch and physical members.
+This synthetic reproduction does NOT establish the affected host has a null MAC adapter.
+
+Acceptance and per-interface rejection now share topology.Evaluate. Reports include
+ifIndex/name and missing L3, identity, External/ManagementOS membership or physical-carrier
+proof. Windows socket binding failures retain each family error. Collector includes
+actual admin-token result (unknown on query failure), Hyper-V unavailable/queried/failed,
+query counts and per-association reason/indices. No MAC, credential or token contents.
+GUI displays completed elevation results and rejection reasons; no repeated elevation
+suggestion when elevated or module unavailable. Failed preflight does not immediately
+replace its detail with broker status. No broad acceptance of virtual interfaces/tun0.
+
+Non-image tests: old/new same mocked inventory reproduces null-MAC failure and repair;
+colon MAC, missing MAC, WLAN with no IP + host bridge with IPv4/IPv6 + tun0 IPv6 default,
+wrong switch, denied query/recovery, per-interface rejection, actual GUI report function,
+prior JSON timer success/failure tests. Windows cross-link is necessary but not native
+Hyper-V validation. Supervisor must distinguish VM vNIC from host Hyper-V/WLAN bridge.

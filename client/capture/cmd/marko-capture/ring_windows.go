@@ -59,7 +59,20 @@ func powershell(script string, input any) ([]byte, error) {
 //go:embed topology.ps1
 var topologyScript string
 
+type probeEvidence struct {
+	Elevated           *bool  `json:"elevated"`
+	HyperV             string `json:"hyperv"`
+	ExternalSwitches   int    `json:"external_switches"`
+	ManagementAdapters int    `json:"management_adapters"`
+	Associations       []struct {
+		Reason          string   `json:"reason"`
+		HostIndices     []uint32 `json:"host_indices"`
+		PhysicalIndices []uint32 `json:"physical_indices"`
+	} `json:"associations"`
+}
 type topologyReport struct {
+	Probe      probeEvidence        `json:"probe"`
+	Rejected   []topology.Rejection `json:"rejected"`
 	Adapters   []topology.Adapter   `json:"adapters"`
 	Candidates []topology.Candidate `json:"candidates"`
 	Stale      []string             `json:"stale"`
@@ -76,20 +89,28 @@ func discover() (*topologyReport, error) {
 	if err = json.Unmarshal(data, &r); err != nil {
 		return nil, err
 	}
-	r.Candidates, err = topology.Candidates(r.Adapters)
+	r.Candidates, r.Rejected, err = topology.Evaluate(r.Adapters)
 	if err != nil {
 		return nil, err
 	}
 	good := []topology.Candidate{}
 	for _, c := range r.Candidates {
 		if c.IPv4 {
-			c.IPv4 = confirmSocket(windows.AF_INET, c.Index) == nil
+			if e := confirmSocket(windows.AF_INET, c.Index); e != nil {
+				c.IPv4 = false
+				r.Warnings = append(r.Warnings, fmt.Sprintf("%s (ifIndex %d) IPv4 socket 綁定失敗: %v", c.Name, c.Index, e))
+			}
 		}
 		if c.IPv6 {
-			c.IPv6 = confirmSocket(windows.AF_INET6, c.Index) == nil
+			if e := confirmSocket(windows.AF_INET6, c.Index); e != nil {
+				c.IPv6 = false
+				r.Warnings = append(r.Warnings, fmt.Sprintf("%s (ifIndex %d) IPv6 socket 綁定失敗: %v", c.Name, c.Index, e))
+			}
 		}
 		if c.IPv4 || c.IPv6 {
 			good = append(good, c)
+		} else {
+			r.Rejected = append(r.Rejected, topology.Rejection{Name: c.Name, Index: c.Index, Reason: "拓撲符合，但 IPv4/IPv6 socket 綁定均未成功"})
 		}
 	}
 	r.Candidates = good

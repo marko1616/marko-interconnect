@@ -88,6 +88,21 @@ function TaskError($kind,$text){
  }
  ShowError $text
 }
+function PreflightReport($v,$action){
+ $p=$v.topology.probe
+ $role=if($null -eq $p.elevated){'未知'}elseif($p.elevated){'是'}else{'否'}
+ $origin=if($action -eq 'preflight_admin'){'橋接權限檢查已返回'}else{'網路預檢已返回'}
+ $lines=New-Object 'Collections.Generic.List[string]'
+ $lines.Add(($origin+'；採集程序實際管理員：'+$role+'；Hyper-V 查詢：'+[string]$p.hyperv))
+ $lines.Add(('External switches='+[string]$p.external_switches+'，ManagementOS adapters='+[string]$p.management_adapters))
+ foreach($a in @($p.associations)){if($a){$lines.Add(('橋接關聯：'+$a.reason+'；host ifIndex='+($a.host_indices -join ',')+'；physical ifIndex='+($a.physical_indices -join ',')))}}
+ foreach($r in @($v.topology.rejected)){if($r){$lines.Add(('排除 '+$r.name+' [ifIndex '+$r.index+']：'+$r.reason))}}
+ foreach($w in @($v.topology.warnings)){if($w){$lines.Add([string]$w)}}
+ if($p.hyperv -eq 'unavailable'){$lines.Add('缺少 Hyper-V 查詢命令；重複提升不會補上模組。')}
+ elseif($p.elevated -eq $true -and -not @($v.topology.candidates).Count){$lines.Add('提升後仍未建立有效出口；請依上方具體關聯或綁定失敗原因處理，不需重按權限檢查。')}
+ elseif($p.hyperv -eq 'failed' -and $p.elevated -eq $false){$lines.Add('非管理員查詢失敗，可用橋接權限檢查再取得唯讀結果。')}
+ return ($lines -join "`r`n")
+}
 function BeginTask($action,$payload,$kind){
  if($script:job){return}
  $script:pollPaused=$false
@@ -198,11 +213,13 @@ $timer.Add_Tick({
    'preflight'{
     $script:preflight=$v;$script:installed=[bool]$v.installed;$uplink.Items.Clear()
     foreach($c in @($v.topology.candidates)){[void]$uplink.Items.Add(($c.name+' ◀ '+($c.carrier -join ', ')))}
-    if($uplink.Items.Count){$uplink.SelectedIndex=0;$network.Text='網路預檢完成：'+[string]$uplink.SelectedItem;$next.Enabled=$true}else{$network.Text='找不到可驗證的外網出口；尚未讀取憑證。';ShowError ('無合格出口。若 Hyper-V 查詢權限不足，可按「橋接權限檢查」授權唯讀預檢，不會啟動服務或改路由。'+($v.topology.warnings -join "`r`n"))}
-    $tunnels=@($v.topology.adapters|Where-Object {-not $_.physical -and -not $_.external}|ForEach-Object {$_.name});if($tunnels.Count){$network.Text+='  已排除：'+($tunnels -join ', ')}
+    $report=PreflightReport $v $j.action;$detail.Text=$report
+    $bridgeProbe.Enabled=($v.topology.probe.elevated -ne $true -and $v.topology.probe.hyperv -eq 'failed')
+    if($uplink.Items.Count){$uplink.SelectedIndex=0;$network.Text='網路預檢完成：'+[string]$uplink.SelectedItem;$next.Enabled=$true}else{$network.Text='找不到可驗證的外網出口；尚未讀取憑證。';ShowError ('無合格出口。'+"`r`n"+$report)}
+    $tunnels=@($v.topology.rejected|ForEach-Object {$_.name});if($tunnels.Count){$network.Text+='  已排除：'+($tunnels -join ', ')}
     if(-not $v.active_capture -and (@($v.topology.stale).Count -or @($v.topology.collision).Count)){ShowError ('偵測到舊 Marko 介面或保留位址衝突；全系統接管暫不可用。可選僅代理。'+($v.topology.stale -join ', '));$mode.SelectedIndex=1}
     if($v.update_available -and $script:installed){$detail.Text='偵測到新版元件。可按「同步元件」一次提升更新，保留憑證。'}
-    if($script:installed){Control @{op='status'} 'status'}
+    if($script:installed -and $uplink.Items.Count){Control @{op='status'} 'status'}
    }
    'connect'{
     $script:connected=$true;$profile.Items.Clear();foreach($p in $v.profiles){if($p.status -eq 'ready'){[void]$profile.Items.Add($p.key)}}
