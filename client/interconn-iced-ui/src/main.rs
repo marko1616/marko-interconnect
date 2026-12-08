@@ -386,7 +386,7 @@ impl InterconnApp {
             self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
         }
         Task::perform(
-            tokio::task::spawn_blocking(move || {
+            run_blocking(move || {
                 backend::run_oneshot(&exe, &action_s, &payload, service_mode)
             }),
             move |join_res| {
@@ -408,7 +408,7 @@ impl InterconnApp {
         self.busy_label = Some("Running elevated topology check (UAC)...".into());
         self.last_action = Some(("preflight_admin".into(), json!({}), "preflight".into()));
         Task::perform(
-            tokio::task::spawn_blocking(move || backend::execute_elevated_probe(exe)),
+            run_blocking(move || backend::execute_elevated_probe(exe)),
             |join_res| {
                 let result = match join_res {
                     Ok(r) => r,
@@ -442,7 +442,7 @@ impl InterconnApp {
             self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
         }
         Task::perform(
-            tokio::task::spawn_blocking(move || {
+            run_blocking(move || {
                 backend::execute_portable(broker, exe, action_s, payload, elevate)
             }),
             move |join_res| {
@@ -1015,7 +1015,7 @@ impl InterconnApp {
                     let slot = Arc::clone(&self.broker);
                     self.busy_label = Some("Stopping portable runtime and restoring routes...".into());
                     Task::perform(
-                        tokio::task::spawn_blocking(move || backend::shutdown_shared_broker(slot)),
+                        run_blocking(move || backend::shutdown_shared_broker(slot)),
                         move |_| Message::ShutdownDone(id),
                     )
                 } else {
@@ -1552,7 +1552,7 @@ impl InterconnApp {
     fn view(&self) -> Element<'_, Message> {
         let p = self.palette();
 
-        let main_content: Element<'_, Message> = if !self.installed || self.editing_credentials {
+        let main_content: Element<'_, Message> = if self.page == NavPage::Dashboard && (!self.installed || self.editing_credentials) {
             self.view_onboarding(p)
         } else {
             let body = match self.page {
@@ -1624,7 +1624,7 @@ impl InterconnApp {
         .padding(Padding::from([18, 16]));
 
         let nav_item = |label: &'static str, page: NavPage, badge: Option<String>| -> Element<'_, Message> {
-            let active = self.installed && !self.editing_credentials && self.page == page;
+            let active = self.page == page;
             let mut r = row![text(label).size(14)].align_y(Alignment::Center);
             if let Some(b) = badge {
                 r = r.push(horizontal_space()).push(
@@ -1644,11 +1644,7 @@ impl InterconnApp {
                 .width(Length::Fill)
                 .padding(Padding::from([9, 12]))
                 .style(theme::sidebar_nav_btn(p, active));
-            if self.installed && !self.editing_credentials {
-                btn.on_press(Message::Navigate(page)).into()
-            } else {
-                btn.into()
-            }
+            btn.on_press(Message::Navigate(page)).into()
         };
 
         let conn_badge = (self.traffic.active_connections > 0)
@@ -3113,6 +3109,11 @@ impl InterconnApp {
     }
 }
 
+// Task construction can run on the GUI thread, outside the Tokio runtime.
+async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
 fn parse_backend_exe() -> PathBuf {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--ui" {
@@ -3132,6 +3133,15 @@ fn parse_backend_exe() -> PathBuf {
 
 fn main() -> iced::Result {
     let exe = parse_backend_exe();
+    let diagnostic = exe.clone();
+    let prior = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Never include panic payloads: they may contain user input.
+        if let Some(at) = info.location() {
+            backend::append_jsonl_log(&diagnostic,"ERROR","gui","app.panic",&format!("Rust panic at {}:{}:{}",at.file(),at.line(),at.column()));
+        }
+        prior(info);
+    }));
     let window_settings = iced::window::Settings {
         size: Size::new(1020.0, 680.0),
         min_size: Some(Size::new(860.0, 580.0)),

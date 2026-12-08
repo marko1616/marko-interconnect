@@ -1,5 +1,5 @@
 use iced::widget::{button, container, pick_list, text_input};
-use iced::{Border, Color, Shadow, Theme, Vector};
+use iced::{Border, Color, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -126,11 +126,7 @@ pub fn card_container(p: Palette) -> impl Fn(&Theme) -> container::Style {
             width: 1.0,
             radius: 10.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.dark { 0.22 } else { 0.04 }),
-            offset: Vector::new(0.0, 1.0),
-            blur_radius: 4.0,
-        },
+        shadow: Shadow::default(),
     }
 }
 
