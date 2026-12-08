@@ -35,6 +35,55 @@ impl FetchError {
     }
 }
 
+fn retry_body_read<T>(
+    mut fetch: impl FnMut() -> Result<T, FetchError>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, FetchError> {
+    for attempt in 1..=3 {
+        match fetch() {
+            Err(FetchError::Body(_, _)) if attempt < 3 => wait(Duration::from_secs(attempt)),
+            Err(FetchError::Body(reason, detail)) => {
+                return Err(FetchError::Body(
+                    reason,
+                    format!("{detail}; all 3 download attempts failed"),
+                ))
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn retry_only_interrupted_downloads() {
+    let mut calls = 0;
+    let result = retry_body_read(
+        || {
+            calls += 1;
+            if calls == 1 {
+                Err(FetchError::Body("EOF", "partial".into()))
+            } else {
+                Ok("complete")
+            }
+        },
+        |_| {},
+    );
+    assert_eq!(result.unwrap(), "complete");
+    assert_eq!(calls, 2);
+    let mut waits = Vec::new();
+    let result = retry_body_read::<()>(
+        || Err(FetchError::Body("timeout", "GET profiles".into())),
+        |d| waits.push(d.as_secs()),
+    );
+    assert_eq!(waits, [1, 2]);
+    assert!(result.unwrap_err().detail().contains("all 3"));
+    assert!(retry_body_read::<()>(
+        || Err("API access denied".into()),
+        |_| panic!("retried permanent failure")
+    )
+    .is_err());
+}
+
 pub struct Source {
     base: Url,
     key: String,
@@ -75,11 +124,14 @@ impl Source {
             key,
             http: ureq::AgentBuilder::new()
                 .redirects(0)
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(60))
                 .build(),
         })
     }
     fn get(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
+        retry_body_read(|| self.get_once(suffix), std::thread::sleep)
+    }
+    fn get_once(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
         const LIMIT: u64 = 32 * 1024 * 1024;
         let start = std::time::Instant::now();
         let url = self.base.join(suffix).map_err(|_| "invalid endpoint")?;
