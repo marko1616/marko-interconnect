@@ -35,6 +35,59 @@ pub struct Dial {
     users: BTreeMap<String, (String, String)>,
 }
 
+#[derive(Debug)]
+pub(super) enum ProjectionError {
+    Other(&'static str),
+    Outbound { index: usize, kind: &'static str, reason: &'static str },
+}
+impl From<&'static str> for ProjectionError {
+    fn from(reason: &'static str) -> Self { Self::Other(reason) }
+}
+impl ProjectionError {
+    pub(super) fn brief(&self) -> &'static str {
+        match self { Self::Other(s) => s, Self::Outbound { reason, .. } => reason }
+    }
+    pub(super) fn detail(&self) -> String {
+        match self {
+            Self::Other(s) => s.to_string(),
+            Self::Outbound { index, kind, reason } => format!("outbound #{index} (type: {kind}): {reason}"),
+        }
+    }
+}
+
+fn check_outbound<'a>(index: usize, value: &'a Value, expected: &BTreeSet<&str>, tags: &mut BTreeSet<&'a str>) -> Result<(), ProjectionError> {
+    let raw = value["type"].as_str();
+    // Report only recognized protocol names, never arbitrary JSON strings or tags.
+    let kind = raw.and_then(|k| NODE_TYPES.iter().copied().chain(["direct","selector","urltest","block","dns"]).find(|n| *n == k)).unwrap_or("unrecognized");
+    let err = |reason| ProjectionError::Outbound { index, kind, reason };
+    let tag = value["tag"].as_str().ok_or_else(|| err("missing or non-string outbound tag"))?;
+    let ty = raw.ok_or_else(|| err("missing or non-string outbound type"))?;
+    if !(ty == "direct" && tag == "direct") {
+        if !NODE_TYPES.contains(&ty) { return Err(err("unsupported dial outbound type")); }
+        if !expected.contains(tag) { return Err(err("outbound tag absent from policy node list")); }
+    }
+    if !tags.insert(tag) { return Err(err("duplicate dial outbound tag")); }
+    Ok(())
+}
+
+#[test]
+fn outbound_failures_are_distinct_and_redacted() {
+    let expected = BTreeSet::from(["private-tag"]);
+    let mut tags = BTreeSet::new();
+    let node = json!({"tag":"private-tag","type":"http"});
+    check_outbound(1,&node,&expected,&mut tags).unwrap();
+    for (v, expected_reason) in [
+        (node.clone(),"duplicate dial outbound tag"),
+        (json!({"tag":"private-other","type":"http"}),"outbound tag absent from policy node list"),
+        (json!({"tag":"private-tag","type":"private-value"}),"unsupported dial outbound type"),
+    ] {
+        let mut prior = tags.clone();
+        let e=check_outbound(2,&v,&expected,&mut prior).unwrap_err();
+        assert_eq!(e.brief(),expected_reason);
+        assert!(e.detail().contains("outbound #2"));
+        assert!(!e.detail().contains("private"));
+    }
+}
 impl Pair {
     pub fn parse(
         policy: &[u8],
@@ -42,6 +95,9 @@ impl Pair {
         device: &str,
         profile: &str,
     ) -> Result<Self, &'static str> {
+        Self::parse_detail(policy,dial,device,profile).map_err(|e| e.brief())
+    }
+    pub(super) fn parse_detail(policy: &[u8], dial: &[u8], device: &str, profile: &str) -> Result<Self, ProjectionError> {
         let policy = Policy::parse(policy, device, profile)?;
         let projection: Value =
             serde_json::from_slice(dial).map_err(|_| "invalid dial projection")?;
@@ -50,21 +106,12 @@ impl Pair {
             &["format_version", "dns", "outbounds", "endpoints"],
         )?;
         if projection["format_version"].as_u64() != Some(1) {
-            return Err("invalid dial version");
+            return Err("invalid dial version".into());
         }
         let mut tags = BTreeSet::new();
         let expected: BTreeSet<_> = policy.names().map(|(id, _)| id).collect();
-        for outbound in array(&projection["outbounds"])? {
-            let (tag, kind) = identity(outbound)?;
-            if tag == "direct" && kind == "direct" {
-                if !tags.insert(tag) {
-                    return Err("duplicate dial tag");
-                }
-                continue;
-            }
-            if !NODE_TYPES.contains(&kind) || !expected.contains(tag) || !tags.insert(tag) {
-                return Err("invalid dial outbound");
-            }
+        for (index,outbound) in array(&projection["outbounds"])?.iter().enumerate() {
+            check_outbound(index+1,outbound,&expected,&mut tags)?;
         }
         if let Some(endpoints) = projection.get("endpoints") {
             for endpoint in array(endpoints)? {
@@ -74,12 +121,12 @@ impl Pair {
                     || !expected.contains(tag)
                     || !tags.insert(tag)
                 {
-                    return Err("invalid dial endpoint");
+                    return Err("invalid dial endpoint".into());
                 }
             }
         }
         if !tags.remove("direct") || tags != expected {
-            return Err("policy/dial node mismatch");
+            return Err("policy/dial node mismatch".into());
         }
         Ok(Self {
             policy,

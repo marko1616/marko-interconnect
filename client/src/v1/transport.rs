@@ -15,6 +15,7 @@ pub const PROFILES: [&str; 6] = [
 enum FetchError {
     Static(&'static str),
     Body(&'static str, String),
+    Validation(super::projection::ProjectionError),
 }
 impl From<&'static str> for FetchError {
     fn from(s: &'static str) -> Self {
@@ -24,12 +25,14 @@ impl From<&'static str> for FetchError {
 impl FetchError {
     fn brief(self) -> &'static str {
         match self {
+            Self::Validation(e) => e.brief(),
             Self::Static(s) | Self::Body(s, _) => s,
         }
     }
     fn detail(self) -> String {
         match self {
             Self::Static(s) => s.into(),
+            Self::Validation(e) => e.detail(),
             Self::Body(_, s) => s,
         }
     }
@@ -223,12 +226,12 @@ impl Source {
             return Err("unknown profile".into());
         }
         let fetch = || {
-            Ok(Pair::parse(
+            Pair::parse_detail(
                 &self.get(&format!("profiles/policy/{profile}"))?,
                 &self.get(&format!("profiles/sing-box/{profile}"))?,
                 device,
                 profile,
-            )?)
+            ).map_err(|e| match e { super::projection::ProjectionError::Other(s) => FetchError::Static(s), other => FetchError::Validation(other) })
         };
         match fetch() {
             Err(FetchError::Static("policy/dial node mismatch")) => {
