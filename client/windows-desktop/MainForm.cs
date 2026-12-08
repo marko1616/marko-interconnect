@@ -114,7 +114,7 @@ sealed class MainForm:Form {
   resumeAfterConfigure=false;
   if(kind=="preflight"){preflight=null;next.Enabled=false;bridge.Enabled=true;network.Text="Preflight failed; click 'Rescan' or 'Recover'.";}
   Error(kind=="install"?"Start interconn-client: "+s:s);
-  if(kind=="install" && s.StartsWith("API response",StringComparison.Ordinal) && s.Contains(", HTTP 200, ")){lastApiReadFailure=s;detail.Text+="\r\nClick Retry to repeat Start with the same settings.";}
+  if(kind=="install" && s.IndexOf("API response",StringComparison.Ordinal)>=0 && s.Contains(", HTTP 200, ")){var match=System.Text.RegularExpressions.Regex.Match(s,@"API response (?:read timed out|read failed|connection interrupted before EOF): GET profiles(?:/[a-z0-9/-]+)?, HTTP 200, [0-9]+ bytes received, [0-9]+ ms elapsed");if(match.Success)lastApiReadFailure=match.Value;detail.Text+="\r\nClick Retry to repeat Start with the same settings.";}
  }
  void CredentialsVisible(bool visible){foreach(var c in new Control[]{api,token,baseLabel,tokenLabel,next})c.Visible=visible;adopt.Visible=visible&&serviceMode;}
  object MixedConfig(){

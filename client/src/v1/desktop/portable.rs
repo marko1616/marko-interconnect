@@ -517,17 +517,17 @@ impl Broker {
         }
         self.require_admin()?;
         let source = source(i)?;
-        if source.catalog().map_err(error)?.device_id != i.device {
+        if source.catalog_detail()?.device_id != i.device {
             return Err("API device mismatch".into());
         }
-        let WireGuard::Configured(c) = source.wireguard().map_err(error)? else {
+        let WireGuard::Configured(c) = source.wireguard_detail()? else {
             return Ok(());
         };
         let mut config = c.config().clone();
         let b = self.bound()?;
         crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
         let pair = source
-            .ready_pair(&i.device, &i.preferences.profile)
+            .ready_pair_detail(&i.device, &i.preferences.profile)
             .map_err(error)?
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
@@ -625,7 +625,7 @@ impl Broker {
         let source = source(i)?;
         let b = self.bound()?;
         let pair = source
-            .ready_pair(&i.device, &i.preferences.profile)
+            .ready_pair_detail(&i.device, &i.preferences.profile)
             .map_err(error)?
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
@@ -689,8 +689,8 @@ impl Broker {
         Ok(())
     }
     fn start(&mut self) -> Result<(), String> {
-        self.start_wg()?;
-        self.start_forward()
+        self.start_wg().map_err(|e| format!("WireGuard startup: {e}"))?;
+        self.start_forward().map_err(|e| format!("Forward startup: {e}"))
     }
     fn persist(&mut self) -> Result<(), String> {
         let i = self.i()?;
@@ -896,7 +896,7 @@ impl Broker {
                 let (guid, families) = Self::selected_uplink(&preferences)?;
                 let i = self.i()?;
                 let pair = source(i)?
-                    .ready_pair(&i.device, &preferences.profile)
+                    .ready_pair_detail(&i.device, &preferences.profile)
                     .map_err(error)?
                     .with_egress_families(&preferences.uplink, families)
                     .map_err(error)?;

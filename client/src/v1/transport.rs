@@ -152,6 +152,10 @@ impl Catalog {
     }
 }
 impl Source {
+    pub fn ready_pair_detail(&self, device: &str, profile: &str) -> Result<Pair, String> {
+        self.catalog_detail()?.require_ready(device, profile)?;
+        self.pair_detail(device, profile)
+    }
     pub fn ready_pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
         self.catalog()?.require_ready(device, profile)?;
         self.pair(device, profile)
