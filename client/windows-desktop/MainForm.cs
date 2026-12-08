@@ -31,12 +31,13 @@ sealed class MainForm:Form {
   tunHint=L("TUN capture is OFF - apps must configure the HTTP/SOCKS5 proxy below.",24,352,912,22);tunHint.ForeColor=Color.FromArgb(70,85,105);
   mixedLabel=L("HTTP / SOCKS5 Mixed Listener (always active when Forward runs; LAN sharing requires explicit opt-in):",24,378,912,22);mixedLabel.Font=new Font(Font.FontFamily,9.5f,FontStyle.Bold);
   L("Listen IP:",24,405,68,22);listenAddr=I(94,402,130);listenAddr.Text="127.0.0.1";
-  L("Port (0=auto):",234,405,94,22);listenPort=I(330,402,72);listenPort.Text="0";
+  L("Port (0=auto):",234,405,94,22);listenPort=I(330,402,72);listenPort.Text="10808";
   allowLan=new CheckBox{Text="Allow LAN sharing (non-loopback)"};allowLan.SetBounds(416,404,240,26);Controls.Add(allowLan);
-  authReq=new CheckBox{Text="Require proxy auth",Checked=true};authReq.SetBounds(664,404,150,26);Controls.Add(authReq);
-  copy=B("Copy Proxy URL",818,400,118,()=>Begin("control",Json.Map("op","proxy_access"),"proxy"));
+  authReq=new CheckBox{Text="Require proxy auth",Checked=false};authReq.SetBounds(664,404,150,26);Controls.Add(authReq);
+  copy=B("Copy Proxy URL",818,400,118,()=>{if(dirty){MessageBox.Show(this,"Apply Settings before copying the active proxy URL.","Unapplied settings");return;}Begin("control",Json.Map("op","proxy_access"),"proxy");});
   L("Username:",24,440,70,22);proxyUser=I(94,437,150);proxyUser.Text="interconn";
   L("Password (blank = auto/keep; never logged):",256,440,285,22);proxyPass=I(544,437,264);proxyPass.UseSystemPasswordChar=true;
+  B("Local defaults",814,435,122,()=>{allowLan.Checked=false;authReq.Checked=false;listenAddr.Text="127.0.0.1";listenPort.Text="10808";proxyPass.Clear();dirty=true;SaveDraft();detail.Text="Local defaults selected: 127.0.0.1:10808, no authentication. Click Apply Settings (or Start for a new instance).";});
   enable=B("Start interconn-client",24,476,178,()=>{if(installed&&!connected)Control("start");else Begin("install",InstallPayload(),"install");});
   forward=B("Stop Forward (Keep WG)",210,476,178,()=>Control("stop_forward"));
   wg=B("Start WG",396,476,154,()=>{if(!wgRunning||Confirm("Stopping WireGuard will stop Forward first and interrupt intranet connections. Continue?"))Control(wgRunning?"stop_wg":"start_wg");});
@@ -71,7 +72,8 @@ sealed class MainForm:Form {
     dirty=true;SaveDraft();
    }
   };
-  foreach(var tb in new[]{listenAddr,listenPort,proxyUser})tb.Leave+=(s,e)=>{if(!suppress){dirty=true;SaveDraft();}};
+  foreach(var tb in new[]{listenAddr,listenPort,proxyUser})tb.TextChanged+=(s,e)=>{if(!suppress)dirty=true;};
+  foreach(var tb in new[]{listenAddr,listenPort,proxyUser})tb.Leave+=(s,e)=>{if(!suppress&&dirty)SaveDraft();};
   proxyPass.TextChanged+=(s,e)=>{if(!suppress)dirty=true;};
   group.SelectedIndexChanged+=(s,e)=>{if(!suppress){suppress=true;RenderMembers();suppress=false;}};
   member.SelectionChangeCommitted+=(s,e)=>{if(!suppress&&member.SelectedIndex>=0&&group.SelectedIndex>=0){object g=Json.Get(Json.Get(nodes,"groups"),Convert.ToString(group.SelectedItem));var choices=Json.Arr(Json.Get(g,"members"));Begin("control",Json.Map("op","select","group",Convert.ToString(group.SelectedItem),"member",choices[member.SelectedIndex]),"select");}};
@@ -164,7 +166,7 @@ sealed class MainForm:Form {
   Begin("recover",Json.Map(),"recover");
  }
  Dictionary<Control,bool> saved;
- async void Begin(string action,object payload,string kind){if(job!=null||transitioning)return;transitioning=true;if(kind!="nodes"&&kind!="status"){lastAction=action;lastPayload=payload;lastKind=kind;}pollPaused=false;
+ async void Begin(string action,object payload,string kind){if(kind!="status"&&kind!="nodes"&&job!=null&&(job.Kind=="status"||job.Kind=="nodes")){while(job!=null&&(job.Kind=="status"||job.Kind=="nodes")&&!closing)await System.Threading.Tasks.Task.Delay(50);if(closing)return;}if(job!=null||transitioning)return;transitioning=true;if(kind!="nodes"&&kind!="status"){lastAction=action;lastPayload=payload;lastKind=kind;}pollPaused=false;
   try{
    if(!serviceMode&&(action=="install"||action=="control"||action=="forget")){
     string op=Json.Text(payload,"op");bool starts=action=="install"||op=="start"||op=="start_wg"||op=="configure";
@@ -285,7 +287,7 @@ sealed class MainForm:Form {
     break;
    }
    case "install":{
-    connected=false;token.Clear();proxyPass.Clear();HighlightRecover(false);
+    connected=false;token.Clear();proxyPass.Clear();dirty=false;HighlightRecover(false);
     Begin("control",Json.Map("op","status"),"status");
     break;
    }
@@ -318,7 +320,7 @@ sealed class MainForm:Form {
     break;
    }
    default:{
-    dirty=false;nodes=null;proxyPass.Clear();
+    nodes=null;proxyPass.Clear();dirty=false;
     if(resumeAfterConfigure){resumeAfterConfigure=false;Control("start");break;}
     Begin("control",Json.Map("op","status"),"status");
     break;

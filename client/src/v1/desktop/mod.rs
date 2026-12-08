@@ -20,12 +20,16 @@ impl Default for MixedListenerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1".into(),
-            port: 0,
+            port: 10808,
             allow_lan: false,
             username: "interconn".into(),
-            auth_required: true,
+            auth_required: false,
         }
     }
+}
+
+fn legacy_mixed() -> MixedListenerConfig {
+    MixedListenerConfig { port: 0, auth_required: true, ..Default::default() }
 }
 
 impl VerifiedMixedListener {
@@ -546,6 +550,9 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
 #[cfg(test)]
 #[test]
 fn mixed_listener_validation_legacy_compat_and_lan_opt_in() {
+    let fresh = MixedListenerConfig::default();
+    assert_eq!(fresh.port, 10808);
+    assert!(!fresh.auth_required && !fresh.allow_lan);
     // Legacy Preferences JSON without tun_capture or mixed deserializes cleanly.
     let old_capture: Preferences = serde_json::from_str(
         r#"{"profile":"blacklist-full","mode":"capture","uplink":"vEthernet (Bridge)"}"#,

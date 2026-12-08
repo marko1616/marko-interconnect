@@ -25,7 +25,8 @@ IPv4 and IPv6 socket binding (`IP_UNICAST_IF` network byte order, `IPV6_UNICAST_
 ## Mixed HTTP/SOCKS5 Listener and TUN Capture
 HTTP/SOCKS5 mixed proxying and TUN system capture are configured independently:
 - **HTTP / SOCKS5 Mixed Listener** runs whenever Forward is running, regardless of whether TUN capture is enabled or disabled.
-  - Configurable **Listen IP** (default `127.0.0.1` loopback), **Port** (`0` = auto-assign, or `1-65535`), **Username** (default `interconn`; legacy saved sessions preserve `marko`), and **Password** (auto-generated when left blank on setup; kept when left blank on update; never written to logs or `preferences.json`).
+  - Configurable **Listen IP** (default `127.0.0.1` loopback), **Port** (default `10808`; `0` = auto-assign, or `1-65535`), **Username** (default `interconn`; legacy saved sessions preserve `marko`), and **Password** (auto-generated when left blank on setup; kept when left blank on update; never written to logs or `preferences.json`).
+  - New portable settings use loopback without authentication. For an existing setup select **Local defaults**, then **Apply Settings**. In a browser proxy profile enter host `127.0.0.1` and port `10808` separately.
   - **Allow LAN sharing (non-loopback)** is off by default and requires explicit opt-in plus proxy authentication.
   - Click **Copy Proxy URL** to copy active `socks5://` and `http://` URLs to the clipboard.
 - **Enable TUN System Capture (requires UAC)** is an independent opt-in layer:

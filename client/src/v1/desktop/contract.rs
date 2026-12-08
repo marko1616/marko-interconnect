@@ -37,7 +37,7 @@ pub struct Preferences {
     #[serde(default)]
     pub tun_capture: Option<bool>,
     pub uplink: String,
-    #[serde(default)]
+    #[serde(default = "super::legacy_mixed")]
     pub mixed: MixedListenerConfig,
 }
 
