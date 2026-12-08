@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -56,13 +55,10 @@ func powershell(script string, input any) ([]byte, error) {
 	return out, nil
 }
 
-//go:embed topology.ps1
-var topologyScript string
-
 type probeEvidence struct {
 	Elevated           *bool  `json:"elevated"`
 	HyperV             string `json:"hyperv"`
-	ExternalSwitches   int    `json:"external_switches"`
+	ExternalSwitches   *int   `json:"external_switches"`
 	ManagementAdapters int    `json:"management_adapters"`
 	Associations       []struct {
 		Reason          string   `json:"reason"`
@@ -81,9 +77,21 @@ type topologyReport struct {
 }
 
 func discover() (*topologyReport, error) {
-	data, err := powershell(topologyScript, nil)
+	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(exe), "Marko.Native.exe"), "--inventory")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = 2 * time.Second
+	data, err := cmd.Output()
+	if err != nil {
+		if e, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("native inventory: %s", e.Stderr)
+		}
+		return nil, fmt.Errorf("native inventory: %w", err)
 	}
 	var r topologyReport
 	if err = json.Unmarshal(data, &r); err != nil {

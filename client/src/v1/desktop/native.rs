@@ -1,5 +1,7 @@
 #[path = "installer.rs"]
 mod installer;
+#[path = "portable.rs"]
+mod portable;
 use super::{contract::Installation, Credentials, Mode, Preferences, Request, VerifiedPreferences};
 use crate::v1::{Source, WireGuard};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -36,8 +38,64 @@ const CLIENT: &str = "marko-interconnect-dispatcher-client.exe";
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+fn native_binary() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(error)?;
+    let dir = exe.parent().ok_or("no executable directory")?;
+    Ok(
+        if exe
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b"Marko.exe"))
+        {
+            dir.join("bin/Marko.Native.exe")
+        } else {
+            dir.join("Marko.Native.exe")
+        },
+    )
+}
+fn lock_native(manifest: &str) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(manifest).map_err(error)?;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(native_binary()?)
+        .map_err(|e| format!("GUI 啟動／開啟編譯後桌面元件：{e}；尚未啟動預檢"))?;
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).map_err(error)?;
+    if files.get("Marko.Native.exe") != Some(&format!("{:x}", Sha256::digest(b))) {
+        return Err("編譯後桌面元件雜湊不符，未執行".into());
+    }
+    Ok(f)
+}
+fn native_query(input: Value) -> Result<String, String> {
+    let mut child = Command::new(native_binary()?)
+        .arg("--system")
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    serde_json::to_writer(child.stdin.take().ok_or("no native stdin")?, &input).map_err(error)?;
+    let out = super::probe::collect(child, Duration::from_secs(15))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .chars()
+            .take(4096)
+            .collect());
+    }
+    String::from_utf8(out.stdout).map_err(error)
+}
 fn ps(input: Value) -> Result<String, String> {
-    ps_script(input, include_str!("system.ps1"))
+    if matches!(
+        input["op"].as_str(),
+        Some("root" | "sid" | "protect" | "unprotect")
+    ) {
+        native_query(input)
+    } else {
+        ps_script(input, include_str!("system.ps1"))
+    }
 }
 fn ps_script(input: Value, script: &str) -> Result<String, String> {
     let mut c = Command::new(
@@ -437,7 +495,7 @@ fn inventory(manifest: &str) -> Result<Value, String> {
         .to_owned();
     let files: std::collections::BTreeMap<String, String> =
         serde_json::from_str(manifest).map_err(error)?;
-    if files.len() != 5 {
+    if files.len() != 6 {
         return Err("請使用包含所有元件的完整 Windows ZIP".into());
     }
     for (n, h) in &files {
@@ -563,7 +621,24 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
     }
 }
 pub fn entry(manifest: &str) -> Result<(), String> {
+    let _native_guard = lock_native(manifest)?;
     let args: Vec<_> = std::env::args().collect();
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--portable-broker" | "--portable-probe")
+    ) {
+        let nonce = args.get(2).ok_or("missing portable nonce")?;
+        let sid = args.get(3).ok_or("missing operator SID")?;
+        let parent = args
+            .get(4)
+            .and_then(|s| s.parse().ok())
+            .ok_or("missing owner process")?;
+        return if args[1] == "--portable-probe" {
+            portable::probe_broker(nonce, sid, parent, manifest)
+        } else {
+            portable::broker(nonce, sid, parent, manifest)
+        };
+    }
     if args.get(1).map(String::as_str) == Some("--install") {
         let _install = marko_windows_selector_pipe::InstallationGuard::acquire().map_err(error)?;
         let path = PathBuf::from(args.get(2).ok_or("missing pending installation")?);
@@ -610,7 +685,10 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    if args.get(1).map(String::as_str) == Some("--ui-task") {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--ui-task" | "--service-ui-task")
+    ) {
         let mut raw = Vec::new();
         std::io::stdin()
             .take(65537)
@@ -620,8 +698,18 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         let r = if raw.len() > 65536 {
             Err("oversized GUI input".into())
         } else {
-            super::json_boundary::object(&raw, "GUI -> worker stdin")
-                .and_then(|v| task(args.get(2).map(String::as_str).unwrap_or(""), v, manifest))
+            super::json_boundary::object(&raw, "GUI -> worker stdin").and_then(|v| {
+                let action = args.get(2).map(String::as_str).unwrap_or("");
+                if args[1] == "--ui-task" {
+                    match action {
+                        "preflight" => portable::inventory(manifest),
+                        "connect" => task("connect", v, manifest),
+                        _ => Err("便攜控制需要本視窗擁有的控制程序".into()),
+                    }
+                } else {
+                    task(action, v, manifest)
+                }
+            })
         };
         let reply = match r {
             Ok(v) => json!({"ok":true,"value":v}),
@@ -631,30 +719,38 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("GUI 啟動／定位自身程式：{e}"))?;
-    let sys = marko_windows_selector_pipe::system_directory()
-        .map_err(|e| format!("GUI 啟動／取得 Windows 系統目錄：{e}"))?;
-    let mut child = Command::new(sys.join("WindowsPowerShell/v1.0/powershell.exe"))
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-STA",
-            "-NonInteractive",
-            "-Command",
-            include_str!("gui.ps1"),
-        ])
-        .env("MARKO_GUI_EXE", exe)
+    let path = native_binary()?;
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(manifest).map_err(error)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut guard = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .map_err(|e| format!("GUI 啟動／開啟編譯後桌面元件：{e}"))?;
+    let mut bytes = Vec::new();
+    guard.read_to_end(&mut bytes).map_err(error)?;
+    if files.get("Marko.Native.exe") != Some(&format!("{:x}", Sha256::digest(bytes))) {
+        return Err("GUI 啟動／桌面元件雜湊不符；沒有執行".into());
+    }
+    let mut child = Command::new(&path)
+        .arg("--ui")
+        .arg(&exe)
         .creation_flags(0x08000000)
         .spawn()
-        .map_err(|e| format!("GUI 啟動／建立系統 PowerShell UI 程序失敗：{e}。尚未進入網路預檢；原因可能是系統權限或安全防護攔截，不能單憑錯誤碼判定。請保留原防護設定。"))?;
+        .map_err(|e| {
+            format!("GUI 啟動／建立編譯後桌面程序失敗：{e}。尚未開始預檢；請保留原防護設定。")
+        })?;
     let status = child
         .wait()
-        .map_err(|e| format!("GUI 啟動／等待 UI 程序結果：{e}"))?;
+        .map_err(|e| format!("GUI 啟動／等待桌面程序：{e}"))?;
     if !status.success() {
         return Err(format!(
-            "GUI 啟動／UI 程序未正常結束（exit={:?}）；不代表 HTTPS 或拓撲失敗。請保留原防護設定。",
+            "GUI 程序退出：{:?}；不能單憑退出碼判定安全產品結果",
             status.code()
         ));
     }
+
     Ok(())
 }
 struct NativeControl<'a> {

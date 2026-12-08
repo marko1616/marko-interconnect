@@ -1,0 +1,89 @@
+# Portable runtime contract and candidate verification
+
+## Baseline / ownership
+Source baseline: 73fabcef7caf9fe458375d6055e92f8fba810b7b, following 4dd86a0 fixture
+and b9630713ee2e7bb9b1f9fb38aa9aca899179fe6d runtime (on hold after Defender report).
+Latest workspace-local master pinned to 3904ad16b225045bd04510697291fb0900da8fb9.
+No later Windows delivery observed in refs/worktrees. Existing selector-pipe Cargo.lock
+and target are unrelated generated untracked files; do not package them.
+Original cumulative patch base remains 769a1a9beb41c5952791a7c764869465a6fc0295.
+
+## Production transitions / prerequisites
+- GUI root is absolute Marko.exe parent. Manifest hash locks the compiled desktop before
+  launching it; backend locks all six embedded-hash payload files during owned runtime.
+- Ordinary window -> readonly preflight: native WMI inventory, graph trust, L3 usability,
+  no credential request. Exactly one candidate is automatic, N candidates require choice.
+- Disconnected -> API validated: existing Source requires HTTPS and device/profile contract.
+- Config DTO -> verified Preferences via current candidate snapshot -> Binding via exact
+  name/GUID and actual Winsock interface binding probe. Cached GUID is not proof.
+- No runtime -> Owned thread/core: explicit temporary same-user elevation for WG/capture;
+  proxy-only without WG can remain ordinary. No LocalSystem in the portable path.
+- Owned forward stop consumes only its join handle. Owned WG has a separate handle/receipt.
+  Forward stop does not stop WG. WG stop first stops forward. Each runtime Drop cleans its
+  owned children; GUI parent ProcessWatch is a held process handle, not a reused PID check.
+- Candidate installation validates before stop; startup failure restores old Installation
+  and whichever owned runtimes were running. If restore fails, report separately, no success.
+- Core refresh preserves the selected bind_interface even in proxy mode. Capture refresh
+  remains disabled because private-prefix view cannot be atomically migrated yet.
+- Session credential persistence is CurrentUser DPAPI plus a read-only MachineGuid check;
+  portable preference JSON excludes credentials and interface identity. The GUI, not elevated
+  broker, writes local encrypted storage. This is a machine-binding check, not hardware attestation.
+- Shutdown restores owned capture resources; forced death of the broker/power loss has no
+  automatic unowned route deletion. No kill switch or service-identity authorization added.
+
+Opaque Binding is constructed by native evidence; parsed Installation is not a capability.
+Owned's private thread/stop fields retain cleanup responsibility. Rust guarantees ownership
+and closed request parsing, not Windows ACL truth, driver cleanup or runtime reachability.
+
+## Documented topology source
+MSFT_NetAdapter schema documents InterfaceGuid, HardwareInterface, ComponentID
+(PnP hardware ID), and LowerLayerInterfaceIndices (indices immediately below this
+interface in the interface stack):
+https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/hh968170(v=vs.85)
+Windows interface-stack table contract:
+https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getifstacktable
+
+The implementation reads the documented CIM properties. It recognizes vms_mp/ms_bridge
+components and requires their complete acyclic stack to live hardware; it does not invent
+Msvm DeviceID-to-interface GUID mappings. Those component/graph expectations remain target
+platform assumptions to observe; an absent graph is an explicit reason, not a made-up link.
+The caller's 22/12/6 report contained same-MAC candidates, NOT the lower-layer stack; tests
+add a SYNTHETIC graph 22 -> 12 -> 6. They prove usability and choice semantics, not that this
+is the user's actual topology. Internal/unknown virtual NICs and tunnels are excluded.
+No Hyper-V switch count was queried; its JSON field is null, not an invented zero observation.
+
+## Source/build and security event
+First-window runtime compilation removed. Marko.exe launches compiled Marko.Native.exe,
+which uses .NET Framework 4.8 WinForms and System.Management. The build-only Roslyn compiler
+ships with the existing PowerShell 7 host; reference assemblies are from the SHA-256-pinned
+Microsoft.NETFramework.ReferenceAssemblies.net48 1.0.3 NuGet archive. Neither compiler,
+references nor build.ps1 are included in the runtime ZIP. No Defender setting is changed.
+The old error5/1116 correlation is evidence supplied by the supervisor, not a reproduced
+root cause. A successful host build or absence of old startup script is NOT antivirus clearance.
+Fixed scripts remain in explicit service installation and capture route mutation. Their
+presence is disclosed; this candidate does not claim all Windows actions are compiled APIs.
+
+## Verification scopes
+`client/tests/desktop/native-models.ps1` runs exact compiled platform-neutral methods:
+structural graph positives/negatives; 22-only availability; two valid choices; unrelated
+virtual/tunnel exclusions; missing graph/cycle/down/member/GUID; bounded worker states;
+absolute-root cwd/move isolation; safe preference URL; Unicode JSON serialization.
+`portable-source.py` checks default branch and critical wiring only, not process behavior.
+Existing Rust tests exercise readonly child exit/hang/held stdout, closed control, lifecycle
+models, HTTP/TCP/UDP and binding logic. Actual loopback TLS/core tests remain separate from
+released GUI E2E. Existing Go tests inject packets, test owned route cleanup order and topology.
+
+NOT run here: Windows GUI, WMI/Hyper-V graph, Defender, UAC, DPAPI move across two machines,
+portable process/pipe ownership, SCM coexistence, Wintun route/DNS cleanup or WG SSH continuity.
+No RDP or image access. A candidate is for the supervisor, not an accepted end-user release.
+
+## Isolated HTTPS review proposal (not provisioned)
+The existing fixture docs/scripts use a fresh independent VM device/WG identity and deny
+non-test destinations. Continue loopback self-signed TLS only in cfg(test) with explicit test
+trust; that hook is not shipped. It does not prove formal ZIP login E2E.
+For later private-VM E2E, supervisor may authorize a dedicated HTTPS hostname with a valid
+certificate in production webpki roots, resolved privately to an isolated LAN terminator;
+keep API upstream loopback and expose only test probes on the chosen test LAN interface.
+This requires explicit DNS/certificate/listen authorization before provisioning. No public
+listener, Windows trust-root edit, TLS bypass, formal backend or production identity is proposed
+as an implicit action. Until approved, GUI-login E2E is pending a trusted isolated endpoint.

@@ -34,3 +34,26 @@ func TestRejectionEvidenceUsesAcceptancePath(t *testing.T) {
 		t.Fatal(c, r, e)
 	}
 }
+
+func TestNativeStackChoicesNotMacTieBreak(t *testing.T) {
+	all := []Adapter{
+		{Name: "WLAN", Index: 6, Guid: "w", Physical: true, Up: true},
+		{Name: "network bridge", Index: 12, Guid: "b", Up: true, StackVerified: true, Members: []uint32{6}},
+		{Name: "vEthernet (Bridge)", Index: 22, Guid: "v", Up: true, IPv4: true, IPv6: true, StackVerified: true, Members: []uint32{6}},
+		{Name: "tun0", Index: 55, Guid: "t", Up: true, IPv6: true},
+	}
+	c, r, e := Evaluate(all)
+	if e != nil || len(c) != 1 || c[0].Index != 22 || len(r) != 3 {
+		t.Fatal(c, r, e)
+	}
+	all[1].IPv4 = true
+	c, _, e = Evaluate(all)
+	if e != nil || len(c) != 2 || c[0].Index != 12 || c[1].Index != 22 {
+		t.Fatal(c, e)
+	}
+	all[2].StackVerified = false
+	c, _, e = Evaluate(all)
+	if e != nil || len(c) != 1 || c[0].Index != 12 {
+		t.Fatal(c, e)
+	}
+}

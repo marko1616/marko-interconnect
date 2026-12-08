@@ -740,6 +740,7 @@ pub(super) fn supervise_bound(
     };
     ready()?;
     eprintln!("v1 mixed TCP/UDP and managed UDP DNS ready on loopback");
+    let refresh_egress = pair.egress_name().map(str::to_owned);
     let mut identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
     let auth = Arc::new(auth);
@@ -761,6 +762,13 @@ pub(super) fn supervise_bound(
                 }
                 let Ok(pair) = source.ready_pair(&device, &profile) else {
                     continue;
+                };
+                let pair = match &refresh_egress {
+                    Some(name) => match pair.with_egress(name) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    },
+                    None => pair,
                 };
                 let next = pair.dial_identity();
                 let Ok(current) = live_identity.lock().map(|x| *x) else {

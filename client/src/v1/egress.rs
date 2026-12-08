@@ -72,7 +72,11 @@ impl Binding {
         name: &str,
     ) -> Result<Self, &'static str> {
         let observed = Self::probe(&helper, name)?;
-        Ok(Self { helper, observed })
+        Ok(Self {
+            helper,
+            observed,
+            portable_wg: None,
+        })
     }
     #[cfg(windows)]
     pub(super) fn load(path: &std::path::Path) -> Result<Self, &'static str> {
@@ -88,6 +92,7 @@ impl Binding {
         Ok(Self {
             helper: s.helper,
             observed,
+            portable_wg: None,
         })
     }
     fn probe(helper: &std::path::Path, name: &str) -> Result<Observation, &'static str> {
@@ -115,8 +120,30 @@ impl Binding {
         }
         Ok(())
     }
+    #[cfg(windows)]
+    pub(super) fn for_portable(
+        mut self,
+        receipt: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ) -> Self {
+        self.portable_wg = Some(receipt);
+        self
+    }
     pub(super) fn check(&self, private: &[String]) -> Result<(), &'static str> {
         self.check_local()?;
+        if let Some(receipt) = &self.portable_wg {
+            let guard = receipt
+                .lock()
+                .map_err(|_| "portable WG state unavailable")?;
+            return match guard.as_ref() {
+                Some(bytes) => validate_wg(
+                    &self.observed,
+                    private,
+                    &serde_json::from_slice(bytes).map_err(|_| "invalid owned WG receipt")?,
+                ),
+                None if private.is_empty() => Ok(()),
+                None => Err("owned portable WG is not ready"),
+            };
+        }
         #[cfg(windows)]
         {
             use windows_service::{
@@ -290,6 +317,7 @@ fn physical_observation_failure_change_and_recovery() {
     let b = Binding {
         helper,
         observed: original.clone(),
+        portable_wg: None,
     };
     assert!(b.check_local().is_ok());
     let mut changed = original.clone();

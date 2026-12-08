@@ -92,6 +92,9 @@ impl Pair {
         self.egress = Some(name.to_owned());
         Ok(self)
     }
+    pub(super) fn egress_name(&self) -> Option<&str> {
+        self.egress.as_deref()
+    }
     pub fn policy(&self) -> &Policy {
         &self.policy
     }

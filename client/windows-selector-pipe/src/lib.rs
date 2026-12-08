@@ -241,6 +241,23 @@ mod native {
                 &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
             )
         }
+        pub fn portable(sid: &str, nonce: &str, selector: bool) -> Result<Self, &'static str> {
+            if !valid_operator_sid(sid)
+                || nonce.len() != 32
+                || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("invalid portable pipe identity");
+            }
+            let name = format!(
+                r"\\.\pipe\MarkoPortable-{}-{}",
+                nonce,
+                if selector { "selector" } else { "control" }
+            );
+            Self::create(
+                &name,
+                &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100003;;;{sid})"),
+            )
+        }
         pub fn wg_status() -> Result<Self, &'static str> {
             Self::create(r"\\.\pipe\MarkoV1WGStatus", "D:P(A;;GA;;;SY)(A;;GA;;;BA)")
         }
@@ -385,6 +402,48 @@ mod native {
         pid: impl FnOnce() -> io::Result<u32>,
     ) -> io::Result<Vec<u8>> {
         exchange_named(r"\\.\pipe\MarkoManager", request, pid)
+    }
+    pub fn exchange_portable(
+        nonce: &str,
+        selector: bool,
+        request: &[u8],
+        pid: u32,
+    ) -> io::Result<Vec<u8>> {
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        exchange_named(
+            &format!(
+                r"\\.\pipe\MarkoPortable-{}-{}",
+                nonce,
+                if selector { "selector" } else { "control" }
+            ),
+            request,
+            || Ok(pid),
+        )
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    }
+    pub struct ProcessWatch(Handle);
+    impl ProcessWatch {
+        pub fn open(pid: u32) -> io::Result<Self> {
+            let h = unsafe { OpenProcess(0x00100000, 0, pid) };
+            if h.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(h))
+            }
+        }
+        pub fn alive(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0, 0) == 258 }
+        }
+    }
+    impl Drop for ProcessWatch {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
     }
     fn exchange_named(
         name: &str,
@@ -582,9 +641,9 @@ mod native {
 }
 #[cfg(windows)]
 pub use native::{
-    create_private_file, dialog, elevate, exchange, exchange_manager, exchange_wg,
-    installation_active, service_error, system_directory, takeover_active, InstallationGuard, Pipe,
-    TakeoverGuard,
+    create_private_file, dialog, elevate, exchange, exchange_manager, exchange_portable,
+    exchange_wg, installation_active, service_error, system_directory, takeover_active,
+    InstallationGuard, Pipe, ProcessWatch, TakeoverGuard,
 };
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,

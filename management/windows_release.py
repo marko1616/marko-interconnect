@@ -57,6 +57,8 @@ def build_windows_release(root, source_revision=None):
     # Build the data plane before embedding its hashes in the desktop installer.
     build_clients(root, 'windows')
     capture = Path(build_capture(root))
+    from .windows_desktop import build_desktop
+    desktop = build_desktop(root)
     binaries = root / 'client/target' / TARGETS['windows'] / 'release'
     dest = dist / 'marko-windows-x64.zip'
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
@@ -64,6 +66,7 @@ def build_windows_release(root, source_revision=None):
         (stage / 'bin').mkdir()
         shutil.copy2(binaries / CLIENT, stage / 'bin' / CLIENT)
         shutil.copy2(capture, stage / 'bin/marko-capture.exe')
+        shutil.copy2(desktop, stage / 'bin/Marko.Native.exe')
         for archive, members in assets:
             with ZipFile(archive) as src:
                 for member, name in members.items():

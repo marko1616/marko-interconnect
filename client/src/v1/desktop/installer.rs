@@ -49,34 +49,31 @@ fn register(name: &str, mode: &str, adopt: bool) -> Result<(), String> {
 }
 // Read-only elevated bridge recovery: no credentials, SCM mutation or route changes.
 // Execute a private copy of verified bytes, never the writable unpacked helper.
-pub(super) fn preflight(manifest: &str) -> Result<Value, String> {
-    let files: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(manifest).map_err(error)?;
-    let exe = std::env::current_exe().map_err(error)?;
-    let bytes = std::fs::read(
-        exe.parent()
-            .ok_or("no application root")?
-            .join("bin/marko-capture.exe"),
-    )
-    .map_err(error)?;
-    if files.get("marko-capture.exe") != Some(&format!("{:x}", Sha256::digest(&bytes))) {
-        return Err("橋接檢查元件雜湊不符，未執行".into());
-    }
-    let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(error)?;
-    let name = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let path = root()?
-        .join("private")
-        .join(format!("preflight-{name}.exe"));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
+fn stage_probe(
+    files: &std::collections::BTreeMap<String, String>,
+) -> Result<tempfile::TempDir, String> {
+    let app = std::env::current_exe()
+        .map_err(error)?
+        .parent()
+        .ok_or("application root missing")?
+        .to_owned();
+    let stage = tempfile::Builder::new()
+        .prefix("probe-")
+        .tempdir_in(root()?.join("private"))
         .map_err(error)?;
-    let _cleanup = tempfile::TempPath::from_path(path.clone());
-    file.write_all(&bytes).map_err(error)?;
-    drop(file);
-    topology(&path)
+    for n in ["marko-capture.exe", "Marko.Native.exe"] {
+        let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
+        if files.get(n) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
+            return Err(format!("預檢元件雜湊不符：{n}"));
+        }
+        std::fs::write(stage.path().join(n), bytes).map_err(error)?;
+    }
+    Ok(stage)
+}
+pub(super) fn preflight(manifest: &str) -> Result<Value, String> {
+    let files = serde_json::from_str(manifest).map_err(error)?;
+    let stage = stage_probe(&files)?;
+    topology(&stage.path().join("marko-capture.exe"))
 }
 pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     let previous = if p["upgrade"].as_bool() == Some(true) {
@@ -108,6 +105,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     let required = [
         CLIENT,
         "marko-capture.exe",
+        "Marko.Native.exe",
         "sing-box.exe",
         "libcronet.dll",
         "wintun.dll",
@@ -126,26 +124,8 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     // Never execute a writable unpacked payload elevated, even after hashing it.
     // Stage the already-read verified bytes into the protected private directory.
     ps(json!({"op":"prepare"}))?;
-    let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(error)?;
-    let nonce = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let probe_path = root()?.join("private").join(format!("probe-{nonce}.exe"));
-    let mut probe_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe_path)
-        .map_err(error)?;
-    probe_file
-        .write_all(
-            &verified
-                .iter()
-                .find(|(name, _)| *name == "marko-capture.exe")
-                .ok_or("missing verified capture")?
-                .1,
-        )
-        .map_err(error)?;
-    drop(probe_file);
-    let _probe_guard = tempfile::TempPath::from_path(probe_path.clone());
+    let _probe_guard = stage_probe(&files)?;
+    let probe_path = _probe_guard.path().join("marko-capture.exe");
     let t = topology(&probe_path)?;
 
     let pref: Preferences = if let Some(i) = &previous {

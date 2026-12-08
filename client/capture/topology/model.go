@@ -12,9 +12,10 @@ type Adapter struct {
 	IPv4     bool   `json:"ipv4"`
 	IPv6     bool   `json:"ipv6"`
 	// External switch and ManagementOS association are supplied by native Hyper-V APIs.
-	External     bool     `json:"external"`
-	ManagementOS bool     `json:"management_os"`
-	Members      []uint32 `json:"members"`
+	External      bool     `json:"external"`
+	ManagementOS  bool     `json:"management_os"`
+	StackVerified bool     `json:"stack_verified"`
+	Members       []uint32 `json:"members"`
 }
 type Candidate struct {
 	Name    string   `json:"name"`
@@ -67,8 +68,8 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 		if a.Physical {
 			carrier = append(carrier, a.Name)
 		} else {
-			if !a.External || !a.ManagementOS || len(a.Members) == 0 {
-				reject(a, "未證實 External switch → ManagementOS → 實體成員關係；不是按名稱判定")
+			if (!(a.External && a.ManagementOS) && !a.StackVerified) || len(a.Members) == 0 {
+				reject(a, "未證實原生介面堆疊或 External switch → ManagementOS → 實體成員關係；不是按名稱／MAC 判定")
 				continue
 			}
 			valid := true

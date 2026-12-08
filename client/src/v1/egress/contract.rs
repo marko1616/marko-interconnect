@@ -21,6 +21,7 @@ pub(super) struct Settings {
 pub(in crate::v1) struct Binding {
     pub(super) helper: std::path::PathBuf,
     pub(super) observed: Observation,
+    pub(super) portable_wg: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 }
 #[derive(Deserialize, Serialize)]
 pub(super) struct WgStatus {

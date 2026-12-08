@@ -155,3 +155,29 @@ pub fn preview(source: &super::Source) -> Result<serde_json::Value, &'static str
     let profiles:Vec<_>=c.profiles.iter().map(|p|serde_json::json!({"key":p.key,"status":match p.status{super::Status::Ready=>"ready",super::Status::Pending=>"pending",_=>"not_configured"}})).collect();
     Ok(serde_json::json!({"device":c.device_id,"profiles":profiles,"wg":wg}))
 }
+
+#[cfg(test)]
+#[test]
+fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
+    let candidates = vec!["bridge-a".to_string(), "bridge-b".to_string()];
+    for name in &candidates {
+        assert!(VerifiedPreferences::validate(
+            Preferences {
+                profile: "blacklist-full".into(),
+                mode: Mode::Proxy,
+                uplink: name.clone()
+            },
+            &candidates
+        )
+        .is_ok());
+    }
+    assert!(VerifiedPreferences::validate(
+        Preferences {
+            profile: "blacklist-full".into(),
+            mode: Mode::Capture,
+            uplink: "tun0".into()
+        },
+        &candidates
+    )
+    .is_err());
+}

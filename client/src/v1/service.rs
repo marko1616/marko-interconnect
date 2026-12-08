@@ -245,6 +245,16 @@ pub(super) fn wg_process(
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    wg_process_owned(exe, config, binding, stop, ready, true)
+}
+pub(super) fn wg_process_owned(
+    exe: &Path,
+    config: &serde_json::Value,
+    binding: Option<super::egress::Binding>,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce() -> Result<(), &'static str>,
+    status_service: bool,
+) -> Result<(), &'static str> {
     let spawn = |action| -> Result<forward::Running, &'static str> {
         let mut child = forward::Running(
             Command::new(exe)
@@ -287,7 +297,7 @@ pub(super) fn wg_process(
         return Err("WG core exited during startup");
     }
     // Running here means only that the worker exists, not peer/route/SSH readiness.
-    let mut status_pipe = if binding.is_some() {
+    let mut status_pipe = if binding.is_some() && status_service {
         Some(marko_windows_selector_pipe::Pipe::wg_status()?)
     } else {
         None

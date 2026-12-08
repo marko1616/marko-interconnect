@@ -10,7 +10,7 @@ fn main() {
     };
     if let Err(e) = marko_interconnect_dispatcher_client::v1::desktop::entry(MANIFEST) {
         match std::env::args().nth(1).as_deref() {
-            Some("--ui-task") => {
+            Some("--ui-task" | "--service-ui-task") => {
                 let _ = serde_json::to_writer(
                     std::io::stdout(),
                     &serde_json::json!({"ok":false,"error":e}),

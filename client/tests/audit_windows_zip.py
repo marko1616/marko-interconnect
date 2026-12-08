@@ -11,8 +11,14 @@ with zipfile.ZipFile(src) as z:
  for n in z.namelist():
   b=z.read(n);info={'file':n,'bytes':len(b),'sha256':h.sha256(b).hexdigest()}
   if n=='Marko.exe':
-   script=s.check_output(['git','show',options.source+':client/src/v1/desktop/gui.ps1']);off=b.find(script);assert off>=0
-   info['embedded_gui_script']={'file_offset':off,'bytes':len(script),'sha256':h.sha256(script).hexdigest(),'exact_source_match':True}
+   native='bin/Marko.Native.exe' in z.namelist()
+   script=s.check_output(['git','show',options.source+':client/src/v1/desktop/gui.ps1']);off=b.find(script)
+   if native:
+    assert off<0, 'obsolete runtime GUI script remains embedded'
+    info['desktop_entry']='compiled bin/Marko.Native.exe --ui; no embedded gui.ps1'
+   else:
+    assert off>=0
+    info['embedded_gui_script']={'file_offset':off,'bytes':len(script),'sha256':h.sha256(script).hexdigest(),'exact_source_match':True}
   if n.endswith(('.exe','.dll')):
    pe=st.unpack_from('<I',b,0x3c)[0];opt=pe+24;sz=st.unpack_from('<H',b,pe+20)[0];count=st.unpack_from('<H',b,pe+6)[0];table=opt+sz
    info.update(machine=hex(st.unpack_from('<H',b,pe+4)[0]),subsystem=st.unpack_from('<H',b,opt+68)[0],entry_rva=st.unpack_from('<I',b,opt+16)[0],image_base=st.unpack_from('<Q',b,opt+24)[0],security_directory=st.unpack_from('<II',b,opt+112+32),sections=[])
@@ -43,4 +49,4 @@ for url,sha,members in ASSETS:
  with zipfile.ZipFile(a) as z,zipfile.ZipFile(src) as package:
   for name,target in members.items():assert z.read(name)==package.read(target if target.startswith('licenses/') else 'bin/'+target)
  out['vendor_archives'].append({'url':url,'sha256':sha,'packaged_bytes_match':True})
-p.Path(options.output).write_text(json.dumps(out,indent=2)+'\n');print('Verified package, embedded GUI source, pinned upstream payload bytes; static PE inventory saved. No PE executed.')
+p.Path(options.output).write_text(json.dumps(out,indent=2)+'\n');print('Verified package, desktop entry, pinned upstream payload bytes; static PE inventory saved. No PE executed.')

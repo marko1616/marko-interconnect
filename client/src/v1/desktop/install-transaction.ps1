@@ -7,7 +7,7 @@ $root=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'MarkoDe
 $journal=Join-Path $root 'private\install-journal'
 $names=@('MarkoV1Forward','MarkoV1WireGuard','MarkoManager')
 $sc=Join-Path ([Environment]::GetFolderPath('System')) 'sc.exe'
-$files=@('bin\marko-interconnect-dispatcher-client.exe','bin\marko-capture.exe','bin\sing-box.exe','bin\libcronet.dll','bin\wintun.dll','private\config.json','public\payload.json')
+$files=@('bin\marko-interconnect-dispatcher-client.exe','bin\marko-capture.exe','bin\Marko.Native.exe','bin\sing-box.exe','bin\libcronet.dll','bin\wintun.dll','private\config.json','public\payload.json')
 function Svc($n){Get-CimInstance Win32_Service -Filter ("Name='"+$n+"'")}
 function StopOwned($n){$s=Svc $n;if($s -and $s.State -ne 'Stopped'){Stop-Service -Name $n -ErrorAction Stop;(Get-Service $n).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(45))}}
 switch($p.op){
