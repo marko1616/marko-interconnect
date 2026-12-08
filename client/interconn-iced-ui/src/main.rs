@@ -3138,7 +3138,7 @@ fn main() -> iced::Result {
     std::panic::set_hook(Box::new(move |info| {
         // Never include panic payloads: they may contain user input.
         if let Some(at) = info.location() {
-            backend::append_jsonl_log(&diagnostic,"ERROR","gui","app.panic",&format!("Rust panic at {}:{}:{}",at.file(),at.line(),at.column()));
+            backend::append_jsonl_log(&diagnostic,"ERROR","gui","app.panic",&format!("Rust panic at {}:{}:{}; stack: {}",at.file(),at.line(),at.column(),std::backtrace::Backtrace::force_capture()));
         }
         prior(info);
     }));

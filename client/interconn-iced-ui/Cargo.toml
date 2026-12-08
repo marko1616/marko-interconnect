@@ -19,3 +19,6 @@ marko-windows-selector-pipe = { path = "../windows-selector-pipe" }
 lto = false
 strip = true
 opt-level = "s"
+
+[patch.crates-io]
+iced_graphics = { path = "vendor/iced_graphics" }
