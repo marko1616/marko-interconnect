@@ -1,0 +1,491 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::net::Ipv4Addr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavPage {
+    Dashboard,
+    Proxies,
+    Traffic,
+    Logs,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Trace = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+    Off = 5,
+}
+
+impl LogLevel {
+    pub const ALL: [LogLevel; 6] = [
+        LogLevel::Error,
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+        LogLevel::Off,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Trace => "Trace",
+            LogLevel::Debug => "Debug",
+            LogLevel::Info => "Info",
+            LogLevel::Warn => "Warn",
+            LogLevel::Error => "Error",
+            LogLevel::Off => "Off",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "OFF" => LogLevel::Off,
+            "FATAL" | "ERROR" | "ERRORS" => LogLevel::Error,
+            "WARN" | "WARNING" => LogLevel::Warn,
+            "DEBUG" => LogLevel::Debug,
+            "TRACE" => LogLevel::Trace,
+            _ => LogLevel::Info,
+        }
+    }
+    pub fn allows(self, entry: LogLevel) -> bool {
+        self != LogLevel::Off && entry >= self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficFilter {
+    All,
+    Active,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UplinkCandidate {
+    pub name: String,
+    pub index: u32,
+    pub ipv4: bool,
+    pub ipv6: bool,
+    pub manual: bool,
+    pub carriers: Vec<String>,
+    pub association_reason: String,
+    pub ipv4_bind_error: String,
+    pub ipv6_bind_error: String,
+}
+
+impl UplinkCandidate {
+    pub fn display_label(&self) -> String {
+        let fam = match (self.ipv4, self.ipv6) {
+            (true, true) => "IPv4 + IPv6",
+            (true, false) => "IPv4",
+            (false, true) => "IPv6",
+            (false, false) => "No route",
+        };
+        if !self.carriers.is_empty() {
+            format!("{} ({} · via {})", self.name, fam, self.carriers.join(", "))
+        } else if self.manual {
+            format!("{} ({} · Manual)", self.name, fam)
+        } else {
+            format!("{} ({})", self.name, fam)
+        }
+    }
+    pub fn compact_label(&self) -> String {
+        if !self.carriers.is_empty() {
+            format!("{} <- {}", self.name, self.carriers.join(", "))
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+impl std::fmt::Display for UplinkCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display_label())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectorNodes {
+    pub groups: BTreeMap<String, SelectorGroup>,
+    pub names: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectorGroup {
+    pub selected: Value,
+    pub members: Vec<Value>,
+}
+
+impl SelectorNodes {
+    pub fn parse(v: &Value) -> Self {
+        let mut names = BTreeMap::new();
+        if let Some(obj) = v["names"].as_object() {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    names.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let mut groups = BTreeMap::new();
+        if let Some(obj) = v["groups"].as_object() {
+            for (k, g) in obj {
+                let selected = g["selected"].clone();
+                let members = g["members"].as_array().cloned().unwrap_or_default();
+                groups.insert(k.clone(), SelectorGroup { selected, members });
+            }
+        }
+        Self { groups, names }
+    }
+
+    pub fn resolve_label(&self, member: &Value) -> String {
+        let mut parts = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = member.clone();
+        for _ in 0..32 {
+            if let Some(node_id) = cur.get("node").and_then(Value::as_str) {
+                let display = self
+                    .names
+                    .get(node_id)
+                    .cloned()
+                    .unwrap_or_else(|| node_id.to_owned());
+                parts.push(display);
+                break;
+            }
+            if let Some(group_id) = cur.get("group").and_then(Value::as_str) {
+                if !seen.insert(group_id.to_owned()) {
+                    break;
+                }
+                parts.push(group_id.to_owned());
+                if let Some(g) = self.groups.get(group_id) {
+                    cur = g.selected.clone();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            member.to_string()
+        } else {
+            parts.join(" -> ")
+        }
+    }
+
+    pub fn leaf_title(&self, member: &Value) -> (String, Option<String>) {
+        if let Some(node_id) = member.get("node").and_then(Value::as_str) {
+            let display = self
+                .names
+                .get(node_id)
+                .cloned()
+                .unwrap_or_else(|| node_id.to_owned());
+            (display, None)
+        } else if let Some(group_id) = member.get("group").and_then(Value::as_str) {
+            let resolved = self.resolve_label(member);
+            (format!("Group: {group_id}"), Some(resolved))
+        } else {
+            (member.to_string(), None)
+        }
+    }
+
+    pub fn route_display(&self, raw_route: &str) -> String {
+        if raw_route == "direct" {
+            "Direct".into()
+        } else if raw_route == "reject" {
+            "Blocked".into()
+        } else {
+            self.names
+                .get(raw_route)
+                .cloned()
+                .unwrap_or_else(|| raw_route.to_owned())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnItem {
+    pub id: u64,
+    pub dest: String,
+    pub route: String,
+    pub inbound: String,
+    pub up: u64,
+    pub down: u64,
+    pub elapsed_ms: u64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrafficSnapshot {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub connections: Vec<ConnItem>,
+}
+
+impl TrafficSnapshot {
+    pub fn parse(v: &Value) -> Option<Self> {
+        if !v.is_object() {
+            return None;
+        }
+        let connections = v["connections"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|c| ConnItem {
+                        id: c["id"].as_u64().unwrap_or(0),
+                        dest: c["dest"].as_str().unwrap_or("").to_owned(),
+                        route: c["route"].as_str().unwrap_or("").to_owned(),
+                        inbound: c["inbound"].as_str().unwrap_or("proxy").to_owned(),
+                        up: c["up"].as_u64().unwrap_or(0),
+                        down: c["down"].as_u64().unwrap_or(0),
+                        elapsed_ms: c["elapsed_ms"].as_u64().unwrap_or(0),
+                        state: c["state"].as_str().unwrap_or("closed").to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            upload_bytes: v["upload_bytes"].as_u64().unwrap_or(0),
+            download_bytes: v["download_bytes"].as_u64().unwrap_or(0),
+            active_connections: v["active_connections"].as_u64().unwrap_or(0),
+            total_connections: v["total_connections"].as_u64().unwrap_or(0),
+            connections,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub time_hms: String,
+    pub level: LogLevel,
+    pub component: String,
+    pub event: String,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn clean_message(raw: &str) -> String {
+        // Strip redundant duplicate `tun_event utc=...` prefix from capture lines so logs read cleanly.
+        if let Some(rest) = raw.strip_prefix("tun_event ") {
+            let parts: Vec<&str> = rest
+                .split_ascii_whitespace()
+                .filter(|tok| !tok.starts_with("utc="))
+                .collect();
+            return parts.join(" ");
+        }
+        raw.trim().to_owned()
+    }
+
+    pub fn formatted_line(&self) -> String {
+        format!(
+            "{} {:<5} [{}] {} {}",
+            self.time_hms,
+            self.level.label().to_ascii_uppercase(),
+            self.component,
+            self.event,
+            self.message
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftSettings {
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub tun_capture: bool,
+    #[serde(default)]
+    pub mixed: DraftMixed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftMixed {
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_user")]
+    pub username: String,
+    #[serde(default)]
+    pub auth_required: bool,
+}
+
+fn default_listen_addr() -> String {
+    "127.0.0.1".into()
+}
+fn default_port() -> u16 {
+    10808
+}
+fn default_user() -> String {
+    "interconn".into()
+}
+
+impl Default for DraftMixed {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            port: default_port(),
+            allow_lan: false,
+            username: default_user(),
+            auth_required: false,
+        }
+    }
+}
+
+impl Default for DraftSettings {
+    fn default() -> Self {
+        Self {
+            base: String::new(),
+            profile: "blacklist-full".into(),
+            mode: "proxy".into(),
+            tun_capture: false,
+            mixed: DraftMixed::default(),
+        }
+    }
+}
+
+pub fn validate_mixed_inputs(
+    listen_addr: &str,
+    port_text: &str,
+    allow_lan: bool,
+    auth_required: bool,
+    username: &str,
+    password: &str,
+) -> Result<(String, u16, String), String> {
+    let addr_raw = listen_addr.trim();
+    let addr_str = if addr_raw.is_empty() {
+        if allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }
+    } else {
+        addr_raw
+    };
+    let ip: Ipv4Addr = addr_str
+        .parse()
+        .map_err(|_| "Listen IP must be a valid IPv4 address (e.g. 127.0.0.1 or 0.0.0.0).".to_owned())?;
+    if !ip.is_loopback() && !allow_lan {
+        return Err("Non-loopback listen IP requires enabling LAN sharing.".into());
+    }
+    if allow_lan && !auth_required {
+        return Err("LAN sharing requires proxy authentication.".into());
+    }
+    let ptxt = port_text.trim();
+    let port: u16 = if ptxt.is_empty() {
+        0
+    } else {
+        ptxt.parse::<u16>()
+            .map_err(|_| "Port must be 0 (auto) or 1-65535.".to_owned())?
+    };
+    let user = if username.trim().is_empty() {
+        "interconn".to_owned()
+    } else {
+        username.trim().to_owned()
+    };
+    if auth_required {
+        if user.len() > 64 || !user.bytes().all(|b| (33..=126).contains(&b) && b != b':') {
+            return Err("Proxy username must be 1-64 printable ASCII characters without ':'.".into());
+        }
+    }
+    let pw = password.trim();
+    if !pw.is_empty()
+        && (pw.len() < 8
+            || pw.len() > 128
+            || !pw.bytes().all(|b| (33..=126).contains(&b)))
+    {
+        return Err("Proxy password must be 8-128 printable ASCII characters (or blank to auto-generate/keep).".into());
+    }
+    Ok((ip.to_string(), port, user))
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_rate(bytes_per_sec: f64) -> String {
+    if bytes_per_sec <= 0.5 {
+        return "0 B/s".into();
+    }
+    format!("{}/s", format_bytes(bytes_per_sec as u64))
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+pub fn format_utc_hms_from_ms(epoch_ms: u64) -> String {
+    let total_secs = epoch_ms / 1000;
+    let millis = epoch_ms % 1000;
+    let secs_of_day = total_secs % 86_400;
+    let h = secs_of_day / 3600;
+    let m = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+}
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn parse_candidates(topology: &Value) -> Vec<UplinkCandidate> {
+    topology["candidates"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|c| UplinkCandidate {
+                    name: c["name"].as_str().unwrap_or("").to_owned(),
+                    index: c["index"].as_u64().unwrap_or(0) as u32,
+                    ipv4: c["ipv4"].as_bool().unwrap_or(false),
+                    ipv6: c["ipv6"].as_bool().unwrap_or(false),
+                    manual: c["manual"].as_bool().unwrap_or(false),
+                    carriers: c["carrier"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    association_reason: c["association_reason"].as_str().unwrap_or("").to_owned(),
+                    ipv4_bind_error: c["ipv4_bind_error"].as_str().unwrap_or("").to_owned(),
+                    ipv6_bind_error: c["ipv6_bind_error"].as_str().unwrap_or("").to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

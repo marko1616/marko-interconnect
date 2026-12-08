@@ -755,7 +755,8 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("GUI startup / locate executable: {e}"))?;
-    let path = native_binary()?;
+    let dir = exe.parent().ok_or("GUI startup / missing executable directory")?;
+    let path = dir.join("bin/interconn-iced-ui.exe");
     let files: std::collections::BTreeMap<String, String> =
         serde_json::from_str(manifest).map_err(error)?;
     use std::os::windows::fs::OpenOptionsExt;
@@ -763,11 +764,11 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         .read(true)
         .share_mode(1)
         .open(&path)
-        .map_err(|e| format!("GUI startup / open compiled UI component: {e}"))?;
+        .map_err(|e| format!("GUI startup / open iced desktop UI component: {e}"))?;
     let mut bytes = Vec::new();
     guard.read_to_end(&mut bytes).map_err(error)?;
-    if files.get("interconn-client-ui.exe") != Some(&format!("{:x}", Sha256::digest(bytes))) {
-        return Err("GUI startup / UI component hash mismatch; refused to run".into());
+    if files.get("interconn-iced-ui.exe") != Some(&format!("{:x}", Sha256::digest(bytes))) {
+        return Err("GUI startup / iced desktop UI component hash mismatch; refused to run".into());
     }
     let mut child = Command::new(&path)
         .arg("--ui")
@@ -775,7 +776,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| {
-            format!("GUI startup / failed to launch compiled desktop UI: {e}. Preflight was not started.")
+            format!("GUI startup / failed to launch iced desktop UI: {e}. Preflight was not started.")
         })?;
     let status = child
         .wait()

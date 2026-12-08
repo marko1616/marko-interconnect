@@ -266,12 +266,18 @@ pub(super) fn connect(
 }
 #[cfg(test)]
 pub(super) fn relay(ingress: TcpStream, egress: TcpStream) -> io::Result<()> {
-    relay_cancellable(ingress, egress, &std::sync::atomic::AtomicBool::new(false))
+    relay_cancellable(
+        ingress,
+        egress,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+    )
 }
 fn copy_cancellable(
     input: &mut TcpStream,
     output: &mut TcpStream,
     stop: &std::sync::atomic::AtomicBool,
+    counter: Option<(&std::sync::atomic::AtomicU64, bool)>,
 ) -> io::Result<()> {
     let mut buffer = [0; 16384];
     let mut last = Instant::now();
@@ -283,6 +289,14 @@ fn copy_cancellable(
             Ok(0) => return Ok(()),
             Ok(n) => {
                 output.write_all(&buffer[..n])?;
+                if let Some((c, is_up)) = counter {
+                    c.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if is_up {
+                        super::diagnostics::record_up(n as u64);
+                    } else {
+                        super::diagnostics::record_down(n as u64);
+                    }
+                }
                 last = Instant::now();
             }
             Err(e)
@@ -301,6 +315,7 @@ fn relay_cancellable(
     mut ingress: TcpStream,
     mut egress: TcpStream,
     stop: &std::sync::atomic::AtomicBool,
+    mut traffic: Option<super::diagnostics::TrafficConn>,
 ) -> io::Result<()> {
     for s in [&ingress, &egress] {
         s.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -308,9 +323,11 @@ fn relay_cancellable(
     }
     let mut a = ingress.try_clone()?;
     let mut b = egress.try_clone()?;
-    std::thread::scope(|scope| {
-        let up = scope.spawn(|| {
-            let result = copy_cancellable(&mut a, &mut b, stop);
+    let result = std::thread::scope(|scope| {
+        let up_counter = traffic.as_ref().map(|t| (t.up_counter(), true));
+        let down_counter = traffic.as_ref().map(|t| (t.down_counter(), false));
+        let up = scope.spawn(move || {
+            let result = copy_cancellable(&mut a, &mut b, stop, up_counter);
             let _ = b.shutdown(if result.is_ok() {
                 Shutdown::Write
             } else {
@@ -318,7 +335,7 @@ fn relay_cancellable(
             });
             result
         });
-        let down = copy_cancellable(&mut egress, &mut ingress, stop);
+        let down = copy_cancellable(&mut egress, &mut ingress, stop, down_counter);
         let _ = ingress.shutdown(if down.is_ok() {
             Shutdown::Write
         } else {
@@ -326,7 +343,28 @@ fn relay_cancellable(
         });
         let _ = up.join().map_err(|_| invalid())??;
         down.map(|_| ())
-    })
+    });
+    if result.is_err() {
+        if let Some(t) = traffic.as_mut() {
+            t.mark_error();
+        }
+    }
+    result
+}
+fn format_target(t: &Target) -> String {
+    match &t.host {
+        Host::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{}", t.port),
+        Host::Ip(IpAddr::V4(ip)) => format!("{ip}:{}", t.port),
+        Host::Domain(d) => format!("{d}:{}", t.port),
+    }
+}
+fn format_route(r: &Route) -> String {
+    match r {
+        Route::Direct => "direct".into(),
+        Route::Reject => "reject".into(),
+        Route::Node(id) => id.clone(),
+        Route::PrivateNetwork(net) => format!("private:{net}"),
+    }
 }
 pub(super) struct IngressAuth {
     username: Vec<u8>,
@@ -411,7 +449,7 @@ fn http_connect(
     http_connect_cancel(
         stream,
         auth,
-        open,
+        |dest| open(dest).map(|s| (s, "test".into())),
         || Ok(()),
         &std::sync::atomic::AtomicBool::new(false),
     )
@@ -428,7 +466,7 @@ impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1,std::sync::atomic
 fn http_connect_cancel<G>(
     mut stream: TcpStream,
     auth: Option<&IngressAuth>,
-    open: impl FnOnce(Target) -> io::Result<TcpStream>,
+    open: impl FnOnce(Target) -> io::Result<(TcpStream, String)>,
     promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
@@ -495,8 +533,10 @@ fn http_connect_cancel<G>(
     } else {
         return Err(invalid());
     };
-    let egress = match open(Target { host, port }) {
-        Ok(stream) => stream,
+    let target_obj = Target { host, port };
+    let dest_label = format_target(&target_obj);
+    let (egress, route_label) = match open(target_obj) {
+        Ok(res) => res,
         Err(err) => {
             stream.write_all(
                 b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -506,7 +546,8 @@ fn http_connect_cancel<G>(
     };
     let _session = promote()?;
     stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    relay_cancellable(stream, egress, stop)
+    let traffic = super::diagnostics::TrafficConn::start(dest_label, route_label, "http");
+    relay_cancellable(stream, egress, stop, Some(traffic))
 }
 
 #[cfg(test)]
@@ -562,7 +603,12 @@ pub(super) fn handle_with_dns_cancel<G>(
         return http_connect_cancel(
             stream,
             auth,
-            |dest| connect(choose(dest)?, dial, core),
+            |dest| {
+                let planned = choose(dest)?;
+                let route_label = format_route(&planned.0);
+                let s = connect(planned, dial, core)?;
+                Ok((s, route_label))
+            },
             promote,
             stop,
         );
@@ -623,12 +669,16 @@ pub(super) fn handle_with_dns_cancel<G>(
             stream.write_all(&reply)?;
         }
     }
-    use super::diagnostics::{forward_event, ForwardEvent};
-    let egress = match choose(dest).inspect_err(|_| forward_event(ForwardEvent::Plan)).and_then(|planned| {
+    use super::diagnostics::{forward_event, ForwardEvent, TrafficConn};
+    let dest_label = format_target(&dest);
+    let (egress, route_label) = match choose(dest).inspect_err(|_| forward_event(ForwardEvent::Plan)).and_then(|planned| {
         let rejected = matches!(planned.0, Route::Reject);
-        connect(planned, dial, core).inspect_err(|_| forward_event(if rejected { ForwardEvent::Rejected } else { ForwardEvent::Connect }))
+        let route_label = format_route(&planned.0);
+        connect(planned, dial, core)
+            .inspect_err(|_| forward_event(if rejected { ForwardEvent::Rejected } else { ForwardEvent::Connect }))
+            .map(|s| (s, route_label))
     }) {
-        Ok(egress) => egress,
+        Ok(res) => res,
         Err(e) => {
             stream.write_all(&FAILURE)?;
             return Err(e);
@@ -636,7 +686,8 @@ pub(super) fn handle_with_dns_cancel<G>(
     };
     let _session = promote()?;
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    relay_cancellable(stream, egress, stop)
+    let traffic = TrafficConn::start(dest_label, route_label, "socks5");
+    relay_cancellable(stream, egress, stop, Some(traffic))
 }
 
 #[cfg(any(windows, test))]
@@ -1253,7 +1304,7 @@ mod tests {
         let (mut peer, _) = remote.accept().unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let relay = scope.spawn(|| relay_cancellable(incoming, outgoing, &stop));
+            let relay = scope.spawn(|| relay_cancellable(incoming, outgoing, &stop, None));
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(relay.join().unwrap().is_err());
             peer.set_read_timeout(Some(WAIT)).unwrap();

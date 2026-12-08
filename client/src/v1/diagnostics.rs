@@ -149,8 +149,185 @@ pub(super) fn event(level:&str,component:&str,name:&str,message:String){
     if let Ok(mut j)=journal().lock(){
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         j.0+=1;let seq=j.0;
-        if j.1.len()==96 {j.1.pop_front();}
+        if j.1.len()==64 {j.1.pop_front();}
         j.1.push_back(serde_json::json!({"seq":seq,"ms":now,"level":level,"component":component,"event":name,"message":message.chars().take(256).collect::<String>()}));
     }
 }
 pub(super) fn events()->Vec<serde_json::Value>{journal().lock().map(|j|j.1.iter().cloned().collect()).unwrap_or_default()}
+
+// Live traffic counters and bounded recent-connection ring (no credentials or payload).
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::Instant;
+
+static TRAFFIC_UP: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_DOWN: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ConnEntry {
+    id: u64,
+    dest: String,
+    route: String,
+    inbound: &'static str,
+    started_ms: u64,
+    started: Instant,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    finished_elapsed_ms: Option<u64>,
+    state: &'static str,
+}
+
+fn conn_ring() -> &'static Mutex<std::collections::VecDeque<ConnEntry>> {
+    static RING: OnceLock<Mutex<std::collections::VecDeque<ConnEntry>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(48)))
+}
+
+pub(super) struct TrafficConn {
+    id: u64,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    started: Instant,
+    failed: bool,
+}
+
+impl TrafficConn {
+    pub(super) fn start(dest: String, route: String, inbound: &'static str) -> Self {
+        let id = TRAFFIC_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        TRAFFIC_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        TRAFFIC_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let up = Arc::new(AtomicU64::new(0));
+        let down = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if let Ok(mut ring) = conn_ring().lock() {
+            if ring.len() >= 48 {
+                if let Some(pos) = ring.iter().position(|c| c.finished_elapsed_ms.is_some()) {
+                    ring.remove(pos);
+                } else {
+                    ring.pop_front();
+                }
+            }
+            ring.push_back(ConnEntry {
+                id,
+                dest: dest.chars().take(128).collect(),
+                route: route.chars().take(96).collect(),
+                inbound,
+                started_ms,
+                started,
+                up: Arc::clone(&up),
+                down: Arc::clone(&down),
+                finished_elapsed_ms: None,
+                state: "active",
+            });
+        }
+        Self {
+            id,
+            up,
+            down,
+            started,
+            failed: false,
+        }
+    }
+    pub(super) fn up_counter(&self) -> &AtomicU64 {
+        &self.up
+    }
+    pub(super) fn down_counter(&self) -> &AtomicU64 {
+        &self.down
+    }
+    pub(super) fn mark_error(&mut self) {
+        self.failed = true;
+    }
+}
+
+pub(super) fn record_up(n: u64) {
+    TRAFFIC_UP.fetch_add(n, Ordering::Relaxed);
+}
+pub(super) fn record_down(n: u64) {
+    TRAFFIC_DOWN.fetch_add(n, Ordering::Relaxed);
+}
+
+impl Drop for TrafficConn {
+    fn drop(&mut self) {
+        TRAFFIC_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        if let Ok(mut ring) = conn_ring().lock() {
+            if let Some(entry) = ring.iter_mut().rev().find(|c| c.id == self.id) {
+                entry.finished_elapsed_ms = Some(elapsed);
+                entry.state = if self.failed { "error" } else { "closed" };
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn traffic_snapshot() -> serde_json::Value {
+    let connections: Vec<serde_json::Value> = conn_ring()
+        .lock()
+        .map(|ring| {
+            ring.iter()
+                .rev()
+                .take(40)
+                .map(|c| {
+                    let elapsed = c
+                        .finished_elapsed_ms
+                        .unwrap_or_else(|| c.started.elapsed().as_millis() as u64);
+                    serde_json::json!({
+                        "id": c.id,
+                        "dest": c.dest,
+                        "route": c.route,
+                        "inbound": c.inbound,
+                        "started_ms": c.started_ms,
+                        "elapsed_ms": elapsed,
+                        "up": c.up.load(Ordering::Relaxed),
+                        "down": c.down.load(Ordering::Relaxed),
+                        "state": c.state,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "upload_bytes": TRAFFIC_UP.load(Ordering::Relaxed),
+        "download_bytes": TRAFFIC_DOWN.load(Ordering::Relaxed),
+        "active_connections": TRAFFIC_ACTIVE.load(Ordering::Relaxed),
+        "total_connections": TRAFFIC_TOTAL.load(Ordering::Relaxed),
+        "connections": connections,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn traffic_conn_tracks_bytes_and_closes_cleanly() {
+    let before_total = TRAFFIC_TOTAL.load(Ordering::Relaxed);
+    {
+        let conn = TrafficConn::start("example.com:443".into(), "node-hk".into(), "socks5");
+        conn.up_counter().fetch_add(512, Ordering::Relaxed);
+        conn.down_counter().fetch_add(2048, Ordering::Relaxed);
+        record_up(512);
+        record_down(2048);
+        let live = traffic_snapshot();
+        assert!(live["active_connections"].as_u64().unwrap() >= 1);
+        assert!(live["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["dest"] == "example.com:443" && c["state"] == "active"));
+    }
+    let after = traffic_snapshot();
+    assert!(after["total_connections"].as_u64().unwrap() > before_total);
+    assert!(after["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["dest"] == "example.com:443"
+            && c["state"] == "closed"
+            && c["up"] == 512
+            && c["down"] == 2048));
+}

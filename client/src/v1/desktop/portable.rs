@@ -150,6 +150,7 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
         CLIENT,
         "marko-capture.exe",
         "interconn-client-ui.exe",
+        "interconn-iced-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
         "wintun.dll",
@@ -859,6 +860,7 @@ impl Broker {
                     "capture_adapter": capture_adapter,
                     "portable": true,
                     "log_pid":std::process::id(),"log_events":crate::v1::diagnostics::events(),
+                    "traffic": crate::v1::diagnostics::traffic_snapshot(),
                     "tun_events":format!("Forward counters (broker lifetime): {}",crate::v1::diagnostics::forward_summary()),
                     "path_probe": crate::v1::diagnostics::path_snapshot(),
                     "forward_error": if self.forward.as_ref().is_some_and(|x| !x.running()) {

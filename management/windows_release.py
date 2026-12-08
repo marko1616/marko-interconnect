@@ -25,7 +25,34 @@ ASSETS = (
 CLIENT = 'marko-interconnect-dispatcher-client.exe'
 GUI = 'interconn-client.exe'
 NATIVE_UI = 'interconn-client-ui.exe'
+ICED_UI = 'interconn-iced-ui.exe'
 RELEASE_ZIP = 'interconn-client-windows-x64.zip'
+
+
+def build_iced_ui(root):
+    root = Path(root).resolve()
+    manifest = root / 'client/interconn-iced-ui/Cargo.toml'
+    target = TARGETS['windows']
+    target_dir = root / 'client/target'
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    version = '1.85.1'
+    env.update(RUSTUP_TOOLCHAIN=version)
+    env.setdefault('RUSTUP_HOME', str(target_dir / 'rustup'))
+    env.setdefault('CARGO_HOME', str(target_dir / 'cargo-home-iced'))
+    wrapper_dir = target_dir / 'linkers'
+    wrapper = wrapper_dir / target
+    ar = wrapper_dir / 'zig-ar'
+    env['PATH'] = str(wrapper_dir) + os.pathsep + env.get('PATH', '')
+    env['AR_' + target.replace('-', '_')] = str(ar)
+    env['CARGO_TARGET_' + target.upper().replace('-', '_') + '_LINKER'] = str(wrapper)
+    env['CC_' + target.replace('-', '_')] = str(wrapper)
+    env['CARGO_ENCODED_RUSTFLAGS'] = '-C\x1flink-self-contained=no'
+    env['ZIG_GLOBAL_CACHE_DIR'] = str(target_dir / 'zig-cache')
+    args = ['rustup', 'run', version, 'cargo', 'build', '--release', '--manifest-path', str(manifest), '--target', target]
+    if (manifest.with_name('Cargo.lock')).is_file():
+        args.insert(5, '--locked')
+    subprocess.run(args, cwd=root, env=env, check=True)
+    return target_dir / target / 'release' / ICED_UI
 
 
 def verified_asset(cache, url, digest):
@@ -61,6 +88,7 @@ def build_windows_release(root, source_revision=None):
     capture = Path(build_capture(root))
     from .windows_desktop import build_desktop
     desktop = build_desktop(root)
+    iced_ui = build_iced_ui(root)
     binaries = root / 'client/target' / TARGETS['windows'] / 'release'
     dest = dist / RELEASE_ZIP
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
@@ -69,6 +97,7 @@ def build_windows_release(root, source_revision=None):
         shutil.copy2(binaries / CLIENT, stage / 'bin' / CLIENT)
         shutil.copy2(capture, stage / 'bin/marko-capture.exe')
         shutil.copy2(desktop, stage / 'bin' / NATIVE_UI)
+        shutil.copy2(iced_ui, stage / 'bin' / ICED_UI)
         for archive, members in assets:
             with ZipFile(archive) as src:
                 for member, name in members.items():

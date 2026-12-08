@@ -30,11 +30,12 @@ class ReleaseTests(unittest.TestCase):
             root = Path(tmp)
             release = root / 'client/target' / w.TARGETS['windows'] / 'release'
             release.mkdir(parents=True)
-            for name in (w.CLIENT, w.GUI, 'marko-capture.exe', w.NATIVE_UI, 'not-for-release.key'):
+            for name in (w.CLIENT, w.GUI, 'marko-capture.exe', w.NATIVE_UI, w.ICED_UI, 'not-for-release.key'):
                 (release / name).write_bytes(name.encode())
             (root / 'dist').mkdir()
-            (root / 'docs').mkdir()
+            (root / 'docs/licenses').mkdir(parents=True)
             (root / 'docs/windows-desktop.md').write_text('test')
+            (root / 'docs/licenses/NLog.txt').write_text('nlog')
             upstream = root / 'upstream.zip'
             with ZipFile(upstream, 'w') as z:
                 for _, _, members in w.ASSETS:
@@ -44,6 +45,7 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(w, 'verified_asset', return_value=upstream), \
                     patch.object(w, 'build_clients') as rust, \
                     patch.object(w, 'build_capture', return_value=release / 'marko-capture.exe'), \
+                    patch.object(w, 'build_iced_ui', return_value=release / w.ICED_UI), \
                     patch('management.windows_desktop.build_desktop', return_value=release / w.NATIVE_UI):
                 package = Path(w.build_windows_release(root))
                 self.assertEqual(package.name, w.RELEASE_ZIP)
@@ -51,8 +53,8 @@ class ReleaseTests(unittest.TestCase):
                 original = package.read_bytes()
                 with ZipFile(package) as z:
                     self.assertEqual(set(z.namelist()), {w.GUI, 'bin/'+w.CLIENT, 'bin/marko-capture.exe',
-                        'bin/'+w.NATIVE_UI, 'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll',
-                        'licenses/sing-box.txt', 'licenses/wintun.txt', 'bin/MANIFEST.json',
+                        'bin/'+w.NATIVE_UI, 'bin/'+w.ICED_UI, 'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll',
+                        'licenses/sing-box.txt', 'licenses/wintun.txt', 'licenses/NLog.txt', 'bin/MANIFEST.json',
                         'START-HERE.md','SOURCE.txt','SHA256SUMS'})
                     self.assertNotIn('not-for-release.key', z.namelist())
                     for line in z.read('SHA256SUMS').decode().splitlines():

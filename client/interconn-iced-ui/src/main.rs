@@ -1,0 +1,3154 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
+mod backend;
+mod chart;
+mod model;
+mod theme;
+
+use backend::{BackendReply, SharedBroker};
+use chart::ThroughputChart;
+use iced::widget::{
+    button, canvas, checkbox, column, container, horizontal_space, pick_list, row, scrollable,
+    text, text_input, Column, Row, Space,
+};
+use iced::{
+    Alignment, Color, Element, Font, Length, Padding, Size, Subscription, Task, Theme,
+};
+use model::{
+    format_bytes, format_duration_ms, format_rate, format_utc_hms_from_ms, now_epoch_ms,
+    parse_candidates, validate_mixed_inputs, DraftMixed, DraftSettings, LogEntry, LogLevel,
+    NavPage, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use theme::{BannerKind, Palette};
+
+const MAX_HISTORY_SAMPLES: usize = 60;
+const MAX_LOGS_RETAINED: usize = 500;
+const ALL_PROFILES: [&str; 6] = [
+    "global-full",
+    "global-proxyonly",
+    "blacklist-full",
+    "blacklist-proxyonly",
+    "whitelist-full",
+    "whitelist-proxyonly",
+];
+
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    StopWg,
+    Recover,
+    ClearCredentials,
+    SwitchToServiceMode,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Navigate(NavPage),
+    ToggleDark,
+    // Onboarding & credentials
+    ApiChanged(String),
+    TokenChanged(String),
+    ToggleShowToken,
+    AdoptLegacyToggled(bool),
+    ConnectClicked,
+    ChangeCredentialsClicked,
+    CancelCredentialsEdit,
+    // Primary runtime controls
+    StartPrimary,
+    StopForwardKeepWg,
+    StopAll,
+    ToggleWg,
+    ConfirmProceed,
+    ConfirmCancel,
+    // Routing & preferences
+    ProfileSelected(String),
+    UplinkSelected(UplinkCandidate),
+    TunToggled(bool),
+    ListenIpChanged(String),
+    ListenPortChanged(String),
+    AllowLanToggled(bool),
+    AuthReqToggled(bool),
+    ProxyUserChanged(String),
+    ProxyPassChanged(String),
+    ResetLocalDefaults,
+    ApplySettings,
+    DiscardSettings,
+    CopyProxyUrl,
+    // Proxies
+    SelectProxyGroup(String),
+    OpenProxyGroup(String),
+    SelectProxyMember(String, Value),
+    ProxySearchChanged(String),
+    // Traffic
+    TrafficSearchChanged(String),
+    TrafficFilterChanged(TrafficFilter),
+    // Logs
+    LogSearchChanged(String),
+    LogLevelChanged(LogLevel),
+    ToggleLogPause,
+    ClearLogs,
+    CopyAllLogs,
+    CopySingleLog(String),
+    // Diagnostics & Maintenance
+    RescanUplinks,
+    ElevatedCheck,
+    RecoverClicked,
+    RetryLast,
+    VerifyFiles,
+    ExportDiagnostics,
+    ClearCredentialsClicked,
+    ToggleServiceMode(bool),
+    DismissBanner,
+    // Async backend results & lifecycle
+    TaskFinished {
+        kind: String,
+        action: String,
+        result: Result<BackendReply, String>,
+    },
+    PollTick,
+    CloseRequested(iced::window::Id),
+    ShutdownDone(iced::window::Id),
+}
+
+struct InterconnApp {
+    exe: PathBuf,
+    broker: SharedBroker,
+    dark_mode: bool,
+    page: NavPage,
+
+    // Connection & installation state
+    service_mode: bool,
+    installed: bool,
+    connected_preview: bool,
+    editing_credentials: bool,
+    adopt_legacy: bool,
+    device_name: String,
+    wg_configured: bool,
+    forward_running: bool,
+    wg_running: bool,
+    tun_running: bool,
+    mixed_running: bool,
+    active_listen_addr: String,
+    active_port: u16,
+    active_allow_lan: bool,
+    active_auth_req: bool,
+    capture_adapter: String,
+
+    // Preflight & topology
+    preflight_json: Value,
+    candidates: Vec<UplinkCandidate>,
+    warnings: Vec<String>,
+    rejected_notes: Vec<String>,
+    elevated_probe_done: bool,
+    recovery_needed: bool,
+    recovery_json: Value,
+    preflight_summary: String,
+
+    // Credentials inputs (never persisted in draft.json)
+    api_input: String,
+    token_input: String,
+    show_token: bool,
+
+    // Preferences (live vs dirty)
+    available_profiles: Vec<String>,
+    selected_profile: String,
+    selected_uplink: Option<UplinkCandidate>,
+    tun_capture: bool,
+    listen_addr: String,
+    listen_port: String,
+    allow_lan: bool,
+    auth_required: bool,
+    proxy_user: String,
+    proxy_pass: String,
+    dirty: bool,
+    resume_after_configure: bool,
+
+    // Nodes / Proxies
+    nodes: Option<SelectorNodes>,
+    selected_group: String,
+    proxy_search: String,
+
+    // Traffic & Connections
+    traffic: TrafficSnapshot,
+    down_history: VecDeque<f64>,
+    up_history: VecDeque<f64>,
+    last_traffic_sample: Option<(Instant, u64, u64)>,
+    current_down_rate: f64,
+    current_up_rate: f64,
+    traffic_search: String,
+    traffic_filter: TrafficFilter,
+
+    // Logs
+    logs: VecDeque<LogEntry>,
+    log_level: LogLevel,
+    log_search: String,
+    log_paused: bool,
+    last_log_seq: u64,
+    log_pid: u64,
+    error_count: usize,
+    last_path_probe: String,
+
+    // Busy, banners & retry
+    busy_label: Option<String>,
+    banner: Option<(BannerKind, String, String)>,
+    pending_confirm: Option<(ConfirmAction, String, String)>,
+    last_action: Option<(String, Value, String)>,
+    closing: bool,
+}
+
+impl InterconnApp {
+    fn boot(exe: PathBuf) -> (Self, Task<Message>) {
+        let draft = backend::load_draft(&exe);
+        let saved_level = LogLevel::parse(&backend::load_view_log_level(&exe));
+        let mut down_history = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
+        let mut up_history = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
+        for _ in 0..MAX_HISTORY_SAMPLES {
+            down_history.push_back(0.0);
+            up_history.push_back(0.0);
+        }
+
+        let mut app = Self {
+            exe: exe.clone(),
+            broker: Arc::new(Mutex::new(None)),
+            dark_mode: false,
+            page: NavPage::Dashboard,
+
+            service_mode: false,
+            installed: false,
+            connected_preview: false,
+            editing_credentials: false,
+            adopt_legacy: false,
+            device_name: String::new(),
+            wg_configured: false,
+            forward_running: false,
+            wg_running: false,
+            tun_running: false,
+            mixed_running: false,
+            active_listen_addr: draft.mixed.listen_addr.clone(),
+            active_port: draft.mixed.port,
+            active_allow_lan: draft.mixed.allow_lan,
+            active_auth_req: draft.mixed.auth_required,
+            capture_adapter: String::new(),
+
+            preflight_json: Value::Null,
+            candidates: Vec::new(),
+            warnings: Vec::new(),
+            rejected_notes: Vec::new(),
+            elevated_probe_done: false,
+            recovery_needed: false,
+            recovery_json: Value::Null,
+            preflight_summary: "Scanning local network adapters and routes...".into(),
+
+            api_input: draft.base.clone(),
+            token_input: String::new(),
+            show_token: false,
+
+            available_profiles: ALL_PROFILES.iter().map(|s| (*s).to_owned()).collect(),
+            selected_profile: if draft.profile.is_empty() {
+                "blacklist-full".into()
+            } else {
+                draft.profile.clone()
+            },
+            selected_uplink: None,
+            tun_capture: draft.tun_capture,
+            listen_addr: draft.mixed.listen_addr.clone(),
+            listen_port: draft.mixed.port.to_string(),
+            allow_lan: draft.mixed.allow_lan,
+            auth_required: draft.mixed.auth_required,
+            proxy_user: draft.mixed.username.clone(),
+            proxy_pass: String::new(),
+            dirty: false,
+            resume_after_configure: false,
+
+            nodes: None,
+            selected_group: String::new(),
+            proxy_search: String::new(),
+
+            traffic: TrafficSnapshot::default(),
+            down_history,
+            up_history,
+            last_traffic_sample: None,
+            current_down_rate: 0.0,
+            current_up_rate: 0.0,
+            traffic_search: String::new(),
+            traffic_filter: TrafficFilter::All,
+
+            logs: VecDeque::with_capacity(MAX_LOGS_RETAINED),
+            log_level: saved_level,
+            log_search: String::new(),
+            log_paused: false,
+            last_log_seq: 0,
+            log_pid: 0,
+            error_count: 0,
+            last_path_probe: String::new(),
+
+            busy_label: Some("Running network & topology preflight...".into()),
+            banner: None,
+            pending_confirm: None,
+            last_action: None,
+            closing: false,
+        };
+
+        app.push_local_log(LogLevel::Info, "gui", "app.start", "Interconn iced UI started");
+        let task = app.spawn_oneshot("preflight", json!({}), "preflight");
+        (app, task)
+    }
+
+    fn palette(&self) -> Palette {
+        if self.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
+        }
+    }
+
+    fn push_local_log(&mut self, level: LogLevel, component: &str, event: &str, msg: impl Into<String>) {
+        let message = msg.into();
+        let ms = now_epoch_ms();
+        backend::append_jsonl_log(&self.exe, level.label(), component, event, &message);
+        if level == LogLevel::Error {
+            self.error_count += 1;
+        }
+        if self.logs.len() >= MAX_LOGS_RETAINED {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            seq: 0,
+            time_hms: format_utc_hms_from_ms(ms),
+            level,
+            component: component.to_owned(),
+            event: event.to_owned(),
+            message,
+        });
+    }
+
+    fn persist_draft(&self) {
+        let port = self.listen_port.trim().parse::<u16>().unwrap_or(10808);
+        let d = DraftSettings {
+            base: self.api_input.clone(),
+            profile: self.selected_profile.clone(),
+            mode: if self.tun_capture { "capture" } else { "proxy" }.into(),
+            tun_capture: self.tun_capture,
+            mixed: DraftMixed {
+                listen_addr: self.listen_addr.clone(),
+                port,
+                allow_lan: self.allow_lan,
+                username: self.proxy_user.clone(),
+                auth_required: self.auth_required,
+            },
+        };
+        let _ = backend::save_draft(&self.exe, &d);
+    }
+
+    fn build_preferences_json(&self) -> Result<Value, String> {
+        let uplink = self
+            .selected_uplink
+            .as_ref()
+            .ok_or_else(|| "Select a verified uplink adapter first.".to_owned())?;
+        if self.selected_profile.trim().is_empty() {
+            return Err("Select a routing profile first.".into());
+        }
+        let (addr, port, user) = validate_mixed_inputs(
+            &self.listen_addr,
+            &self.listen_port,
+            self.allow_lan,
+            self.auth_required,
+            &self.proxy_user,
+            &self.proxy_pass,
+        )?;
+        Ok(json!({
+            "profile": self.selected_profile,
+            "mode": if self.tun_capture { "capture" } else { "proxy" },
+            "tun_capture": self.tun_capture,
+            "uplink": uplink.name,
+            "mixed": {
+                "listen_addr": addr,
+                "port": port,
+                "allow_lan": self.allow_lan,
+                "username": user,
+                "auth_required": self.auth_required,
+            }
+        }))
+    }
+
+    fn spawn_oneshot(&mut self, action: &str, payload: Value, kind: &str) -> Task<Message> {
+        let exe = self.exe.clone();
+        let action_s = action.to_owned();
+        let action_ret = action_s.clone();
+        let kind_s = kind.to_owned();
+        let service_mode = self.service_mode;
+        if kind != "status" && kind != "nodes" {
+            self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
+        }
+        Task::perform(
+            tokio::task::spawn_blocking(move || {
+                backend::run_oneshot(&exe, &action_s, &payload, service_mode)
+            }),
+            move |join_res| {
+                let result = match join_res {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("Worker thread error: {e}")),
+                };
+                Message::TaskFinished {
+                    kind: kind_s.clone(),
+                    action: action_ret.clone(),
+                    result,
+                }
+            },
+        )
+    }
+
+    fn spawn_elevated_probe(&mut self) -> Task<Message> {
+        let exe = self.exe.clone();
+        self.busy_label = Some("Running elevated topology check (UAC)...".into());
+        self.last_action = Some(("preflight_admin".into(), json!({}), "preflight".into()));
+        Task::perform(
+            tokio::task::spawn_blocking(move || backend::execute_elevated_probe(exe)),
+            |join_res| {
+                let result = match join_res {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("Worker thread error: {e}")),
+                };
+                Message::TaskFinished {
+                    kind: "preflight".into(),
+                    action: "preflight_admin".into(),
+                    result,
+                }
+            },
+        )
+    }
+
+    fn spawn_portable_or_service(
+        &mut self,
+        action: &str,
+        payload: Value,
+        kind: &str,
+        elevate: bool,
+    ) -> Task<Message> {
+        if self.service_mode {
+            return self.spawn_oneshot(action, payload, kind);
+        }
+        let broker = Arc::clone(&self.broker);
+        let exe = self.exe.clone();
+        let action_s = action.to_owned();
+        let action_ret = action_s.clone();
+        let kind_s = kind.to_owned();
+        if kind != "status" && kind != "nodes" {
+            self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
+        }
+        Task::perform(
+            tokio::task::spawn_blocking(move || {
+                backend::execute_portable(broker, exe, action_s, payload, elevate)
+            }),
+            move |join_res| {
+                let result = match join_res {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("Broker task panicked: {e}")),
+                };
+                Message::TaskFinished {
+                    kind: kind_s.clone(),
+                    action: action_ret.clone(),
+                    result,
+                }
+            },
+        )
+    }
+
+    fn needs_elevation_for(&self, action: &str, op: &str, tun: bool) -> bool {
+        let starts = matches!(action, "install") || matches!(op, "start" | "start_wg" | "configure");
+        starts && (self.wg_configured || op == "start_wg" || tun)
+    }
+
+    fn title(&self) -> String {
+        if self.service_mode {
+            "Interconn — Windows Service".into()
+        } else {
+            "Interconn — Portable".into()
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        self.palette().iced_theme()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let close = iced::window::close_requests().map(Message::CloseRequested);
+        if self.installed && !self.editing_credentials && !self.closing {
+            let poll = iced::time::every(Duration::from_secs(2)).map(|_| Message::PollTick);
+            Subscription::batch([close, poll])
+        } else {
+            close
+        }
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Navigate(p) => {
+                self.page = p;
+                if p == NavPage::Logs {
+                    self.error_count = 0;
+                }
+                Task::none()
+            }
+            Message::ToggleDark => {
+                self.dark_mode = !self.dark_mode;
+                Task::none()
+            }
+            Message::ApiChanged(v) => {
+                self.api_input = v;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::TokenChanged(v) => {
+                self.token_input = v;
+                Task::none()
+            }
+            Message::ToggleShowToken => {
+                self.show_token = !self.show_token;
+                Task::none()
+            }
+            Message::AdoptLegacyToggled(v) => {
+                self.adopt_legacy = v;
+                Task::none()
+            }
+            Message::ConnectClicked => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                if self.api_input.trim().is_empty() {
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Missing Server Address".into(),
+                        "Paste an interconn:// connection string or HTTPS server base URL.".into(),
+                    ));
+                    return Task::none();
+                }
+                self.banner = None;
+                self.busy_label = Some("Connecting to server and fetching device catalog...".into());
+                self.spawn_oneshot(
+                    "connect",
+                    json!({ "base": self.api_input.trim(), "token": self.token_input.trim() }),
+                    "connect",
+                )
+            }
+            Message::ChangeCredentialsClicked => {
+                self.editing_credentials = true;
+                self.connected_preview = false;
+                self.banner = None;
+                self.page = NavPage::Dashboard;
+                Task::none()
+            }
+            Message::CancelCredentialsEdit => {
+                self.editing_credentials = false;
+                self.token_input.clear();
+                Task::none()
+            }
+            Message::StartPrimary => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.banner = None;
+                if self.installed && !self.connected_preview && !self.dirty {
+                    let elev = self.needs_elevation_for("control", "start", self.tun_capture);
+                    self.busy_label = Some(if elev {
+                        "Starting WireGuard & Forward (elevation required)...".into()
+                    } else {
+                        "Starting Forward proxy...".into()
+                    });
+                    self.spawn_portable_or_service("control", json!({"op": "start"}), "changed", elev)
+                } else if self.installed && !self.connected_preview && self.dirty {
+                    self.resume_after_configure = true;
+                    return self.update(Message::ApplySettings);
+                } else {
+                    let prefs = match self.build_preferences_json() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.banner = Some((BannerKind::Warning, "Invalid Configuration".into(), e));
+                            return Task::none();
+                        }
+                    };
+                    let elev = self.needs_elevation_for("install", "", self.tun_capture);
+                    self.busy_label = Some(if elev {
+                        "Initializing runtime & verifying bridge path (UAC)...".into()
+                    } else {
+                        "Initializing portable runtime...".into()
+                    });
+                    let payload = json!({
+                        "base": self.api_input.trim(),
+                        "token": self.token_input.trim(),
+                        "preferences": prefs,
+                        "proxy_password": self.proxy_pass.trim(),
+                        "adopt_legacy": self.adopt_legacy,
+                    });
+                    self.spawn_portable_or_service("install", payload, "install", elev)
+                }
+            }
+            Message::StopForwardKeepWg => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.busy_label = Some("Stopping Forward (keeping WireGuard running)...".into());
+                self.spawn_portable_or_service("control", json!({"op": "stop_forward"}), "changed", false)
+            }
+            Message::StopAll => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.busy_label = Some("Stopping Forward and WireGuard...".into());
+                self.spawn_portable_or_service("control", json!({"op": "stop_all"}), "changed", false)
+            }
+            Message::ToggleWg => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                if self.wg_running {
+                    if self.forward_running {
+                        self.pending_confirm = Some((
+                            ConfirmAction::StopWg,
+                            "Stop WireGuard Intranet?".into(),
+                            "Stopping WireGuard will safely stop Forward first and interrupt active intranet connections.".into(),
+                        ));
+                        Task::none()
+                    } else {
+                        self.busy_label = Some("Stopping WireGuard...".into());
+                        self.spawn_portable_or_service("control", json!({"op": "stop_wg"}), "changed", false)
+                    }
+                } else {
+                    self.busy_label = Some("Starting WireGuard (elevation required)...".into());
+                    self.spawn_portable_or_service("control", json!({"op": "start_wg"}), "changed", true)
+                }
+            }
+            Message::ConfirmCancel => {
+                self.pending_confirm = None;
+                Task::none()
+            }
+            Message::ConfirmProceed => {
+                let Some((action, _, _)) = self.pending_confirm.take() else {
+                    return Task::none();
+                };
+                match action {
+                    ConfirmAction::StopWg => {
+                        self.busy_label = Some("Stopping Forward and WireGuard...".into());
+                        self.spawn_portable_or_service("control", json!({"op": "stop_wg"}), "changed", false)
+                    }
+                    ConfirmAction::Recover => {
+                        let slot = Arc::clone(&self.broker);
+                        self.busy_label = Some("Running crash & leftover recovery...".into());
+                        if !self.service_mode {
+                            backend::shutdown_shared_broker(slot);
+                        }
+                        self.spawn_oneshot("recover", json!({}), "recover")
+                    }
+                    ConfirmAction::ClearCredentials => {
+                        self.busy_label = Some(if self.service_mode {
+                            "Removing Windows services and credentials...".into()
+                        } else {
+                            "Stopping runtime and clearing saved credentials...".into()
+                        });
+                        if self.service_mode {
+                            self.spawn_oneshot("remove", json!({}), "removed")
+                        } else {
+                            self.spawn_portable_or_service("forget", json!({}), "clear-portable", false)
+                        }
+                    }
+                    ConfirmAction::SwitchToServiceMode => {
+                        let slot = Arc::clone(&self.broker);
+                        backend::shutdown_shared_broker(slot);
+                        self.service_mode = true;
+                        self.installed = false;
+                        self.connected_preview = false;
+                        self.editing_credentials = false;
+                        self.forward_running = false;
+                        self.wg_running = false;
+                        self.busy_label = Some("Scanning Windows Service Mode state...".into());
+                        self.spawn_oneshot("preflight", json!({}), "preflight")
+                    }
+                }
+            }
+            Message::ProfileSelected(p) => {
+                if self.selected_profile != p {
+                    self.selected_profile = p;
+                    self.dirty = self.installed;
+                    self.persist_draft();
+                }
+                Task::none()
+            }
+            Message::UplinkSelected(u) => {
+                self.selected_uplink = Some(u);
+                self.dirty = self.installed;
+                Task::none()
+            }
+            Message::TunToggled(v) => {
+                self.tun_capture = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::ListenIpChanged(v) => {
+                self.listen_addr = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::ListenPortChanged(v) => {
+                self.listen_port = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::AllowLanToggled(v) => {
+                self.allow_lan = v;
+                if v {
+                    if self.listen_addr.trim().is_empty() || self.listen_addr.trim() == "127.0.0.1" {
+                        self.listen_addr = "0.0.0.0".into();
+                    }
+                    self.auth_required = true;
+                } else if self.listen_addr.trim() == "0.0.0.0" {
+                    self.listen_addr = "127.0.0.1".into();
+                }
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::AuthReqToggled(v) => {
+                if self.allow_lan && !v {
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Authentication Required".into(),
+                        "LAN sharing requires proxy authentication (username & password).".into(),
+                    ));
+                    return Task::none();
+                }
+                self.auth_required = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::ProxyUserChanged(v) => {
+                self.proxy_user = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::ProxyPassChanged(v) => {
+                self.proxy_pass = v;
+                self.dirty = self.installed;
+                Task::none()
+            }
+            Message::ResetLocalDefaults => {
+                self.allow_lan = false;
+                self.auth_required = false;
+                self.listen_addr = "127.0.0.1".into();
+                self.listen_port = "10808".into();
+                self.proxy_user = "interconn".into();
+                self.proxy_pass.clear();
+                self.dirty = self.installed;
+                self.persist_draft();
+                self.banner = Some((
+                    BannerKind::Info,
+                    "Local Defaults Loaded".into(),
+                    "127.0.0.1:10808 (loopback, auth off). Click Apply Settings to activate.".into(),
+                ));
+                Task::none()
+            }
+            Message::DiscardSettings => {
+                self.dirty = false;
+                self.proxy_pass.clear();
+                self.spawn_portable_or_service("control", json!({"op": "status"}), "status", false)
+            }
+            Message::ApplySettings => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                let prefs = match self.build_preferences_json() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.banner = Some((BannerKind::Warning, "Invalid Configuration".into(), e));
+                        return Task::none();
+                    }
+                };
+                let mut payload = json!({ "op": "configure", "preferences": prefs });
+                if !self.proxy_pass.trim().is_empty() {
+                    payload["proxy_password"] = json!(self.proxy_pass.trim());
+                }
+                let elev = self.needs_elevation_for("control", "configure", self.tun_capture);
+                self.busy_label = Some("Validating uplink path and applying settings...".into());
+                self.banner = None;
+                self.spawn_portable_or_service("control", payload, "changed", elev)
+            }
+            Message::CopyProxyUrl => {
+                if self.dirty {
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Unapplied Settings".into(),
+                        "Apply settings before copying the active proxy URL.".into(),
+                    ));
+                    return Task::none();
+                }
+                self.spawn_portable_or_service("control", json!({"op": "proxy_access"}), "proxy", false)
+            }
+            Message::SelectProxyGroup(g) => {
+                self.selected_group = g;
+                Task::none()
+            }
+            Message::OpenProxyGroup(g) => {
+                self.selected_group = g;
+                self.page = NavPage::Proxies;
+                Task::none()
+            }
+            Message::SelectProxyMember(group, member) => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.busy_label = Some(format!("Switching node in `{group}`..."));
+                self.spawn_portable_or_service(
+                    "control",
+                    json!({"op": "select", "group": group, "member": member}),
+                    "select",
+                    false,
+                )
+            }
+            Message::ProxySearchChanged(s) => {
+                self.proxy_search = s;
+                Task::none()
+            }
+            Message::TrafficSearchChanged(s) => {
+                self.traffic_search = s;
+                Task::none()
+            }
+            Message::TrafficFilterChanged(f) => {
+                self.traffic_filter = f;
+                Task::none()
+            }
+            Message::LogSearchChanged(s) => {
+                self.log_search = s;
+                Task::none()
+            }
+            Message::LogLevelChanged(l) => {
+                self.log_level = l;
+                backend::save_view_log_level(&self.exe, l.label());
+                Task::none()
+            }
+            Message::ToggleLogPause => {
+                self.log_paused = !self.log_paused;
+                Task::none()
+            }
+            Message::ClearLogs => {
+                self.logs.clear();
+                self.error_count = 0;
+                Task::none()
+            }
+            Message::CopyAllLogs => {
+                let text = self.filtered_logs_text();
+                self.banner = Some((
+                    BannerKind::Success,
+                    "Logs Copied".into(),
+                    "Filtered log entries copied to clipboard.".into(),
+                ));
+                iced::clipboard::write(text)
+            }
+            Message::CopySingleLog(line) => {
+                self.banner = Some((
+                    BannerKind::Info,
+                    "Log Line Copied".into(),
+                    line.chars().take(96).collect(),
+                ));
+                iced::clipboard::write(line)
+            }
+            Message::RescanUplinks => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.busy_label = Some("Scanning local network adapters and routes...".into());
+                self.banner = None;
+                self.spawn_oneshot("preflight", json!({}), "preflight")
+            }
+            Message::ElevatedCheck => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.banner = None;
+                if self.service_mode {
+                    self.busy_label = Some("Running elevated service preflight (UAC)...".into());
+                    self.spawn_oneshot("preflight_admin", json!({}), "preflight")
+                } else {
+                    self.spawn_elevated_probe()
+                }
+            }
+            Message::RecoverClicked => {
+                let summary = self.recovery_json["summary"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Inspect runtime-state.json for this folder only, stop verified leftover processes or owned capture adapters, and preserve preferences and credentials.");
+                self.pending_confirm = Some((
+                    ConfirmAction::Recover,
+                    "Run Folder Recovery?".into(),
+                    summary.to_owned(),
+                ));
+                Task::none()
+            }
+            Message::RetryLast => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                if let Some((action, payload, kind)) = self.last_action.clone() {
+                    if action == "preflight_admin" && !self.service_mode {
+                        return self.spawn_elevated_probe();
+                    }
+                    let op = payload["op"].as_str().unwrap_or("");
+                    let elev = self.needs_elevation_for(&action, op, self.tun_capture);
+                    self.busy_label = Some(format!("Retrying `{action}`..."));
+                    if matches!(action.as_str(), "preflight" | "connect" | "recover") {
+                        self.spawn_oneshot(&action, payload, &kind)
+                    } else {
+                        self.spawn_portable_or_service(&action, payload, &kind, elev)
+                    }
+                } else {
+                    self.update(Message::RescanUplinks)
+                }
+            }
+            Message::VerifyFiles => {
+                if self.busy_label.is_some() {
+                    return Task::none();
+                }
+                self.busy_label = Some("Verifying package file integrity...".into());
+                if self.service_mode {
+                    self.spawn_oneshot("upgrade", json!({}), "install")
+                } else {
+                    self.spawn_oneshot("preflight", json!({}), "preflight")
+                }
+            }
+            Message::ExportDiagnostics => {
+                let payload = json!({
+                    "topology": self.preflight_json["topology"],
+                    "recovery": self.recovery_json,
+                    "log_level": self.log_level.label(),
+                    "path_probe": self.last_path_probe,
+                    "traffic_totals": {
+                        "upload_bytes": self.traffic.upload_bytes,
+                        "download_bytes": self.traffic.download_bytes,
+                        "active_connections": self.traffic.active_connections,
+                        "total_connections": self.traffic.total_connections,
+                    },
+                    "recent_logs": self.logs.iter().map(LogEntry::formatted_line).collect::<Vec<_>>(),
+                    "no_kill_switch": true,
+                });
+                match backend::export_diagnostics(&self.exe, &payload) {
+                    Ok(path) => {
+                        let p = path.to_string_lossy().into_owned();
+                        self.push_local_log(LogLevel::Info, "gui", "diagnostics.export", format!("Saved {p}"));
+                        self.banner = Some((
+                            BannerKind::Success,
+                            "Diagnostics Exported (Credentials Excluded)".into(),
+                            p,
+                        ));
+                    }
+                    Err(e) => {
+                        self.banner = Some((BannerKind::Danger, "Export Failed".into(), e));
+                    }
+                }
+                Task::none()
+            }
+            Message::ClearCredentialsClicked => {
+                let body = if self.service_mode {
+                    "Remove Interconn Windows services and protected credentials? Other folders are untouched."
+                } else {
+                    "Stop this portable instance and clear saved credentials in data/session.json? Preferences are preserved."
+                };
+                self.pending_confirm = Some((
+                    ConfirmAction::ClearCredentials,
+                    if self.service_mode {
+                        "Remove Services & Credentials?".into()
+                    } else {
+                        "Clear Saved Credentials?".into()
+                    },
+                    body.into(),
+                ));
+                Task::none()
+            }
+            Message::ToggleServiceMode(enable) => {
+                if enable == self.service_mode {
+                    return Task::none();
+                }
+                if enable {
+                    if self.forward_running || self.wg_running {
+                        self.pending_confirm = Some((
+                            ConfirmAction::SwitchToServiceMode,
+                            "Switch to Windows Service Mode?".into(),
+                            "Your active portable session will be stopped cleanly before switching to Windows Service Mode.".into(),
+                        ));
+                        return Task::none();
+                    }
+                    self.service_mode = true;
+                } else {
+                    self.service_mode = false;
+                }
+                self.installed = false;
+                self.connected_preview = false;
+                self.editing_credentials = false;
+                self.busy_label = Some("Scanning runtime mode...".into());
+                self.spawn_oneshot("preflight", json!({}), "preflight")
+            }
+            Message::DismissBanner => {
+                self.banner = None;
+                Task::none()
+            }
+            Message::PollTick => {
+                if self.busy_label.is_some() || self.closing {
+                    return Task::none();
+                }
+                self.spawn_portable_or_service("control", json!({"op": "status"}), "status", false)
+            }
+            Message::CloseRequested(id) => {
+                if self.closing {
+                    return Task::none();
+                }
+                self.closing = true;
+                self.persist_draft();
+                self.push_local_log(LogLevel::Info, "gui", "app.stop", "Closing Interconn UI");
+                if !self.service_mode {
+                    let slot = Arc::clone(&self.broker);
+                    self.busy_label = Some("Stopping portable runtime and restoring routes...".into());
+                    Task::perform(
+                        tokio::task::spawn_blocking(move || backend::shutdown_shared_broker(slot)),
+                        move |_| Message::ShutdownDone(id),
+                    )
+                } else {
+                    iced::window::close(id)
+                }
+            }
+            Message::ShutdownDone(id) => iced::window::close(id),
+            Message::TaskFinished {
+                kind,
+                action,
+                result,
+            } => self.handle_task_finished(kind, action, result),
+        }
+    }
+
+    fn handle_task_finished(
+        &mut self,
+        kind: String,
+        action: String,
+        result: Result<BackendReply, String>,
+    ) -> Task<Message> {
+        let is_bg = matches!(kind.as_str(), "status" | "nodes");
+        if !is_bg {
+            self.busy_label = None;
+        }
+        let reply = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.error"), e.clone());
+                if !is_bg {
+                    self.banner = Some((
+                        BannerKind::Danger,
+                        format!("Operation Failed ({action})"),
+                        e,
+                    ));
+                }
+                return Task::none();
+            }
+        };
+
+        if !reply.ok {
+            let err = if reply.error.is_empty() {
+                format!("Backend `{action}` reported an error")
+            } else {
+                reply.error.clone()
+            };
+            self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.failed"), err.clone());
+            if err.to_ascii_lowercase().contains("recover") {
+                self.recovery_needed = true;
+            }
+            if !is_bg || !self.forward_running {
+                self.banner = Some((BannerKind::Danger, format!("Failed: {action}"), err));
+            }
+            return Task::none();
+        }
+
+        let v = reply.value;
+        match kind.as_str() {
+            "preflight" => {
+                self.preflight_json = v.clone();
+                self.installed = v["installed"].as_bool().unwrap_or(false);
+                self.recovery_json = v["recovery"].clone();
+                self.recovery_needed = self.recovery_json["needed"].as_bool().unwrap_or(false);
+                let top = &v["topology"];
+                self.elevated_probe_done = top["probe"]["elevated"].as_bool().unwrap_or(false);
+                self.candidates = parse_candidates(top);
+                self.warnings = top["warnings"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                self.rejected_notes = top["rejected"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|r| {
+                                format!(
+                                    "{}: {}",
+                                    r["name"].as_str().unwrap_or("?"),
+                                    r["reason"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                // Auto-select single non-manual uplink or preserve previous selection
+                if let Some(prev) = self.selected_uplink.as_ref().map(|u| u.name.clone()) {
+                    self.selected_uplink = self.candidates.iter().find(|c| c.name == prev).cloned();
+                }
+                if self.selected_uplink.is_none() {
+                    if self.candidates.len() == 1 && !self.candidates[0].manual {
+                        self.selected_uplink = Some(self.candidates[0].clone());
+                    } else if let Some(saved_up) = v["saved_preferences"]["uplink"].as_str() {
+                        self.selected_uplink =
+                            self.candidates.iter().find(|c| c.name == saved_up).cloned();
+                    }
+                }
+
+                let stale_or_collision = !v["active_capture"].as_bool().unwrap_or(false)
+                    && (top["stale"].as_array().is_some_and(|a| !a.is_empty())
+                        || top["collision"].as_array().is_some_and(|a| !a.is_empty()));
+                if stale_or_collision {
+                    self.tun_capture = false;
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Stale Capture Adapter Detected".into(),
+                        "TUN capture was switched off to prevent route collision. Use Recover in Settings or run in proxy-only mode.".into(),
+                    ));
+                } else if self.recovery_needed {
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Leftover Runtime State Detected".into(),
+                        self.recovery_json["summary"]
+                            .as_str()
+                            .unwrap_or("Previous session did not exit cleanly. Run Recover in Settings.")
+                            .to_owned(),
+                    ));
+                }
+
+                self.preflight_summary = if self.candidates.is_empty() {
+                    "No usable uplink found. Check network connection or run Elevated Check.".into()
+                } else if let Some(ref u) = self.selected_uplink {
+                    format!("Ready · Uplink: {}", u.display_label())
+                } else {
+                    format!(
+                        "Found {} usable uplink(s) — select one below.",
+                        self.candidates.len()
+                    )
+                };
+
+                self.push_local_log(
+                    LogLevel::Info,
+                    "preflight",
+                    "topology.ready",
+                    format!(
+                        "{} usable uplink(s), elevated={}",
+                        self.candidates.len(),
+                        self.elevated_probe_done
+                    ),
+                );
+
+                if self.installed && !self.recovery_needed {
+                    return self.spawn_portable_or_service(
+                        "control",
+                        json!({"op": "status"}),
+                        "status",
+                        false,
+                    );
+                }
+            }
+            "connect" => {
+                self.connected_preview = true;
+                self.device_name = v["device"].as_str().unwrap_or("").to_owned();
+                self.wg_configured = v["wg"].as_bool().unwrap_or(false);
+                let ready_profiles: Vec<String> = v["profiles"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|p| p["status"].as_str() == Some("ready"))
+                            .filter_map(|p| p["key"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ready_profiles.is_empty() {
+                    self.connected_preview = false;
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "No Ready Profile".into(),
+                        "Server accepted credentials, but no profile is ready yet. Retry shortly.".into(),
+                    ));
+                    return Task::none();
+                }
+                self.available_profiles = ready_profiles;
+                if !self.available_profiles.contains(&self.selected_profile) {
+                    if self.available_profiles.iter().any(|p| p == "blacklist-full") {
+                        self.selected_profile = "blacklist-full".into();
+                    } else {
+                        self.selected_profile = self.available_profiles[0].clone();
+                    }
+                }
+                self.banner = Some((
+                    BannerKind::Success,
+                    format!("Connected as {}", self.device_name),
+                    format!(
+                        "{} ready profile(s) · WireGuard: {}",
+                        self.available_profiles.len(),
+                        if self.wg_configured {
+                            "configured (shared token)"
+                        } else {
+                            "not configured"
+                        }
+                    ),
+                ));
+                self.push_local_log(
+                    LogLevel::Info,
+                    "gui",
+                    "connect.ok",
+                    format!("Device {} connected (wg={})", self.device_name, self.wg_configured),
+                );
+            }
+            "install" => {
+                self.installed = true;
+                self.connected_preview = false;
+                self.editing_credentials = false;
+                self.token_input.clear();
+                self.proxy_pass.clear();
+                self.dirty = false;
+                self.recovery_needed = false;
+                self.banner = Some((
+                    BannerKind::Success,
+                    "Interconn Started".into(),
+                    "Runtime initialized and active.".into(),
+                ));
+                return self.spawn_portable_or_service(
+                    "control",
+                    json!({"op": "status"}),
+                    "status",
+                    false,
+                );
+            }
+            "recover" => {
+                let ready = v["ready_to_start"].as_bool().unwrap_or(false);
+                self.recovery_needed = !ready;
+                self.banner = Some((
+                    if ready {
+                        BannerKind::Success
+                    } else {
+                        BannerKind::Warning
+                    },
+                    if ready {
+                        "Recovery Complete".into()
+                    } else {
+                        "Partial Recovery".into()
+                    },
+                    v["summary"].as_str().unwrap_or("Recovery finished.").to_owned(),
+                ));
+                if ready {
+                    return self.update(Message::RescanUplinks);
+                }
+            }
+            "clear-portable" | "removed" => {
+                if kind == "clear-portable" {
+                    backend::clear_session_file(&self.exe);
+                }
+                self.installed = false;
+                self.connected_preview = false;
+                self.editing_credentials = false;
+                self.forward_running = false;
+                self.wg_running = false;
+                self.nodes = None;
+                self.token_input.clear();
+                self.proxy_pass.clear();
+                self.banner = Some((
+                    BannerKind::Info,
+                    "Credentials Cleared".into(),
+                    "Enter a connection string or device token to reconnect.".into(),
+                ));
+                return self.update(Message::RescanUplinks);
+            }
+            "status" => {
+                let was_running = self.forward_running;
+                self.apply_status(&v);
+                if self.forward_running && (self.nodes.is_none() || !was_running) {
+                    return self.spawn_portable_or_service(
+                        "control",
+                        json!({"op": "nodes"}),
+                        "nodes",
+                        false,
+                    );
+                } else if !self.forward_running {
+                    self.nodes = None;
+                }
+            }
+            "nodes" | "select" => {
+                let parsed = SelectorNodes::parse(&v);
+                if !parsed.groups.contains_key(&self.selected_group) {
+                    self.selected_group = parsed
+                        .groups
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                self.nodes = Some(parsed);
+                if kind == "select" {
+                    self.banner = Some((
+                        BannerKind::Success,
+                        "Node Switched".into(),
+                        "Selection verified by read-back from Forward.".into(),
+                    ));
+                    self.push_local_log(LogLevel::Info, "selector", "node.selected", "Switched active node");
+                }
+            }
+            "proxy" => {
+                let socks = v["socks"].as_str().unwrap_or("");
+                let http = v["http"].as_str().unwrap_or("");
+                let clip = format!("{socks}\r\n{http}");
+                let lan_note = if v["allow_lan"].as_bool().unwrap_or(false) {
+                    format!(
+                        "LAN sharing ON ({}:{})",
+                        v["listen_addr"].as_str().unwrap_or("0.0.0.0"),
+                        v["port"].as_u64().unwrap_or(0)
+                    )
+                } else {
+                    "Loopback only".into()
+                };
+                self.banner = Some((
+                    BannerKind::Success,
+                    "Proxy URLs Copied".into(),
+                    format!("HTTP & SOCKS5 URLs copied to clipboard ({lan_note})."),
+                ));
+                return iced::clipboard::write(clip);
+            }
+            _ => {
+                // changed (start / stop / configure)
+                self.proxy_pass.clear();
+                self.dirty = false;
+                self.nodes = None;
+                if let Some(msg) = v.as_str() {
+                    self.push_local_log(LogLevel::Info, "gui", &action, msg);
+                    self.banner = Some((BannerKind::Success, "Applied".into(), msg.to_owned()));
+                }
+                if self.resume_after_configure {
+                    self.resume_after_configure = false;
+                    let elev = self.needs_elevation_for("control", "start", self.tun_capture);
+                    self.busy_label = Some("Starting Forward with updated settings...".into());
+                    return self.spawn_portable_or_service(
+                        "control",
+                        json!({"op": "start"}),
+                        "changed",
+                        elev,
+                    );
+                }
+                return self.spawn_portable_or_service(
+                    "control",
+                    json!({"op": "status"}),
+                    "status",
+                    false,
+                );
+            }
+        }
+        Task::none()
+    }
+
+    fn apply_status(&mut self, v: &Value) {
+        self.installed = true;
+        self.forward_running = v["forward"].as_str() == Some("Running");
+        self.wg_running = v["wg"].as_str() == Some("Running");
+        self.wg_configured = v["wg_configured"].as_bool().unwrap_or(self.wg_configured);
+        if let Some(dev) = v["device"].as_str() {
+            if !dev.is_empty() {
+                self.device_name = dev.to_owned();
+            }
+        }
+        let prefs = &v["preferences"];
+        let mixed = &prefs["mixed"];
+        let tun_enabled = v["tun_enabled"]
+            .as_bool()
+            .unwrap_or_else(|| {
+                prefs["tun_capture"]
+                    .as_bool()
+                    .unwrap_or_else(|| prefs["mode"].as_str() == Some("capture"))
+            });
+        self.tun_running = v["tun_running"]
+            .as_bool()
+            .unwrap_or(self.forward_running && tun_enabled);
+        self.mixed_running = v["mixed_running"].as_bool().unwrap_or(self.forward_running);
+        self.capture_adapter = v["capture_adapter"].as_str().unwrap_or("").to_owned();
+        let addr = v["listen_addr"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| mixed["listen_addr"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("127.0.0.1");
+        let port = v["port"]
+            .as_u64()
+            .or_else(|| mixed["port"].as_u64())
+            .unwrap_or(10808) as u16;
+        let lan = v["allow_lan"]
+            .as_bool()
+            .or_else(|| mixed["allow_lan"].as_bool())
+            .unwrap_or(false);
+        let auth = v["auth_required"]
+            .as_bool()
+            .or_else(|| mixed["auth_required"].as_bool())
+            .unwrap_or(false);
+
+        self.active_listen_addr = addr.to_owned();
+        self.active_port = port;
+        self.active_allow_lan = lan;
+        self.active_auth_req = auth;
+
+        if !self.dirty {
+            if let Some(prof) = prefs["profile"].as_str() {
+                if !prof.is_empty() {
+                    self.selected_profile = prof.to_owned();
+                }
+            }
+            self.tun_capture = tun_enabled;
+            self.listen_addr = addr.to_owned();
+            let cfg_port = mixed["port"].as_u64().unwrap_or(port as u64);
+            self.listen_port = cfg_port.to_string();
+            self.allow_lan = lan;
+            self.auth_required = auth;
+            if let Some(u) = v["username"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| mixed["username"].as_str().filter(|s| !s.is_empty()))
+            {
+                self.proxy_user = u.to_owned();
+            }
+            if let Some(up_name) = prefs["uplink"].as_str() {
+                if let Some(found) = self.candidates.iter().find(|c| c.name == up_name) {
+                    self.selected_uplink = Some(found.clone());
+                }
+            }
+        }
+
+        if let Some(pp) = v["path_probe"].as_str() {
+            if !pp.is_empty() {
+                self.last_path_probe = pp.to_owned();
+            }
+        }
+
+        // Update real-time traffic snapshot & throughput chart
+        if let Some(snap) = TrafficSnapshot::parse(&v["traffic"]) {
+            let now = Instant::now();
+            if let Some((prev_t, prev_up, prev_down)) = self.last_traffic_sample {
+                let dt = now.duration_since(prev_t).as_secs_f64().max(0.2);
+                let du = snap.upload_bytes.saturating_sub(prev_up) as f64 / dt;
+                let dd = snap.download_bytes.saturating_sub(prev_down) as f64 / dt;
+                self.current_up_rate = du;
+                self.current_down_rate = dd;
+                if self.down_history.len() >= MAX_HISTORY_SAMPLES {
+                    self.down_history.pop_front();
+                }
+                if self.up_history.len() >= MAX_HISTORY_SAMPLES {
+                    self.up_history.pop_front();
+                }
+                self.down_history.push_back(dd);
+                self.up_history.push_back(du);
+            }
+            self.last_traffic_sample = Some((now, snap.upload_bytes, snap.download_bytes));
+            self.traffic = snap;
+        } else if !self.forward_running {
+            self.current_down_rate = 0.0;
+            self.current_up_rate = 0.0;
+            if self.down_history.len() >= MAX_HISTORY_SAMPLES {
+                self.down_history.pop_front();
+            }
+            if self.up_history.len() >= MAX_HISTORY_SAMPLES {
+                self.up_history.pop_front();
+            }
+            self.down_history.push_back(0.0);
+            self.up_history.push_back(0.0);
+        }
+
+        // Ingest structured backend log events
+        let pid = v["log_pid"].as_u64().unwrap_or(0);
+        if pid != 0 && pid != self.log_pid {
+            self.log_pid = pid;
+            self.last_log_seq = 0;
+        }
+        if let Some(arr) = v["log_events"].as_array() {
+            for item in arr {
+                let seq = item["seq"].as_u64().unwrap_or(0);
+                if seq <= self.last_log_seq {
+                    continue;
+                }
+                self.last_log_seq = seq;
+                let level = LogLevel::parse(item["level"].as_str().unwrap_or("INFO"));
+                let component = item["component"].as_str().unwrap_or("core").to_owned();
+                let event = item["event"].as_str().unwrap_or("log").to_owned();
+                let raw_msg = item["message"].as_str().unwrap_or("");
+                let message = LogEntry::clean_message(raw_msg);
+                let ms = item["ms"].as_u64().unwrap_or_else(now_epoch_ms);
+                backend::append_jsonl_log(&self.exe, level.label(), &component, &event, &message);
+                if level == LogLevel::Error && self.page != NavPage::Logs {
+                    self.error_count += 1;
+                }
+                if !self.log_paused {
+                    if self.logs.len() >= MAX_LOGS_RETAINED {
+                        self.logs.pop_front();
+                    }
+                    self.logs.push_back(LogEntry {
+                        seq,
+                        time_hms: format_utc_hms_from_ms(ms),
+                        level,
+                        component,
+                        event,
+                        message,
+                    });
+                }
+            }
+        }
+
+        if !self.forward_running {
+            if let Some(ferr) = v["forward_error"].as_str().filter(|s| !s.trim().is_empty()) {
+                if self.banner.is_none() {
+                    self.banner = Some((
+                        BannerKind::Danger,
+                        "Forward Runtime Stopped".into(),
+                        ferr.trim().to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn filtered_logs(&self) -> Vec<&LogEntry> {
+        let q = self.log_search.trim().to_ascii_lowercase();
+        self.logs
+            .iter()
+            .filter(|e| self.log_level.allows(e.level))
+            .filter(|e| {
+                q.is_empty()
+                    || e.message.to_ascii_lowercase().contains(&q)
+                    || e.component.to_ascii_lowercase().contains(&q)
+                    || e.event.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn filtered_logs_text(&self) -> String {
+        self.filtered_logs()
+            .into_iter()
+            .map(LogEntry::formatted_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // =========================================================================
+    // VIEW LAYER — Modern 5-Page Sidebar Architecture (sing-box / COSMIC style)
+    // =========================================================================
+    fn view(&self) -> Element<'_, Message> {
+        let p = self.palette();
+
+        let main_content: Element<'_, Message> = if !self.installed || self.editing_credentials {
+            self.view_onboarding(p)
+        } else {
+            let body = match self.page {
+                NavPage::Dashboard => self.view_dashboard(p),
+                NavPage::Proxies => self.view_proxies(p),
+                NavPage::Traffic => self.view_traffic(p),
+                NavPage::Logs => self.view_logs(p),
+                NavPage::Settings => self.view_settings(p),
+            };
+            let mut root_col = column![].spacing(14).padding(Padding::from([20, 24]));
+            if let Some(banner) = self.view_dynamic_banners(p) {
+                root_col = root_col.push(banner);
+            }
+            root_col = root_col.push(body);
+            if self.dirty {
+                root_col = root_col.push(self.view_dirty_bar(p));
+            }
+            container(root_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::canvas_container(p))
+                .into()
+        };
+
+        let layout = row![
+            self.view_sidebar(p),
+            container(Space::with_width(1))
+                .height(Length::Fill)
+                .style(theme::divider_line(p)),
+            main_content,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        layout.into()
+    }
+
+    fn view_sidebar(&self, p: Palette) -> Element<'_, Message> {
+        let dot_color = if self.forward_running {
+            p.success
+        } else if self.busy_label.is_some() {
+            p.warning
+        } else {
+            p.text_muted
+        };
+
+        let header = column![
+            row![
+                container(Space::new(10, 10)).style(theme::status_dot(dot_color)),
+                text("Interconn")
+                    .size(20)
+                    .color(p.text_primary)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(if self.service_mode {
+                "Windows Service"
+            } else {
+                "Portable Mode"
+            })
+            .size(12)
+            .color(p.text_muted),
+        ]
+        .spacing(4)
+        .padding(Padding::from([18, 16]));
+
+        let nav_item = |label: &'static str, page: NavPage, badge: Option<String>| -> Element<'_, Message> {
+            let active = self.installed && !self.editing_credentials && self.page == page;
+            let mut r = row![text(label).size(14)].align_y(Alignment::Center);
+            if let Some(b) = badge {
+                r = r.push(horizontal_space()).push(
+                    container(text(b).size(11).color(if active {
+                        p.primary
+                    } else {
+                        p.text_secondary
+                    }))
+                    .padding(Padding::from([2, 7]))
+                    .style(theme::pill_badge(
+                        if active { p.primary_soft } else { p.border },
+                        p.text_secondary,
+                    )),
+                );
+            }
+            let btn = button(r)
+                .width(Length::Fill)
+                .padding(Padding::from([9, 12]))
+                .style(theme::sidebar_nav_btn(p, active));
+            if self.installed && !self.editing_credentials {
+                btn.on_press(Message::Navigate(page)).into()
+            } else {
+                btn.into()
+            }
+        };
+
+        let conn_badge = (self.traffic.active_connections > 0)
+            .then(|| self.traffic.active_connections.to_string());
+        let err_badge = (self.error_count > 0).then(|| self.error_count.to_string());
+        let dirty_badge = self.dirty.then(|| "•".to_owned());
+
+        let nav = column![
+            nav_item("Dashboard", NavPage::Dashboard, None),
+            nav_item("Proxies", NavPage::Proxies, None),
+            nav_item("Traffic", NavPage::Traffic, conn_badge),
+            nav_item("Logs", NavPage::Logs, err_badge),
+            nav_item("Settings", NavPage::Settings, dirty_badge),
+        ]
+        .spacing(4)
+        .padding(Padding::from([0, 10]));
+
+        let footer = column![
+            container(Space::with_height(1))
+                .width(Length::Fill)
+                .style(theme::divider_line(p)),
+            Space::with_height(8),
+            button(
+                text(if self.dark_mode {
+                    "Light Theme"
+                } else {
+                    "Dark Theme"
+                })
+                .size(12)
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([7, 10]))
+            .style(theme::secondary_btn(p))
+            .on_press(Message::ToggleDark),
+            Space::with_height(6),
+            text(if self.device_name.is_empty() {
+                "Not connected".into()
+            } else {
+                format!("Device: {}", self.device_name)
+            })
+            .size(11)
+            .color(p.text_muted),
+        ]
+        .padding(Padding::from([12, 14]));
+
+        container(column![header, nav, Space::with_height(Length::Fill), footer])
+            .width(Length::Fixed(196.0))
+            .height(Length::Fill)
+            .style(theme::sidebar_container(p))
+            .into()
+    }
+
+    fn view_dynamic_banners(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let mut stack = column![].spacing(8);
+        let mut any = false;
+
+        if let Some(ref busy) = self.busy_label {
+            any = true;
+            stack = stack.push(
+                container(
+                    row![
+                        container(Space::new(8, 8)).style(theme::status_dot(p.primary)),
+                        text(busy).size(13).color(p.text_primary),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 14]))
+                .style(theme::banner_container(p, BannerKind::Info)),
+            );
+        }
+
+        if let Some((_, ref title, ref desc)) = self.pending_confirm {
+            any = true;
+            stack = stack.push(
+                container(
+                    row![
+                        column![
+                            text(title).size(14).font(Font {
+                                weight: iced::font::Weight::Semibold,
+                                ..Font::DEFAULT
+                            }),
+                            text(desc).size(12).color(p.text_secondary),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
+                        row![
+                            button(text("Cancel").size(12))
+                                .padding(Padding::from([7, 12]))
+                                .style(theme::secondary_btn(p))
+                                .on_press(Message::ConfirmCancel),
+                            button(text("Confirm").size(12))
+                                .padding(Padding::from([7, 14]))
+                                .style(theme::danger_btn(p, true))
+                                .on_press(Message::ConfirmProceed),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([12, 16]))
+                .style(theme::banner_container(p, BannerKind::Warning)),
+            );
+        }
+
+        if let Some((kind, ref title, ref body)) = self.banner {
+            any = true;
+            let mut actions = row![].spacing(8).align_y(Alignment::Center);
+            if matches!(kind, BannerKind::Danger | BannerKind::Warning) {
+                actions = actions.push(
+                    button(text("Retry").size(12))
+                        .padding(Padding::from([5, 10]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::RetryLast),
+                );
+                if self.recovery_needed {
+                    actions = actions.push(
+                        button(text("Recover").size(12))
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::danger_btn(p, false))
+                            .on_press(Message::RecoverClicked),
+                    );
+                }
+            }
+            actions = actions.push(
+                button(text("Dismiss").size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::DismissBanner),
+            );
+            stack = stack.push(
+                container(
+                    row![
+                        column![
+                            text(title).size(13).font(Font {
+                                weight: iced::font::Weight::Semibold,
+                                ..Font::DEFAULT
+                            }),
+                            text(body).size(12).color(p.text_secondary),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        actions,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 14]))
+                .style(theme::banner_container(p, kind)),
+            );
+        }
+
+        any.then(|| stack.into())
+    }
+
+    fn view_dirty_bar(&self, p: Palette) -> Element<'_, Message> {
+        container(
+            row![
+                text("You have unapplied configuration changes.")
+                    .size(13)
+                    .color(p.text_primary),
+                horizontal_space(),
+                button(text("Discard").size(13))
+                    .padding(Padding::from([7, 14]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::DiscardSettings),
+                button(text("Apply Settings").size(13))
+                    .padding(Padding::from([7, 16]))
+                    .style(theme::primary_btn(p))
+                    .on_press(Message::ApplySettings),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([10, 16]))
+        .style(theme::banner_container(p, BannerKind::Info))
+        .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // ONBOARDING (Guided 2-Step Happy Path)
+    // -------------------------------------------------------------------------
+    fn view_onboarding(&self, p: Palette) -> Element<'_, Message> {
+        let mut content = column![].spacing(16).max_width(580);
+
+        if let Some(banner) = self.view_dynamic_banners(p) {
+            content = content.push(banner);
+        }
+
+        let heading = column![
+            text(if self.connected_preview {
+                "Ready to Start Interconn"
+            } else {
+                "Connect to Your Server"
+            })
+            .size(22)
+            .font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            text(if self.connected_preview {
+                "Review detected topology and defaults, then launch with one click."
+            } else {
+                "Paste an interconn:// link or enter your server URL and device token (shared by Forward and WireGuard)."
+            })
+            .size(13)
+            .color(p.text_secondary),
+        ]
+        .spacing(4);
+
+        // Silent preflight status chip
+        let preflight_row = container(
+            row![
+                container(Space::new(8, 8)).style(theme::status_dot(
+                    if self.candidates.is_empty() {
+                        p.warning
+                    } else {
+                        p.success
+                    }
+                )),
+                text(&self.preflight_summary)
+                    .size(12)
+                    .color(p.text_secondary)
+                    .width(Length::Fill),
+                button(text("Rescan").size(12))
+                    .padding(Padding::from([4, 10]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::RescanUplinks),
+                button(text("Elevated Check").size(12))
+                    .padding(Padding::from([4, 10]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::ElevatedCheck),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([10, 14]))
+        .style(theme::card_container(p));
+
+        let step_card: Element<'_, Message> = if !self.connected_preview {
+            let mut card_col = column![
+                column![
+                    text("Server URL or Connection String").size(13).color(p.text_primary),
+                    text_input("interconn://... or https://your-server.example", &self.api_input)
+                        .on_input(Message::ApiChanged)
+                        .padding(10)
+                        .style(theme::input_style(p)),
+                ]
+                .spacing(6),
+                column![
+                    text("Device Token").size(13).color(p.text_primary),
+                    row![
+                        text_input("Leave blank when using an interconn:// link", &self.token_input)
+                            .secure(!self.show_token)
+                            .on_input(Message::TokenChanged)
+                            .padding(10)
+                            .style(theme::input_style(p))
+                            .width(Length::Fill),
+                        button(text(if self.show_token { "Hide" } else { "Show" }).size(12))
+                            .padding(Padding::from([10, 12]))
+                            .style(theme::secondary_btn(p))
+                            .on_press(Message::ToggleShowToken),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(6),
+            ]
+            .spacing(14);
+
+            if self.candidates.len() > 1
+                || self.candidates.first().is_some_and(|c| c.manual)
+            {
+                card_col = card_col.push(
+                    column![
+                        text("Network Uplink").size(13).color(p.text_primary),
+                        pick_list(
+                            self.candidates.clone(),
+                            self.selected_uplink.clone(),
+                            Message::UplinkSelected,
+                        )
+                        .placeholder("Select uplink adapter...")
+                        .width(Length::Fill)
+                        .padding(9)
+                        .style(theme::pick_style(p)),
+                    ]
+                    .spacing(6),
+                );
+            }
+
+            if self.service_mode {
+                card_col = card_col.push(
+                    checkbox("Adopt previously registered Windows services", self.adopt_legacy)
+                        .on_toggle(Message::AdoptLegacyToggled)
+                        .size(16)
+                        .text_size(13),
+                );
+            }
+
+            let mut footer = row![].spacing(10).align_y(Alignment::Center);
+            if self.installed {
+                footer = footer.push(
+                    button(text("Cancel").size(13))
+                        .padding(Padding::from([9, 16]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::CancelCredentialsEdit),
+                );
+            }
+            footer = footer.push(horizontal_space());
+            let mut connect_btn = button(text("Connect & Verify ->").size(13))
+                .padding(Padding::from([10, 20]))
+                .style(theme::primary_btn(p));
+            if self.busy_label.is_none() && !self.api_input.trim().is_empty() {
+                connect_btn = connect_btn.on_press(Message::ConnectClicked);
+            }
+            footer = footer.push(connect_btn);
+            card_col = card_col.push(footer);
+
+            container(card_col)
+                .width(Length::Fill)
+                .padding(22)
+                .style(theme::card_container(p))
+                .into()
+        } else {
+            // Step 2: Clean Ready-to-Start Summary Card
+            let summary_card = column![
+                row![
+                    text("Device").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(&self.device_name).size(13).font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    }),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("WireGuard").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(if self.wg_configured {
+                        "Configured — starts automatically with shared token"
+                    } else {
+                        "Not configured for this device"
+                    })
+                    .size(13),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("Profile").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    pick_list(
+                        self.available_profiles.clone(),
+                        Some(self.selected_profile.clone()),
+                        Message::ProfileSelected,
+                    )
+                    .width(Length::Fill)
+                    .padding(8)
+                    .style(theme::pick_style(p)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("Uplink").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    pick_list(
+                        self.candidates.clone(),
+                        self.selected_uplink.clone(),
+                        Message::UplinkSelected,
+                    )
+                    .placeholder("Select uplink...")
+                    .width(Length::Fill)
+                    .padding(8)
+                    .style(theme::pick_style(p)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("System Capture").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    column![
+                        checkbox("Enable TUN system-wide capture (requires UAC)", self.tun_capture)
+                            .on_toggle(Message::TunToggled)
+                            .size(16)
+                            .text_size(13),
+                        text("Local HTTP/SOCKS5 proxy on 127.0.0.1:10808 stays active in both modes.")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .align_y(Alignment::Start),
+                Space::with_height(6),
+                row![
+                    button(text("<- Back").size(13))
+                        .padding(Padding::from([9, 16]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ChangeCredentialsClicked),
+                    horizontal_space(),
+                    {
+                        let mut start_btn = button(text("Start Interconn").size(14))
+                            .padding(Padding::from([10, 24]))
+                            .style(theme::primary_btn(p));
+                        if self.busy_label.is_none() && self.selected_uplink.is_some() {
+                            start_btn = start_btn.on_press(Message::StartPrimary);
+                        }
+                        start_btn
+                    }
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12);
+
+            container(summary_card)
+                .width(Length::Fill)
+                .padding(22)
+                .style(theme::card_container(p))
+                .into()
+        };
+
+        content = content.push(heading).push(preflight_row).push(step_card);
+
+        if !self.warnings.is_empty() {
+            let warn_text = self.warnings.join("\n");
+            content = content.push(
+                container(text(warn_text).size(12).color(p.text_secondary))
+                    .width(Length::Fill)
+                    .padding(Padding::from([10, 14]))
+                    .style(theme::banner_container(p, BannerKind::Info)),
+            );
+        }
+
+        container(scrollable(
+            container(content)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding(Padding::from([36, 24])),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::canvas_container(p))
+        .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 1: DASHBOARD (Clean Happy Path Control Center)
+    // -------------------------------------------------------------------------
+    fn view_dashboard(&self, p: Palette) -> Element<'_, Message> {
+        let state_label = if self.forward_running {
+            if self.tun_running {
+                "Running · TUN Capture + Local Proxy"
+            } else {
+                "Running · Local HTTP/SOCKS5 Proxy"
+            }
+        } else {
+            "Stopped"
+        };
+        let state_color = if self.forward_running {
+            p.success
+        } else {
+            p.text_muted
+        };
+
+        // State-driven primary CTA (never mix Start with 3 Stops!)
+        let mut primary_controls = row![].spacing(8).align_y(Alignment::Center);
+        if self.forward_running {
+            let mut stop_btn = button(text(if self.wg_running {
+                "Stop Forward (Keep WG)"
+            } else {
+                "Stop"
+            }).size(13))
+            .padding(Padding::from([9, 16]))
+            .style(theme::secondary_btn(p));
+            if self.busy_label.is_none() {
+                stop_btn = stop_btn.on_press(Message::StopForwardKeepWg);
+            }
+            primary_controls = primary_controls.push(stop_btn);
+
+            if self.wg_running {
+                let mut stop_all = button(text("Stop All").size(13))
+                    .padding(Padding::from([9, 14]))
+                    .style(theme::danger_btn(p, false));
+                if self.busy_label.is_none() {
+                    stop_all = stop_all.on_press(Message::StopAll);
+                }
+                primary_controls = primary_controls.push(stop_all);
+            }
+        } else {
+            let mut start_btn = button(text("Start").size(14))
+                .padding(Padding::from([9, 24]))
+                .style(theme::primary_btn(p));
+            if self.busy_label.is_none() {
+                start_btn = start_btn.on_press(Message::StartPrimary);
+            }
+            primary_controls = primary_controls.push(start_btn);
+        }
+
+        let uplink_short = self
+            .selected_uplink
+            .as_ref()
+            .map(UplinkCandidate::compact_label)
+            .unwrap_or_else(|| "Not selected".into());
+
+        let mut hero_col = column![
+            row![
+                column![
+                    row![
+                        container(Space::new(10, 10)).style(theme::status_dot(state_color)),
+                        text(state_label).size(17).font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::DEFAULT
+                        }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(format!("Uplink: {uplink_short}"))
+                        .size(12)
+                        .color(p.text_secondary),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                primary_controls,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            container(Space::with_height(1))
+                .width(Length::Fill)
+                .style(theme::divider_line(p)),
+            row![
+                row![
+                    text("Profile").size(12).color(p.text_secondary),
+                    pick_list(
+                        self.available_profiles.clone(),
+                        Some(self.selected_profile.clone()),
+                        Message::ProfileSelected,
+                    )
+                    .padding(Padding::from([6, 10]))
+                    .text_size(13)
+                    .style(theme::pick_style(p)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                Space::with_width(12),
+                checkbox("TUN System Capture", self.tun_capture)
+                    .on_toggle(Message::TunToggled)
+                    .size(16)
+                    .text_size(13),
+                horizontal_space(),
+                text(format!(
+                    "Proxy: {}:{}",
+                    self.active_listen_addr, self.active_port
+                ))
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(p.text_secondary),
+                button(text("Copy URL").size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::CopyProxyUrl),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+
+        if self.wg_configured {
+            let wg_dot = if self.wg_running {
+                p.success
+            } else {
+                p.text_muted
+            };
+            let mut wg_btn = button(text(if self.wg_running {
+                "Stop WireGuard"
+            } else {
+                "Start WireGuard"
+            }).size(12))
+            .padding(Padding::from([6, 12]));
+            wg_btn = if self.wg_running {
+                wg_btn.style(theme::secondary_btn(p))
+            } else {
+                wg_btn.style(theme::primary_btn(p))
+            };
+            if self.busy_label.is_none() {
+                wg_btn = wg_btn.on_press(Message::ToggleWg);
+            }
+            hero_col = hero_col
+                .push(
+                    container(Space::with_height(1))
+                        .width(Length::Fill)
+                        .style(theme::divider_line(p)),
+                )
+                .push(
+                    row![
+                        container(Space::new(8, 8)).style(theme::status_dot(wg_dot)),
+                        text("WireGuard Intranet").size(13).font(Font {
+                            weight: iced::font::Weight::Medium,
+                            ..Font::DEFAULT
+                        }),
+                        text(if self.wg_running {
+                            "Running · stays up when stopping Forward"
+                        } else {
+                            "Stopped"
+                        })
+                        .size(12)
+                        .color(p.text_secondary),
+                        horizontal_space(),
+                        wg_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+        }
+
+        let hero_card = container(hero_col)
+            .width(Length::Fill)
+            .padding(18)
+            .style(theme::card_container(p));
+
+        // 3 Real-Time Metric Cards
+        let metric_card = |label: &'static str, big: String, sub: String, accent: Color| {
+            container(
+                column![
+                    row![
+                        container(Space::new(7, 7)).style(theme::status_dot(accent)),
+                        text(label).size(12).color(p.text_secondary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(big)
+                        .size(20)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_primary),
+                    text(sub).size(11).color(p.text_muted),
+                ]
+                .spacing(4),
+            )
+            .width(Length::Fill)
+            .padding(14)
+            .style(theme::card_container(p))
+        };
+
+        let kpi_row = row![
+            metric_card(
+                "Download",
+                format_rate(self.current_down_rate),
+                format!("Total: {}", format_bytes(self.traffic.download_bytes)),
+                p.primary,
+            ),
+            metric_card(
+                "Upload",
+                format_rate(self.current_up_rate),
+                format!("Total: {}", format_bytes(self.traffic.upload_bytes)),
+                p.success,
+            ),
+            metric_card(
+                "Connections",
+                format!("{}", self.traffic.active_connections),
+                format!("{} total sessions", self.traffic.total_connections),
+                p.warning,
+            ),
+        ]
+        .spacing(12);
+
+        // Live Throughput Mini-Chart
+        let chart_card = container(
+            column![
+                row![
+                    text("Live Throughput").size(13).font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    }),
+                    horizontal_space(),
+                    button(text("View Connections ->").size(12))
+                        .padding(Padding::from([4, 10]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::Navigate(NavPage::Traffic)),
+                ]
+                .align_y(Alignment::Center),
+                canvas(ThroughputChart {
+                    down_history: self.down_history.iter().copied().collect(),
+                    up_history: self.up_history.iter().copied().collect(),
+                    palette: p,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(108.0)),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::card_container(p));
+
+        // Quick Selector Overview
+        let mut quick_nodes = column![
+            row![
+                text("Active Selectors").size(13).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                horizontal_space(),
+                button(text("All Proxies ->").size(12))
+                    .padding(Padding::from([4, 10]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::Navigate(NavPage::Proxies)),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if let Some(ref nodes) = self.nodes {
+            for (gname, group) in nodes.groups.iter().take(4) {
+                let resolved = nodes.resolve_label(&group.selected);
+                let gclone = gname.clone();
+                quick_nodes = quick_nodes.push(
+                    button(
+                        row![
+                            text(gname).size(13).font(Font {
+                                weight: iced::font::Weight::Medium,
+                                ..Font::DEFAULT
+                            }),
+                            horizontal_space(),
+                            text(resolved).size(13).color(p.primary),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([8, 12]))
+                    .style(theme::node_card_btn(p, false))
+                    .on_press(Message::OpenProxyGroup(gclone)),
+                );
+            }
+        } else {
+            quick_nodes = quick_nodes.push(
+                text(if self.forward_running {
+                    "Loading selector groups..."
+                } else {
+                    "Start Interconn to inspect and switch proxy nodes."
+                })
+                .size(12)
+                .color(p.text_muted),
+            );
+        }
+
+        let quick_card = container(quick_nodes)
+            .width(Length::Fill)
+            .padding(16)
+            .style(theme::card_container(p));
+
+        scrollable(column![hero_card, kpi_row, chart_card, quick_card].spacing(14))
+            .height(Length::Fill)
+            .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 2: PROXIES (sing-box / Clash Card Grid)
+    // -------------------------------------------------------------------------
+    fn view_proxies(&self, p: Palette) -> Element<'_, Message> {
+        let header = row![
+            text("Proxies").size(20).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            horizontal_space(),
+            text_input("Search nodes...", &self.proxy_search)
+                .on_input(Message::ProxySearchChanged)
+                .padding(8)
+                .width(Length::Fixed(240.0))
+                .style(theme::input_style(p)),
+        ]
+        .align_y(Alignment::Center);
+
+        let Some(ref nodes) = self.nodes else {
+            return column![
+                header,
+                container(
+                    text(if self.forward_running {
+                        "Fetching selector groups from Forward..."
+                    } else {
+                        "Forward is stopped. Start Interconn on the Dashboard to manage nodes."
+                    })
+                    .size(13)
+                    .color(p.text_secondary),
+                )
+                .width(Length::Fill)
+                .padding(24)
+                .style(theme::card_container(p)),
+            ]
+            .spacing(14)
+            .into();
+        };
+
+        // Group selector pills
+        let mut group_pills = Row::new().spacing(8);
+        for gname in nodes.groups.keys() {
+            let active = *gname == self.selected_group;
+            group_pills = group_pills.push(
+                button(text(gname).size(13))
+                    .padding(Padding::from([6, 14]))
+                    .style(theme::filter_pill_btn(p, active))
+                    .on_press(Message::SelectProxyGroup(gname.clone())),
+            );
+        }
+
+        let mut body = column![header, scrollable(group_pills).direction(scrollable::Direction::Horizontal(Default::default()))]
+            .spacing(12);
+
+        if let Some(group) = nodes.groups.get(&self.selected_group) {
+            let current_path = nodes.resolve_label(&group.selected);
+            body = body.push(
+                container(
+                    row![
+                        text("Active Path").size(12).color(p.text_secondary),
+                        text(format!("{} -> {}", self.selected_group, current_path))
+                            .size(13)
+                            .color(p.primary)
+                            .font(Font {
+                                weight: iced::font::Weight::Semibold,
+                                ..Font::DEFAULT
+                            }),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 14]))
+                .style(theme::card_container(p)),
+            );
+
+            let q = self.proxy_search.trim().to_ascii_lowercase();
+            let filtered: Vec<&Value> = group
+                .members
+                .iter()
+                .filter(|m| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let (t, sub) = nodes.leaf_title(m);
+                    t.to_ascii_lowercase().contains(&q)
+                        || sub.is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                })
+                .collect();
+
+            let mut grid = Column::new().spacing(10);
+            for chunk in filtered.chunks(2) {
+                let mut r = Row::new().spacing(10);
+                for &m in chunk {
+                    let is_selected = *m == group.selected;
+                    let (title, sub) = nodes.leaf_title(m);
+                    let mut card_inner = column![row![
+                        text(title)
+                            .size(13)
+                            .font(Font {
+                                weight: if is_selected {
+                                    iced::font::Weight::Semibold
+                                } else {
+                                    iced::font::Weight::Normal
+                                },
+                                ..Font::DEFAULT
+                            })
+                            .width(Length::Fill),
+                        text(if is_selected { "Active" } else { "" })
+                            .size(11)
+                            .color(p.primary),
+                    ]
+                    .align_y(Alignment::Center)]
+                    .spacing(4);
+                    if let Some(s) = sub {
+                        card_inner = card_inner.push(text(s).size(11).color(p.text_muted));
+                    }
+                    let btn = button(card_inner)
+                        .width(Length::Fill)
+                        .padding(14)
+                        .style(theme::node_card_btn(p, is_selected))
+                        .on_press(Message::SelectProxyMember(
+                            self.selected_group.clone(),
+                            m.clone(),
+                        ));
+                    r = r.push(btn);
+                }
+                if chunk.len() == 1 {
+                    r = r.push(Space::with_width(Length::Fill));
+                }
+                grid = grid.push(r);
+            }
+
+            body = body.push(scrollable(grid).height(Length::Fill));
+        }
+
+        body.height(Length::Fill).into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 3: TRAFFIC & CONNECTIONS
+    // -------------------------------------------------------------------------
+    fn view_traffic(&self, p: Palette) -> Element<'_, Message> {
+        let header = row![
+            text("Traffic & Connections").size(20).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            horizontal_space(),
+            text_input("Filter host or route...", &self.traffic_search)
+                .on_input(Message::TrafficSearchChanged)
+                .padding(8)
+                .width(Length::Fixed(220.0))
+                .style(theme::input_style(p)),
+        ]
+        .align_y(Alignment::Center);
+
+        let stat = |label: &'static str, val: String, color: Color| {
+            container(
+                column![
+                    text(label).size(11).color(p.text_secondary),
+                    text(val).size(17).font(Font::MONOSPACE).color(color),
+                ]
+                .spacing(3),
+            )
+            .width(Length::Fill)
+            .padding(12)
+            .style(theme::card_container(p))
+        };
+
+        let kpis = row![
+            stat("Download Speed", format_rate(self.current_down_rate), p.primary),
+            stat("Upload Speed", format_rate(self.current_up_rate), p.success),
+            stat(
+                "Total Transfer",
+                format!(
+                    "{} / {}",
+                    format_bytes(self.traffic.download_bytes),
+                    format_bytes(self.traffic.upload_bytes)
+                ),
+                p.text_primary,
+            ),
+            stat(
+                "Active / Total",
+                format!(
+                    "{} / {}",
+                    self.traffic.active_connections, self.traffic.total_connections
+                ),
+                p.warning,
+            ),
+        ]
+        .spacing(10);
+
+        let chart_card = container(
+            column![
+                row![
+                    text("Throughput (60 samples)").size(13).font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    }),
+                    horizontal_space(),
+                    row![
+                        container(Space::new(8, 8)).style(theme::status_dot(p.primary)),
+                        text("Download").size(11).color(p.text_secondary),
+                        Space::with_width(8),
+                        container(Space::new(8, 8)).style(theme::status_dot(p.success)),
+                        text("Upload").size(11).color(p.text_secondary),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                ]
+                .align_y(Alignment::Center),
+                canvas(ThroughputChart {
+                    down_history: self.down_history.iter().copied().collect(),
+                    up_history: self.up_history.iter().copied().collect(),
+                    palette: p,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(148.0)),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(14)
+        .style(theme::card_container(p));
+
+        let filter_row = row![
+            button(text("All").size(12))
+                .padding(Padding::from([5, 12]))
+                .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::All))
+                .on_press(Message::TrafficFilterChanged(TrafficFilter::All)),
+            button(text("Active").size(12))
+                .padding(Padding::from([5, 12]))
+                .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::Active))
+                .on_press(Message::TrafficFilterChanged(TrafficFilter::Active)),
+            button(text("Closed").size(12))
+                .padding(Padding::from([5, 12]))
+                .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::Closed))
+                .on_press(Message::TrafficFilterChanged(TrafficFilter::Closed)),
+        ]
+        .spacing(8);
+
+        let q = self.traffic_search.trim().to_ascii_lowercase();
+        let mut table = Column::new().spacing(4);
+        table = table.push(
+            row![
+                text("State").size(11).color(p.text_muted).width(Length::Fixed(58.0)),
+                text("Destination").size(11).color(p.text_muted).width(Length::FillPortion(4)),
+                text("Route").size(11).color(p.text_muted).width(Length::FillPortion(3)),
+                text("In").size(11).color(p.text_muted).width(Length::Fixed(52.0)),
+                text("Down / Up").size(11).color(p.text_muted).width(Length::Fixed(128.0)),
+                text("Time").size(11).color(p.text_muted).width(Length::Fixed(58.0)),
+            ]
+            .padding(Padding::from([4, 8])),
+        );
+        table = table.push(
+            container(Space::with_height(1))
+                .width(Length::Fill)
+                .style(theme::divider_line(p)),
+        );
+
+        let mut shown = 0usize;
+        for c in &self.traffic.connections {
+            let match_filter = match self.traffic_filter {
+                TrafficFilter::All => true,
+                TrafficFilter::Active => c.state == "active",
+                TrafficFilter::Closed => c.state != "active",
+            };
+            if !match_filter {
+                continue;
+            }
+            let route_label = self
+                .nodes
+                .as_ref()
+                .map(|n| n.route_display(&c.route))
+                .unwrap_or_else(|| c.route.clone());
+            if !q.is_empty()
+                && !c.dest.to_ascii_lowercase().contains(&q)
+                && !route_label.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            shown += 1;
+            let st_color = match c.state.as_str() {
+                "active" => p.success,
+                "error" => p.danger,
+                _ => p.text_muted,
+            };
+            table = table.push(
+                row![
+                    text(&c.state).size(11).color(st_color).width(Length::Fixed(58.0)),
+                    text(&c.dest)
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .width(Length::FillPortion(4)),
+                    text(route_label)
+                        .size(12)
+                        .color(p.primary)
+                        .width(Length::FillPortion(3)),
+                    text(&c.inbound)
+                        .size(11)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(52.0)),
+                    text(format!("{} / {}", format_bytes(c.down), format_bytes(c.up)))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .width(Length::Fixed(128.0)),
+                    text(format_duration_ms(c.elapsed_ms))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(58.0)),
+                ]
+                .padding(Padding::from([5, 8]))
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if shown == 0 {
+            table = table.push(
+                container(
+                    text("No connections recorded yet. Traffic through HTTP/SOCKS5 or TUN appears here live.")
+                        .size(12)
+                        .color(p.text_muted),
+                )
+                .padding(16),
+            );
+        }
+
+        let table_card = container(scrollable(table).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(10)
+            .style(theme::card_container(p));
+
+        column![header, kpis, chart_card, filter_row, table_card]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 4: LOGS (sing-box 1.14.2 Style Clean Searchable Colored Log Card)
+    // -------------------------------------------------------------------------
+    fn view_logs(&self, p: Palette) -> Element<'_, Message> {
+        let header = row![
+            text("Logs").size(20).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            horizontal_space(),
+            button(text(if self.log_paused { "Resume" } else { "Pause" }).size(12))
+                .padding(Padding::from([6, 12]))
+                .style(theme::secondary_btn(p))
+                .on_press(Message::ToggleLogPause),
+            button(text("Copy").size(12))
+                .padding(Padding::from([6, 12]))
+                .style(theme::secondary_btn(p))
+                .on_press(Message::CopyAllLogs),
+            button(text("Clear").size(12))
+                .padding(Padding::from([6, 12]))
+                .style(theme::secondary_btn(p))
+                .on_press(Message::ClearLogs),
+            button(text("Export Diagnostics").size(12))
+                .padding(Padding::from([6, 12]))
+                .style(theme::secondary_btn(p))
+                .on_press(Message::ExportDiagnostics),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut level_pills = Row::new().spacing(6);
+        for lvl in LogLevel::ALL {
+            level_pills = level_pills.push(
+                button(text(lvl.label()).size(12))
+                    .padding(Padding::from([5, 11]))
+                    .style(theme::filter_pill_btn(p, self.log_level == lvl))
+                    .on_press(Message::LogLevelChanged(lvl)),
+            );
+        }
+
+        let toolbar = row![
+            text_input("Search logs...", &self.log_search)
+                .on_input(Message::LogSearchChanged)
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::input_style(p)),
+            level_pills,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let filtered = self.filtered_logs();
+        let mut lines_col = Column::new().spacing(2);
+        if filtered.is_empty() {
+            lines_col = lines_col.push(
+                container(
+                    text("No log entries match the current level and search filter. (Click any log line to copy it.)")
+                        .size(12)
+                        .color(p.text_muted),
+                )
+                .padding(16),
+            );
+        } else {
+            for entry in filtered {
+                let lvl_color = match entry.level {
+                    LogLevel::Error => p.danger,
+                    LogLevel::Warn => p.warning,
+                    LogLevel::Info => p.info_log,
+                    LogLevel::Debug => p.primary,
+                    LogLevel::Trace | LogLevel::Off => p.text_muted,
+                };
+                let full_line = entry.formatted_line();
+                let row_view = row![
+                    text(&entry.time_hms)
+                        .size(11.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    text(format!("{:<5}", entry.level.label().to_ascii_uppercase()))
+                        .size(11.5)
+                        .font(Font::MONOSPACE)
+                        .color(lvl_color),
+                    text(format!("[{}]", entry.component))
+                        .size(11.5)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_secondary),
+                    text(format!("{} {}", entry.event, entry.message))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_primary)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Start);
+
+                lines_col = lines_col.push(
+                    button(row_view)
+                        .width(Length::Fill)
+                        .padding(Padding::from([3, 8]))
+                        .style(theme::log_row_btn(p))
+                        .on_press(Message::CopySingleLog(full_line)),
+                );
+            }
+        }
+
+        let log_card = container(scrollable(lines_col).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(10)
+            .style(theme::card_container(p));
+
+        column![header, toolbar, log_card]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PAGE 5: SETTINGS & TOOLS (Clean Grouped Cards, Single Recover, Danger Zone)
+    // -------------------------------------------------------------------------
+    fn view_settings(&self, p: Palette) -> Element<'_, Message> {
+        let header = text("Settings & Tools").size(20).font(Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        });
+
+        // Card 1: Routing & Network Uplink
+        let routing_card = container(
+            column![
+                text("Routing & Network Uplink").size(14).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                row![
+                    column![
+                        text("Profile").size(12).color(p.text_secondary),
+                        pick_list(
+                            self.available_profiles.clone(),
+                            Some(self.selected_profile.clone()),
+                            Message::ProfileSelected,
+                        )
+                        .width(Length::Fill)
+                        .padding(8)
+                        .style(theme::pick_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        text("Uplink Adapter").size(12).color(p.text_secondary),
+                        pick_list(
+                            self.candidates.clone(),
+                            self.selected_uplink.clone(),
+                            Message::UplinkSelected,
+                        )
+                        .placeholder("Select uplink...")
+                        .width(Length::Fill)
+                        .padding(8)
+                        .style(theme::pick_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(3)),
+                ]
+                .spacing(12),
+                row![
+                    column![
+                        checkbox("Enable TUN System Capture", self.tun_capture)
+                            .on_toggle(Message::TunToggled)
+                            .size(16)
+                            .text_size(13),
+                        text("Captures system traffic via Wintun (requires UAC). Local HTTP/SOCKS5 stays active alongside TUN.")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(text("Rescan").size(12))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::RescanUplinks),
+                    button(text("Elevated Check").size(12))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ElevatedCheck),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .padding(18)
+        .style(theme::card_container(p));
+
+        // Card 2: Local HTTP / SOCKS5 Proxy Listener
+        let mixed_card = container(
+            column![
+                row![
+                    column![
+                        text("Local HTTP / SOCKS5 Proxy").size(14).font(Font {
+                            weight: iced::font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        }),
+                        text("Always active while Forward runs. LAN sharing requires authentication.")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("Local Defaults").size(12))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ResetLocalDefaults),
+                    button(text("Copy Proxy URL").size(12))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::CopyProxyUrl),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("Listen IP").size(12).color(p.text_secondary),
+                        text_input("127.0.0.1", &self.listen_addr)
+                            .on_input(Message::ListenIpChanged)
+                            .padding(8)
+                            .style(theme::input_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        text("Port (0 = auto)").size(12).color(p.text_secondary),
+                        text_input("10808", &self.listen_port)
+                            .on_input(Message::ListenPortChanged)
+                            .padding(8)
+                            .style(theme::input_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(1)),
+                    column![
+                        text("Username").size(12).color(p.text_secondary),
+                        text_input("interconn", &self.proxy_user)
+                            .on_input(Message::ProxyUserChanged)
+                            .padding(8)
+                            .style(theme::input_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(2)),
+                    column![
+                        text("Password").size(12).color(p.text_secondary),
+                        text_input("Blank = keep / auto", &self.proxy_pass)
+                            .secure(true)
+                            .on_input(Message::ProxyPassChanged)
+                            .padding(8)
+                            .style(theme::input_style(p)),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(2)),
+                ]
+                .spacing(10),
+                row![
+                    checkbox("Allow LAN sharing (non-loopback)", self.allow_lan)
+                        .on_toggle(Message::AllowLanToggled)
+                        .size(16)
+                        .text_size(13),
+                    Space::with_width(16),
+                    checkbox("Require proxy authentication", self.auth_required)
+                        .on_toggle(Message::AuthReqToggled)
+                        .size(16)
+                        .text_size(13),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .padding(18)
+        .style(theme::card_container(p));
+
+        // Card 3: Runtime Mode, Credentials & Maintenance Tools
+        let tools_card = container(
+            column![
+                text("Runtime, Credentials & Tools").size(14).font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                }),
+                row![
+                    column![
+                        checkbox("Windows Service Mode (Opt-In)", self.service_mode)
+                            .on_toggle(Message::ToggleServiceMode)
+                            .size(16)
+                            .text_size(13),
+                        text("Portable mode runs from this extracted folder without installing Windows services.")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                ],
+                row![
+                    button(text("Change Credentials").size(12))
+                        .padding(Padding::from([8, 14]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ChangeCredentialsClicked),
+                    button(text("Verify Files").size(12))
+                        .padding(Padding::from([8, 14]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::VerifyFiles),
+                    {
+                        let rec_btn = button(text("Recover Leftover State").size(12))
+                            .padding(Padding::from([8, 14]))
+                            .on_press(Message::RecoverClicked);
+                        if self.recovery_needed {
+                            rec_btn.style(theme::danger_btn(p, false))
+                        } else {
+                            rec_btn.style(theme::secondary_btn(p))
+                        }
+                    },
+                    button(text("Export Diagnostics").size(12))
+                        .padding(Padding::from([8, 14]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ExportDiagnostics),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .width(Length::Fill)
+        .padding(18)
+        .style(theme::card_container(p));
+
+        // Card 4: Isolated Danger Zone
+        let danger_card = container(
+            row![
+                column![
+                    text(if self.service_mode {
+                        "Remove Windows Services & Credentials"
+                    } else {
+                        "Clear Saved Credentials"
+                    })
+                    .size(13)
+                    .color(p.danger)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    }),
+                    text("Stops active runtime and removes stored token credentials for this instance. Preferences remain intact.")
+                        .size(11)
+                        .color(p.text_secondary),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(text(if self.service_mode {
+                    "Remove Services"
+                } else {
+                    "Clear Credentials"
+                }).size(12))
+                .padding(Padding::from([8, 14]))
+                .style(theme::danger_btn(p, false))
+                .on_press(Message::ClearCredentialsClicked),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::danger_card_container(p));
+
+        scrollable(
+            column![header, routing_card, mixed_card, tools_card, danger_card].spacing(14),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn parse_backend_exe() -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--ui" {
+        return PathBuf::from(&args[2]);
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let parent = dir.parent().unwrap_or(dir);
+            let candidate = parent.join("interconn-client.exe");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("interconn-client.exe")
+}
+
+fn main() -> iced::Result {
+    let exe = parse_backend_exe();
+    let window_settings = iced::window::Settings {
+        size: Size::new(1020.0, 680.0),
+        min_size: Some(Size::new(860.0, 580.0)),
+        exit_on_close_request: false,
+        icon: theme::app_icon(),
+        ..Default::default()
+    };
+
+    #[cfg(windows)]
+    let default_font = Font::with_name("Segoe UI");
+    #[cfg(not(windows))]
+    let default_font = Font::DEFAULT;
+
+    iced::application(InterconnApp::title, InterconnApp::update, InterconnApp::view)
+        .subscription(InterconnApp::subscription)
+        .theme(InterconnApp::theme)
+        .window(window_settings)
+        .default_font(default_font)
+        .run_with(move || InterconnApp::boot(exe))
+}

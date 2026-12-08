@@ -111,6 +111,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
         CLIENT,
         "marko-capture.exe",
         "interconn-client-ui.exe",
+        "interconn-iced-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
         "wintun.dll",

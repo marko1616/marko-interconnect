@@ -512,6 +512,79 @@ mod native {
             || Ok(pid),
         )
     }
+    pub fn exchange_portable_wait(
+        nonce: &str,
+        request: &[u8],
+        pid: u32,
+        open_wait_ms: u64,
+        io_wait_ms: u64,
+        is_alive: impl Fn() -> bool,
+    ) -> io::Result<Vec<u8>> {
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::windows::io::FromRawHandle,
+        };
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if request.is_empty() || request.len() > 4096 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name = format!(r"\\.\pipe\InterconnPortable-{nonce}-control");
+        let open_deadline = Instant::now() + Duration::from_millis(open_wait_ms);
+        let handle = loop {
+            if !is_alive() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Portable broker exited before opening control pipe",
+                ));
+            }
+            let handle = unsafe {
+                CreateFileW(
+                    wide(&name).as_ptr(),
+                    OPERATOR_PIPE_ACCESS,
+                    0,
+                    null_mut(),
+                    3,
+                    0x0011_0000,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID {
+                break handle;
+            }
+            let error = io::Error::last_os_error();
+            let raw = error.raw_os_error();
+            if matches!(raw, Some(2 | 231)) && Instant::now() < open_deadline {
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            return Err(error);
+        };
+        let mut file = unsafe { File::from_raw_handle(handle) };
+        let mut server_pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        super::with_verified_peer(server_pid, || Ok(pid), || {
+            if file.write(request)? != request.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            let deadline = Instant::now() + Duration::from_millis(io_wait_ms);
+            wait_bytes(handle, 4, deadline)?;
+            let mut length = [0; 4];
+            file.read_exact(&mut length)?;
+            let length = u32::from_le_bytes(length) as usize;
+            if length == 0 || length > 65536 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            wait_bytes(handle, length as u32, deadline)?;
+            let mut reply = vec![0; length];
+            file.read_exact(&mut reply)?;
+            Ok(reply)
+        })
+    }
     #[repr(C)]
     struct FileTime {
         low: u32,
@@ -805,6 +878,82 @@ mod native {
     extern "system" {
         fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
         fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
+        fn GetProcessId(h: Handle) -> u32;
+    }
+    pub struct ElevatedChild {
+        handle: Handle,
+        pid: u32,
+        create_time: u64,
+    }
+    unsafe impl Send for ElevatedChild {}
+    unsafe impl Sync for ElevatedChild {}
+    impl ElevatedChild {
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+        pub fn create_time(&self) -> u64 {
+            self.create_time
+        }
+        pub fn alive(&self) -> bool {
+            unsafe { WaitForSingleObject(self.handle, 0) == 258 }
+        }
+        pub fn exit_code(&self) -> Option<u32> {
+            if self.alive() {
+                return None;
+            }
+            let mut code = 1;
+            if unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0 {
+                Some(code)
+            } else {
+                None
+            }
+        }
+        pub fn wait_timeout(&self, ms: u32) -> bool {
+            unsafe { WaitForSingleObject(self.handle, ms) == 0 }
+        }
+    }
+    impl Drop for ElevatedChild {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+    pub fn spawn_elevated(exe: &std::path::Path, parameters: &str) -> io::Result<ElevatedChild> {
+        let file = wide(&exe.to_string_lossy());
+        let verb = wide("runas");
+        let args = wide(parameters);
+        let mut i = ShellExecuteInfo {
+            size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            mask: 0x40,
+            window: null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: args.as_ptr(),
+            directory: std::ptr::null(),
+            show: 0,
+            instance: null_mut(),
+            idlist: null_mut(),
+            class: std::ptr::null(),
+            key: null_mut(),
+            hotkey: 0,
+            icon: null_mut(),
+            process: null_mut(),
+        };
+        if unsafe { ShellExecuteExW(&mut i) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if i.process.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "ShellExecuteExW returned no process handle",
+            ));
+        }
+        let pid = unsafe { GetProcessId(i.process) };
+        let create_time = query_handle_identity(i.process).map(|(ct, _)| ct).unwrap_or(0);
+        Ok(ElevatedChild {
+            handle: i.process,
+            pid,
+            create_time,
+        })
     }
     pub fn elevate(exe: &std::path::Path, parameters: &str) -> io::Result<u32> {
         let file = wide(&exe.to_string_lossy());
@@ -862,9 +1011,9 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     create_private_file, dialog, elevate, exchange, exchange_manager, exchange_portable,
-    exchange_wg, inspect_process, installation_active, service_error, system_directory,
-    takeover_active, terminate_verified_process, InstallationGuard, Pipe, ProcessWatch,
-    TakeoverGuard,
+    exchange_portable_wait, exchange_wg, inspect_process, installation_active, service_error,
+    spawn_elevated, system_directory, takeover_active, terminate_verified_process, ElevatedChild,
+    InstallationGuard, Pipe, ProcessWatch, TakeoverGuard,
 };
 
 // Allow only explicit local/domain user-shaped SIDs. No SDDL metacharacters,
