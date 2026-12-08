@@ -943,14 +943,8 @@ pub(super) fn supervise_bound_with_options(
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut saturated = false;
-    let mut last_topology = Instant::now();
+    let _monitor = binding.map(|b| b.observe_debug("Forward"));
     while !stop.load(Ordering::Relaxed) {
-        if last_topology.elapsed() > Duration::from_secs(3) {
-            if let Some(b) = &binding {
-                b.check(&state.0.inspect(|p| p.private_prefixes()).map_err(error)?)?;
-            }
-            last_topology = Instant::now();
-        }
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
         }

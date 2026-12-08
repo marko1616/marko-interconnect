@@ -227,7 +227,7 @@ sealed class MainForm:Form {
   }
   Complete(w,Json.Get(reply,"value"));
  }catch(Exception e){string kind=job==null?"unknown":job.Kind;if(job!=null)End(job);TaskError(kind,"Background monitor error: "+e.Message);}}
- void Complete(Worker w,object v){detail.ForeColor=Color.FromArgb(45,55,70);detail.Text=(v is string&&(string)v!="")?(string)v:"Operation completed.";
+ void Complete(Worker w,object v){if(w.Kind!="status"&&w.Kind!="nodes"){detail.ForeColor=Color.FromArgb(45,55,70);detail.Text=(v is string&&(string)v!="")?(string)v:"Operation completed.";}
   switch(w.Kind){
    case "preflight":{
     preflight=v;installed=Json.Yes(v,"installed");lastRecovery=Json.Get(v,"recovery");
@@ -357,6 +357,7 @@ sealed class MainForm:Form {
   wg.Visible=Json.Yes(v,"wg_configured");wgRunning=Json.Text(v,"wg")=="Running";wg.Text=wgRunning?"Stop WG (Stops Forward)":"Start WG";
   enable.Text="Start Forward";CredentialsVisible(false);
   tunEvents=Json.Text(v,"tun_events")??"";string display=Json.Text(v,"path_probe");
+  string observation=Json.Text(v,"debug_uplink");if((string)logLevel.SelectedItem=="Debug"&&!String.IsNullOrEmpty(observation))display+="\r\n"+observation;
   if(tunEvents.Length>0 && (string)logLevel.SelectedItem!="Off")display+="\r\n"+tunEvents.Replace("\n","\r\n");
   if(!String.IsNullOrEmpty(display)&&detail.Text!=display){detail.Text=display;detail.SelectionStart=detail.TextLength;detail.ScrollToCaret();}
   if(Json.Text(v,"forward")=="Stopped"&&!String.IsNullOrEmpty(Json.Text(v,"forward_error")))detail.Text=Json.Text(v,"forward_error");

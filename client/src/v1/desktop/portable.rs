@@ -858,6 +858,7 @@ impl Broker {
                     "tun_running": tun_running,
                     "capture_adapter": capture_adapter,
                     "portable": true,
+                    "debug_uplink": crate::v1::diagnostics::uplink_debug_snapshot(),
                     "tun_events": format!("Forward counters (broker lifetime): {}\n{}", crate::v1::diagnostics::forward_summary(), crate::v1::diagnostics::snapshot().lines()
                         .filter(|line| line.starts_with("capture: tun_event ")).collect::<Vec<_>>().join("\n")),
                     "path_probe": crate::v1::diagnostics::path_snapshot(),

@@ -130,3 +130,16 @@ pub(super) fn forward_summary() -> String {
     let names = ["tcp_capacity_episodes","fakeip_lookup_miss","route_plan_errors","policy_rejections","outbound_connect_errors","handler_errors_total","worker_spawn_errors"];
     names.iter().zip(EVENTS.iter()).map(|(k,n)|format!("{k}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
 }
+
+fn uplink_notes() -> &'static Mutex<std::collections::BTreeMap<&'static str,String>> {
+    static NOTES: OnceLock<Mutex<std::collections::BTreeMap<&'static str,String>>> = OnceLock::new();
+    NOTES.get_or_init(Default::default)
+}
+pub(super) fn uplink_debug(role:&'static str,result:&str,ms:u128){
+    if let Ok(mut notes)=uplink_notes().lock(){
+        notes.insert(role,format!("Debug: {role} uplink check: {result} ({ms} ms); no runtime changes."));
+    }
+}
+pub(super) fn uplink_debug_snapshot()->String{
+    uplink_notes().lock().map(|notes|notes.values().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}

@@ -323,14 +323,8 @@ pub(super) fn wg_process_owned_with_pid(
         Vec::new()
     };
     ready()?;
-    let mut last_check = Instant::now();
+    let _monitor = binding.map(|b| b.observe_debug("WG"));
     while !stop.load(Ordering::Relaxed) {
-        if last_check.elapsed() > Duration::from_secs(3) {
-            if let Some(b) = &binding {
-                b.check_local()?;
-            }
-            last_check = Instant::now();
-        }
         if let Some(pipe) = &mut status_pipe {
             pipe.poll(|r| {
                 if r == b"status" {
