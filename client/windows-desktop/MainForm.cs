@@ -7,17 +7,20 @@ using System.Windows.Forms;
 namespace MarkoDesktop {
 sealed class MainForm:Form {
  readonly string exe;Worker job;PortableSession session,probeSession;bool serviceMode,wgConfigured,closing,closeReady,transitioning,forwardRunning,resumeAfterConfigure;string draftProfile="";CheckBox services,adopt,tunCheck,allowLan,authReq;object preflight,nodes,lastRecovery;bool installed,connected,suppress,dirty,wgRunning,pollPaused;
- string tunEvents=""; ComboBox logLevel; string lastApiReadFailure; string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
+ readonly PortableLog journal; long lastLogSeq; int logPid; string tunEvents=""; ComboBox logLevel; string lastApiReadFailure; string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
  Label title,network,summary,baseLabel,tokenLabel,tunHint,mixedLabel;TextBox api,token,listenAddr,listenPort,proxyUser,proxyPass,detail;ComboBox profile,uplink,group,member;
  Button next,rescan,bridge,recoverTop,enable,forward,wg,allStop,apply,retry,settings,upgrade,remove,cancel,recover,copy,export;
  readonly List<Control> mutating=new List<Control>();
  public MainForm(string backend){exe=backend;Text="interconn-client";ClientSize=new Size(960,860);MinimumSize=new Size(976,899);StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",9.5f);BackColor=Color.FromArgb(245,247,250);AutoScaleMode=AutoScaleMode.Dpi;
   title=L("interconn-client / Portable",24,14,500,34);title.Font=new Font(Font.FontFamily,16,FontStyle.Bold);
-  title.Width=300; L("TUN log:",324,20,68,24);logLevel=C(392,17,134);
-  logLevel.Items.AddRange(new object[]{"Off","Errors","Debug"});logLevel.SelectedItem="Errors";
+  journal=new PortableLog(Path.Combine(Path.GetDirectoryName(exe),"data","logs"));
+  title.Width=300; L("Log level:",324,20,68,24);logLevel=C(392,17,134);
+  logLevel.Items.AddRange(new object[]{"Off","Fatal","Error","Warn","Info","Debug","Trace"});logLevel.SelectedItem="Info";
   string levelFile=Path.Combine(Path.GetDirectoryName(exe),"data","tun-log-level.txt");
-  try{if(File.Exists(levelFile)){string level=File.ReadAllText(levelFile).Trim();if(logLevel.Items.Contains(level))logLevel.SelectedItem=level;}}catch(IOException){}
-  logLevel.SelectionChangeCommitted+=(s,e)=>{try{Directory.CreateDirectory(Path.GetDirectoryName(levelFile));File.WriteAllText(levelFile,(string)logLevel.SelectedItem,new System.Text.UTF8Encoding(false));}catch(Exception ex){Error("Cannot save TUN log level: "+ex.Message);}};
+  try{if(File.Exists(levelFile)){string level=File.ReadAllText(levelFile).Trim();if(level=="Errors")level="Error";if(logLevel.Items.Contains(level))logLevel.SelectedItem=level;}}catch(IOException){}
+  journal.Threshold=(string)logLevel.SelectedItem;journal.Write("INFO","gui","app.start","Portable UI started",DateTime.UtcNow);
+  FormClosed+=(s,e)=>{journal.Write("INFO","gui","app.stop","Portable UI closed",DateTime.UtcNow);journal.Close();};
+  logLevel.SelectionChangeCommitted+=(s,e)=>{try{journal.Threshold=(string)logLevel.SelectedItem;Directory.CreateDirectory(Path.GetDirectoryName(levelFile));File.WriteAllText(levelFile,(string)logLevel.SelectedItem,new System.Text.UTF8Encoding(false));}catch(Exception ex){Error("Cannot save TUN log level: "+ex.Message);}};
   recoverTop=B("Recover",540,14,120,StartRecover);bridge=B("Elevated Check",670,14,135,()=>Begin("preflight_admin",Json.Map(),"preflight"));rescan=B("Rescan",815,14,120,()=>Begin("preflight",Json.Map(),"preflight"));
   network=L("Scanning local adapters and default routes...",24,52,912,38);
   baseLabel=L("Connection string (interconn://...) or HTTPS API base URL",24,94,540,22);api=I(24,118,912);
@@ -118,6 +121,7 @@ sealed class MainForm:Form {
  }
  void Error(string s){pollPaused=true;detail.ForeColor=Color.Firebrick;detail.Text="Failed: "+s;}
  void TaskError(string kind,string s){
+  journal.Write("ERROR","gui","operation.failed",kind,DateTime.UtcNow);
   resumeAfterConfigure=false;
   if(kind=="preflight"){preflight=null;next.Enabled=false;bridge.Enabled=true;network.Text="Preflight failed; click 'Rescan' or 'Recover'.";}
   Error(kind=="install"?"Start interconn-client: "+s:s);
@@ -357,8 +361,20 @@ sealed class MainForm:Form {
   wg.Visible=Json.Yes(v,"wg_configured");wgRunning=Json.Text(v,"wg")=="Running";wg.Text=wgRunning?"Stop WG (Stops Forward)":"Start WG";
   enable.Text="Start Forward";CredentialsVisible(false);
   tunEvents=Json.Text(v,"tun_events")??"";string display=Json.Text(v,"path_probe");
-  string observation=Json.Text(v,"debug_uplink");if((string)logLevel.SelectedItem=="Debug"&&!String.IsNullOrEmpty(observation))display+="\r\n"+observation;
-  if(tunEvents.Length>0 && (string)logLevel.SelectedItem!="Off")display+="\r\n"+tunEvents.Replace("\n","\r\n");
+  int pid=Json.Num(v,"log_pid");if(pid!=logPid){lastLogSeq=0;logPid=pid;}
+  var recent=new List<string>();
+  foreach(var item in Json.Arr(Json.Get(v,"log_events"))){
+   long seq=Convert.ToInt64(Json.Get(item,"seq"));
+   string level=Json.Text(item,"level"),comp=Json.Text(item,"component"),name=Json.Text(item,"event"),msg=Json.Text(item,"message");
+   DateTime stamp=DateTimeOffset.FromUnixTimeMilliseconds(Convert.ToInt64(Json.Get(item,"ms"))).UtcDateTime;
+   if(seq>lastLogSeq){
+    if(seq>lastLogSeq+1)journal.Write("WARN","logging","buffer.gap",(seq-lastLogSeq-1)+" events no longer retained",stamp);
+    journal.Write(level,comp,name,msg,stamp);lastLogSeq=seq;
+   }
+   if(journal.Enabled(level))recent.Add(stamp.ToString("HH:mm:ss.fff")+"Z "+level+" "+comp+" "+name+" "+msg);
+  }
+  tunEvents+="\r\n"+String.Join("\r\n",recent);
+  if((string)logLevel.SelectedItem!="Off")display+="\r\n"+tunEvents;
   if(!String.IsNullOrEmpty(display)&&detail.Text!=display){detail.Text=display;detail.SelectionStart=detail.TextLength;detail.ScrollToCaret();}
   if(Json.Text(v,"forward")=="Stopped"&&!String.IsNullOrEmpty(Json.Text(v,"forward_error")))detail.Text=Json.Text(v,"forward_error");
  }

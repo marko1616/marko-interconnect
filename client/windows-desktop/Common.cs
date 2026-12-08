@@ -32,6 +32,7 @@ static class Program {
    if(args.Length==2&&args[0]=="--ui"){
     var backend=Path.GetFullPath(args[1]);
     if(!String.Equals(Path.GetFileName(backend),"interconn-client.exe",StringComparison.OrdinalIgnoreCase)||!File.Exists(backend))throw new InvalidOperationException("GUI startup / companion interconn-client.exe not found");
+    EmbeddedLog.Load();
     System.Windows.Forms.Application.EnableVisualStyles();System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
     System.Windows.Forms.Application.Run(new MainForm(backend));return 0;
    }

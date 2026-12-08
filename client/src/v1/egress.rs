@@ -206,19 +206,15 @@ impl Binding {
     }
     // Dropping the sender ends this diagnostic timer. Never wait for a helper on a traffic thread.
     #[cfg(any(windows,test))]
-    pub(super) fn observe_debug(self, role: &'static str) -> std::sync::mpsc::Sender<()> {
-        use std::{io::Read, sync::mpsc, time::{Duration,Instant}};
+    pub(super) fn observe_uplink(self, role: &'static str) -> std::sync::mpsc::Sender<()> {
+        use std::{sync::mpsc, time::{Duration,Instant}};
         let (tx,rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("uplink-diagnostic".into()).spawn(move || {
-            let Some(root) = self.helper.parent().and_then(|p|p.parent()) else {return};
-            let level = root.join("data/tun-log-level.txt");
-            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(60)) {
-                let mut value = String::new();
-                if std::fs::File::open(&level).and_then(|f|f.take(16).read_to_string(&mut value)).is_err() || value.trim() != "Debug" {continue;}
+            while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(300)) {
                 let start = Instant::now();
                 let result=self.check_local();
                 if matches!(rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)){return;}
-                super::diagnostics::uplink_debug(role, result.err().unwrap_or("unchanged"),start.elapsed().as_millis());
+                super::diagnostics::event(if result.is_ok() {"DEBUG"} else {"ERROR"},role,"uplink.check",format!("{}; elapsed_ms={}",result.err().unwrap_or("unchanged"),start.elapsed().as_millis()));
             }
         });
         tx

@@ -91,6 +91,7 @@ def build_windows_release(root, source_revision=None):
             raise Invalid('service changed while embedding GUI manifest')
         shutil.copy2(binaries / GUI, stage / GUI)
         (stage / 'bin/MANIFEST.json').write_text(manifest_json + '\n')
+        shutil.copy2(root / 'docs/licenses/NLog.txt', stage / 'licenses/NLog.txt')
         shutil.copy2(root / 'docs/windows-desktop.md', stage / 'START-HERE.md')
         revision = source_revision or subprocess.run(['git','rev-parse','HEAD'],cwd=root,capture_output=True,text=True,check=False).stdout.strip()
         if source_revision and (len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision)):

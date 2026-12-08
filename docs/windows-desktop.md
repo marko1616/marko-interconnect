@@ -52,3 +52,13 @@ While running, the unprivileged GUI records this folder's owned broker/child PID
 ## Verification Scope
 Host-side automated suites verify shared Rust/Go/C# models, crash/recovery ownership planning, mixed listener auth/LAN rules, legacy `data/` compatibility, pipe policy/lifecycle, and Windows AMD64 PE cross-linking.
 Real Windows runtime behaviors (WinForms UI, NPFS/UAC/MIC, WMI adapter stack, DPAPI, Wintun/route teardown, and Authenticode signing) are not executed in the Linux build container.
+
+Portable diagnostics: Forward and WireGuard independently check the bound uplink on
+background threads every five minutes at every log threshold, including Off.
+After startup a diagnostic result cannot stop or reroute traffic. Success is DEBUG,
+failure ERROR. Info is the default; TRACE includes per-flow capture events.
+The WinForms UI uses NLog 6.2.2 to write UTC JSON Lines under data/logs. The file
+target rolls daily or at 4 MiB, retaining five archives. A bounded broker window
+is consumed on status polls; a sequence gap emits WARN rather than duplicating
+the previous snapshot. Files are diagnostic records, not a lossless packet audit.
+Debug/Trace can include destination addresses. Never share logs without review.

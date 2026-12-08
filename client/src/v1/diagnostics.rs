@@ -64,6 +64,12 @@ pub(super) fn capture(input: impl Read + Send + 'static, keys: Vec<String>, stag
                 continue;
             }
             let s = redact(String::from_utf8_lossy(&b).to_string(), &keys);
+            if stage=="capture" && s.starts_with("tun_event ") {
+                let name=s.split_ascii_whitespace().find_map(|t|t.strip_prefix("event=")).unwrap_or("unknown");
+                let level=match name {"tcp_intercept"|"copy_finished"=>"TRACE","socks_connected"=>"DEBUG",_=>"ERROR"};
+                event(level,"capture",name,s.trim().to_owned());
+                continue;
+            }
             if let Ok(mut log) = buffer().lock() {
                 log.push_str(stage);
                 log.push_str(": ");
@@ -124,6 +130,7 @@ pub(super) fn path_snapshot() -> String {
 pub(super) enum ForwardEvent { Capacity, MissingFakeIp, Plan, Rejected, Connect, Handshake, Spawn }
 static EVENTS: [std::sync::atomic::AtomicU64; 7] = [const {std::sync::atomic::AtomicU64::new(0)}; 7];
 pub(super) fn forward_event(event: ForwardEvent) {
+    if matches!(event,ForwardEvent::Capacity){self::event("WARN","forward","tcp.capacity","Connection limit reached; new connections remain queued".into());}
     EVENTS[event as usize].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
 }
 pub(super) fn forward_summary() -> String {
@@ -131,15 +138,19 @@ pub(super) fn forward_summary() -> String {
     names.iter().zip(EVENTS.iter()).map(|(k,n)|format!("{k}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
 }
 
-fn uplink_notes() -> &'static Mutex<std::collections::BTreeMap<&'static str,String>> {
-    static NOTES: OnceLock<Mutex<std::collections::BTreeMap<&'static str,String>>> = OnceLock::new();
-    NOTES.get_or_init(Default::default)
+
+// Sanitized portable status transport only. NLog in the unprivileged UI owns disk I/O.
+type Journal = (u64,std::collections::VecDeque<serde_json::Value>);
+fn journal() -> &'static Mutex<Journal> {
+    static J: OnceLock<Mutex<Journal>> = OnceLock::new();
+    J.get_or_init(Default::default)
 }
-pub(super) fn uplink_debug(role:&'static str,result:&str,ms:u128){
-    if let Ok(mut notes)=uplink_notes().lock(){
-        notes.insert(role,format!("Debug: {role} uplink check: {result} ({ms} ms); no runtime changes."));
+pub(super) fn event(level:&str,component:&str,name:&str,message:String){
+    if let Ok(mut j)=journal().lock(){
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        j.0+=1;let seq=j.0;
+        if j.1.len()==96 {j.1.pop_front();}
+        j.1.push_back(serde_json::json!({"seq":seq,"ms":now,"level":level,"component":component,"event":name,"message":message.chars().take(256).collect::<String>()}));
     }
 }
-pub(super) fn uplink_debug_snapshot()->String{
-    uplink_notes().lock().map(|notes|notes.values().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default()
-}
+pub(super) fn events()->Vec<serde_json::Value>{journal().lock().map(|j|j.1.iter().cloned().collect()).unwrap_or_default()}

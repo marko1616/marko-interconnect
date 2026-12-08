@@ -323,7 +323,7 @@ pub(super) fn wg_process_owned_with_pid(
         Vec::new()
     };
     ready()?;
-    let _monitor = binding.map(|b| b.observe_debug("WG"));
+    let _monitor = binding.map(|b| b.observe_uplink("WG"));
     while !stop.load(Ordering::Relaxed) {
         if let Some(pipe) = &mut status_pipe {
             pipe.poll(|r| {

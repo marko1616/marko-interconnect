@@ -943,7 +943,7 @@ pub(super) fn supervise_bound_with_options(
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut saturated = false;
-    let _monitor = binding.map(|b| b.observe_debug("Forward"));
+    let _monitor = binding.map(|b| b.observe_uplink("Forward"));
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
