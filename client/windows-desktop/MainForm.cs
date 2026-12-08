@@ -7,7 +7,7 @@ using System.Windows.Forms;
 namespace MarkoDesktop {
 sealed class MainForm:Form {
  readonly string exe;Worker job;PortableSession session,probeSession;bool serviceMode,wgConfigured,closing,closeReady,transitioning,forwardRunning,resumeAfterConfigure;string draftProfile="";CheckBox services,adopt,tunCheck,allowLan,authReq;object preflight,nodes,lastRecovery;bool installed,connected,suppress,dirty,wgRunning,pollPaused;
- string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
+ string lastApiReadFailure; string lastAction,lastKind;object lastPayload;DateTime lastPoll=DateTime.UtcNow;readonly Timer timer=new Timer{Interval=150};
  Label title,network,summary,baseLabel,tokenLabel,tunHint,mixedLabel;TextBox api,token,listenAddr,listenPort,proxyUser,proxyPass,detail;ComboBox profile,uplink,group,member;
  Button next,rescan,bridge,recoverTop,enable,forward,wg,allStop,apply,retry,settings,upgrade,remove,cancel,recover,copy,export;
  readonly List<Control> mutating=new List<Control>();
@@ -109,11 +109,12 @@ sealed class MainForm:Form {
   recoverTop.BackColor=recover.BackColor=bg;
   recoverTop.ForeColor=recover.ForeColor=fg;
  }
- void Error(string s){pollPaused=true;detail.ForeColor=Color.Firebrick;detail.Text="Failed: "+s+"\r\nNext step: Review the details above, then click 'Retry' or 'Recover'.";}
+ void Error(string s){pollPaused=true;detail.ForeColor=Color.Firebrick;detail.Text="Failed: "+s;}
  void TaskError(string kind,string s){
   resumeAfterConfigure=false;
   if(kind=="preflight"){preflight=null;next.Enabled=false;bridge.Enabled=true;network.Text="Preflight failed; click 'Rescan' or 'Recover'.";}
-  Error(s);
+  Error(kind=="install"?"Start interconn-client: "+s:s);
+  if(kind=="install" && s.StartsWith("API response",StringComparison.Ordinal) && s.Contains(", HTTP 200, ")){lastApiReadFailure=s;detail.Text+="\r\nClick Retry to repeat Start with the same settings.";}
  }
  void CredentialsVisible(bool visible){foreach(var c in new Control[]{api,token,baseLabel,tokenLabel,next})c.Visible=visible;adopt.Visible=visible&&serviceMode;}
  object MixedConfig(){
@@ -212,7 +213,7 @@ sealed class MainForm:Form {
   SaveRuntimeState(Json.Get(reply,"instance_state"));
   if(!Json.Yes(reply,"ok")){
    string errText=Json.Text(reply,"error");
-   if(errText.IndexOf("response",StringComparison.OrdinalIgnoreCase)>=0||errText.IndexOf("Recover",StringComparison.OrdinalIgnoreCase)>=0)HighlightRecover(true);
+   if(errText.IndexOf("Recover",StringComparison.OrdinalIgnoreCase)>=0)HighlightRecover(true);
    TaskError(w.Kind,errText);
    return;
   }
@@ -415,7 +416,7 @@ sealed class MainForm:Form {
  void Export(){
   string dir=Path.Combine(Path.GetDirectoryName(exe),"data","diagnostics");Directory.CreateDirectory(dir);
   string path=Path.Combine(dir,"interconn-client-"+DateTime.UtcNow.ToString("yyyyMMdd-HHmmss")+".json");
-  File.WriteAllText(path,Json.Codec.Serialize(Json.Map("topology",Json.Get(preflight,"topology"),"recovery",lastRecovery,"no_kill_switch",true)),new System.Text.UTF8Encoding(false));
+  File.WriteAllText(path,Json.Codec.Serialize(Json.Map("topology",Json.Get(preflight,"topology"),"recovery",lastRecovery,"last_start_api_read_failure",lastApiReadFailure,"no_kill_switch",true)),new System.Text.UTF8Encoding(false));
   detail.Text="Exported topology and recovery diagnostics (credentials and proxy passwords excluded): "+path;
  }
 }

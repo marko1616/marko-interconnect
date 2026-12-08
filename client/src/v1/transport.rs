@@ -11,6 +11,30 @@ pub const PROFILES: [&str; 6] = [
     "whitelist-proxyonly",
 ];
 
+#[derive(Debug)]
+enum FetchError {
+    Static(&'static str),
+    Body(&'static str, String),
+}
+impl From<&'static str> for FetchError {
+    fn from(s: &'static str) -> Self {
+        Self::Static(s)
+    }
+}
+impl FetchError {
+    fn brief(self) -> &'static str {
+        match self {
+            Self::Static(s) | Self::Body(s, _) => s,
+        }
+    }
+    fn detail(self) -> String {
+        match self {
+            Self::Static(s) => s.into(),
+            Self::Body(_, s) => s,
+        }
+    }
+}
+
 pub struct Source {
     base: Url,
     key: String,
@@ -55,8 +79,9 @@ impl Source {
                 .build(),
         })
     }
-    fn get(&self, suffix: &str) -> Result<Vec<u8>, &'static str> {
+    fn get(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
         const LIMIT: u64 = 32 * 1024 * 1024;
+        let start = std::time::Instant::now();
         let url = self.base.join(suffix).map_err(|_| "invalid endpoint")?;
         let response = self
             .http
@@ -68,28 +93,45 @@ impl Source {
                 _ => "API request failed",
             })?;
         if response.status() != 200 {
-            return Err("unexpected API status");
+            return Err("unexpected API status".into());
         }
         let mut body = Vec::new();
         response
             .into_reader()
             .take(LIMIT + 1)
             .read_to_end(&mut body)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::TimedOut => "API response read timed out",
-                std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::BrokenPipe => "API response connection interrupted before EOF",
-                _ => "API response read failed",
+            .map_err(|e| {
+                let reason = match e.kind() {
+                    std::io::ErrorKind::TimedOut => "API response read timed out",
+                    std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe => {
+                        "API response connection interrupted before EOF"
+                    }
+                    _ => "API response read failed",
+                };
+                FetchError::Body(
+                    reason,
+                    format!(
+                        "{reason}: GET {suffix}, HTTP 200, {} bytes received, {} ms elapsed",
+                        body.len(),
+                        start.elapsed().as_millis()
+                    ),
+                )
             })?;
         if body.len() as u64 > LIMIT {
-            return Err("response too large");
+            return Err("response too large".into());
         }
         Ok(body)
     }
     pub fn catalog(&self) -> Result<Catalog, &'static str> {
-        Catalog::parse(&self.get("profiles")?)
+        Catalog::parse(&self.get("profiles").map_err(FetchError::brief)?)
+    }
+    pub fn catalog_detail(&self) -> Result<Catalog, String> {
+        Ok(Catalog::parse(
+            &self.get("profiles").map_err(FetchError::detail)?,
+        )?)
     }
 }
 impl Catalog {
@@ -115,19 +157,25 @@ impl Source {
         self.pair(device, profile)
     }
     pub fn pair(&self, device: &str, profile: &str) -> Result<Pair, &'static str> {
+        self.fetch_pair(device, profile).map_err(FetchError::brief)
+    }
+    pub fn pair_detail(&self, device: &str, profile: &str) -> Result<Pair, String> {
+        self.fetch_pair(device, profile).map_err(FetchError::detail)
+    }
+    fn fetch_pair(&self, device: &str, profile: &str) -> Result<Pair, FetchError> {
         if !PROFILES.contains(&profile) {
-            return Err("unknown profile");
+            return Err("unknown profile".into());
         }
         let fetch = || {
-            Pair::parse(
+            Ok(Pair::parse(
                 &self.get(&format!("profiles/policy/{profile}"))?,
                 &self.get(&format!("profiles/sing-box/{profile}"))?,
                 device,
                 profile,
-            )
+            )?)
         };
         match fetch() {
-            Err("policy/dial node mismatch") => {
+            Err(FetchError::Static("policy/dial node mismatch")) => {
                 std::thread::sleep(Duration::from_millis(350));
                 fetch()
             }
@@ -135,7 +183,18 @@ impl Source {
         }
     }
     pub fn wireguard(&self) -> Result<WireGuard, &'static str> {
-        WireGuard::parse(&self.get("profiles/sing-box/wireguard")?)
+        WireGuard::parse(
+            &self
+                .get("profiles/sing-box/wireguard")
+                .map_err(FetchError::brief)?,
+        )
+    }
+    pub fn wireguard_detail(&self) -> Result<WireGuard, String> {
+        Ok(WireGuard::parse(
+            &self
+                .get("profiles/sing-box/wireguard")
+                .map_err(FetchError::detail)?,
+        )?)
     }
 }
 #[derive(serde::Deserialize)]

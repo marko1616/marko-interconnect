@@ -742,18 +742,18 @@ impl Broker {
             p["token"].as_str().unwrap_or(""),
         )?;
         let s = c.source().map_err(error)?;
-        let dir = s.catalog().map_err(error)?;
+        let dir = s.catalog_detail()?;
         let raw_pref: Preferences =
             serde_json::from_value(p["preferences"].clone()).map_err(error)?;
         let pref = raw_pref.normalized("interconn").map_err(error)?;
         let (guid, families) = Self::selected_uplink(&pref)?;
+        dir.require_ready(&dir.device_id, &pref.profile)?;
         let pair = s
-            .ready_pair(&dir.device_id, &pref.profile)
-            .map_err(error)?
+            .pair_detail(&dir.device_id, &pref.profile)?
             .with_egress_families(&pref.uplink, families)
             .map_err(error)?;
         crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
-        let wg_cfg = s.wireguard().map_err(error)?;
+        let wg_cfg = s.wireguard_detail()?;
         if let WireGuard::Configured(ref w) = wg_cfg {
             crate::v1::egress::check_wg_families(w.config(), &pref.uplink, families)?;
         }
