@@ -657,13 +657,16 @@ pub fn valid_operator_sid(sid: &str) -> bool {
         && parts.iter().all(|p| {
             !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok()
         })
-        && parts[3].parse::<u32>().is_ok_and(|rid| rid >= 1000)
+        && parts[3]
+            .parse::<u32>()
+            .is_ok_and(|rid| rid == 500 || rid >= 1000)
 }
 
 #[cfg(test)]
 #[test]
 fn operator_sid_is_not_an_sddl_fragment() {
     assert!(valid_operator_sid("S-1-5-21-10-20-30-1001"));
+    assert!(valid_operator_sid("S-1-5-21-10-20-30-500")); // Built-in Administrator is a user, not a broad group.
     for bad in [
         "WD",
         "AU",
