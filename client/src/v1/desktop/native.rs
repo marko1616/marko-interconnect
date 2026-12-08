@@ -630,8 +630,9 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         serde_json::to_writer(std::io::stdout(), &reply).map_err(error)?;
         return Ok(());
     }
-    let exe = std::env::current_exe().map_err(error)?;
-    let sys = marko_windows_selector_pipe::system_directory().map_err(error)?;
+    let exe = std::env::current_exe().map_err(|e| format!("GUI 啟動／定位自身程式：{e}"))?;
+    let sys = marko_windows_selector_pipe::system_directory()
+        .map_err(|e| format!("GUI 啟動／取得 Windows 系統目錄：{e}"))?;
     let mut child = Command::new(sys.join("WindowsPowerShell/v1.0/powershell.exe"))
         .args([
             "-NoLogo",
@@ -644,9 +645,15 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         .env("MARKO_GUI_EXE", exe)
         .creation_flags(0x08000000)
         .spawn()
-        .map_err(error)?;
-    if !child.wait().map_err(error)?.success() {
-        return Err("GUI could not initialize".into());
+        .map_err(|e| format!("GUI 啟動／建立系統 PowerShell UI 程序失敗：{e}。尚未進入網路預檢；原因可能是系統權限或安全防護攔截，不能單憑錯誤碼判定。請保留原防護設定。"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("GUI 啟動／等待 UI 程序結果：{e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "GUI 啟動／UI 程序未正常結束（exit={:?}）；不代表 HTTPS 或拓撲失敗。請保留原防護設定。",
+            status.code()
+        ));
     }
     Ok(())
 }
