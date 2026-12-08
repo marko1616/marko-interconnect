@@ -44,3 +44,6 @@ pub mod desktop;
 
 #[cfg(any(windows, test))]
 mod diagnostics;
+
+#[cfg(any(windows, test))]
+mod path_probe;

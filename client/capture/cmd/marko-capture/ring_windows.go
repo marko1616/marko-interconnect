@@ -134,7 +134,12 @@ func probe(name string) ([]byte, error) {
 			return json.Marshal(uplink{c.Name, c.Index, c.Guid, c.IPv4, c.IPv6})
 		}
 	}
-	return nil, fmt.Errorf("UPLINK_NO_ROUTE: verified physical or external-switch host uplink unavailable: %s", name)
+	for _, rejected := range r.Rejected {
+		if rejected.Name == name {
+			return nil, fmt.Errorf("UPLINK_UNAVAILABLE: %s: %s", name, rejected.Reason)
+		}
+	}
+	return nil, fmt.Errorf("UPLINK_NO_ROUTE: selected L3 uplink unavailable: %s", name)
 }
 
 func confirmSocket(family int, index uint32) error {

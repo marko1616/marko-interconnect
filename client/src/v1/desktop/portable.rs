@@ -151,7 +151,7 @@ fn spawn(
         Ok(Ok(())) => Ok(owned),
         Ok(Err(e)) => {
             let _ = owned.stop();
-            Err(e)
+            Err(format!("{e}\n{}", crate::v1::diagnostics::path_snapshot()))
         }
         Err(_) => {
             let _ = owned.stop();
@@ -233,6 +233,12 @@ impl Broker {
         };
         let mut config = c.config().clone();
         let b = self.bound()?;
+        let pair = source
+            .ready_pair(&i.device, &i.preferences.profile)
+            .map_err(error)?
+            .with_egress(b.name())
+            .map_err(error)?;
+        crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
         crate::v1::egress::bind_config(&mut config, b.name()).map_err(error)?;
         let t = topology(&payload("marko-capture.exe")?)?;
         for ep in config["endpoints"]
@@ -367,7 +373,12 @@ impl Broker {
         let dir = s.catalog().map_err(error)?;
         let pref: Preferences = serde_json::from_value(p["preferences"].clone()).map_err(error)?;
         let guid = Self::selected_guid(&pref)?;
-        s.ready_pair(&dir.device_id, &pref.profile).map_err(error)?;
+        let pair = s
+            .ready_pair(&dir.device_id, &pref.profile)
+            .map_err(error)?
+            .with_egress(&pref.uplink)
+            .map_err(error)?;
+        crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
         let wg = matches!(s.wireguard().map_err(error)?, WireGuard::Configured(_));
         if wg || pref.mode == Mode::Capture {
             self.require_admin()?
@@ -422,7 +433,7 @@ impl Broker {
             Request::Status => {
                 let i = self.i()?;
                 Ok(
-                    json!({"forward":if self.forward.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg":if self.wg.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg_configured":i.wg,"device":i.device,"preferences":i.preferences,"port":i.port,"portable":true,"forward_error":if self.forward.as_ref().is_some_and(|x|!x.running()){crate::v1::diagnostics::snapshot()}else{String::new()}}),
+                    json!({"forward":if self.forward.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg":if self.wg.as_ref().is_some_and(Owned::running){"Running"}else{"Stopped"},"wg_configured":i.wg,"device":i.device,"preferences":i.preferences,"port":i.port,"portable":true,"path_probe":crate::v1::diagnostics::path_snapshot(),"forward_error":if self.forward.as_ref().is_some_and(|x|!x.running()){crate::v1::diagnostics::snapshot()}else{String::new()}}),
                 )
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
@@ -445,9 +456,12 @@ impl Broker {
             Request::Configure { preferences } => {
                 let guid = Self::selected_guid(&preferences)?;
                 let i = self.i()?;
-                source(i)?
+                let pair = source(i)?
                     .ready_pair(&i.device, &preferences.profile)
+                    .map_err(error)?
+                    .with_egress(&preferences.uplink)
                     .map_err(error)?;
+                crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
                 if preferences.mode == Mode::Capture {
                     self.require_admin()?
                 }

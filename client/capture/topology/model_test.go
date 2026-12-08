@@ -57,3 +57,27 @@ func TestNativeStackChoicesNotMacTieBreak(t *testing.T) {
 		t.Fatal(c, e)
 	}
 }
+
+func TestReportedMissingMemberManualCandidate(t *testing.T) {
+	all := []Adapter{
+		{Name: "WLAN", Index: 6, Guid: "w", Physical: true, Up: true},
+		{Name: "network bridge", Index: 12, Guid: "b", Up: true},
+		{Name: "vEthernet (Bridge)", Index: 22, Guid: "v", Up: true, IPv4: true, IPv6: true, ManualCandidate: true, AssociationReason: "stack-member-missing"},
+		{Name: "tun0", Index: 55, Guid: "t", Up: true, IPv6: true},
+		{Name: "wg0", Index: 88, Guid: "g", Up: true, IPv6: true},
+	}
+	c, r, e := Evaluate(all)
+	if e != nil || len(c) != 1 || c[0].Index != 22 || !c[0].Manual || len(c[0].Carrier) != 0 || len(r) != 4 {
+		t.Fatal(c, r, e)
+	}
+	// The same candidate enumeration is used by --topology, --probe and openRing.
+	again, e := Candidates(all)
+	if e != nil || len(again) != 1 || again[0].Name != c[0].Name {
+		t.Fatal(again, e)
+	}
+	all[2].AssociationReason = "interface-stack-cycle"
+	c, _, e = Evaluate(all)
+	if e != nil || len(c) != 0 {
+		t.Fatal(c, e)
+	}
+}

@@ -34,8 +34,22 @@ public static class InventoryModel {
   bool good=walk(selected.Index)&&leaves.Count>0;
   return new Association{Verified=good,Reason=good?"verified-native-interface-stack":reason??"no-physical-member",Members=good?leaves.OrderBy(x=>x).ToArray():new uint[0]};
  }
- // Usability is evaluated after structural trust, never used to break an identity tie.
- public static AdapterEvidence[] Choices(AdapterEvidence[] all){return all.Where(a=>a.Up&&(a.IPv4||a.IPv6)&&Associate(a,all).Verified).ToArray();}
- public static uint? AutomaticSelection(AdapterEvidence[] all){var c=Choices(all);return c.Length==1?(uint?)c[0].Index:null;}
+ // Missing graph evidence is not proof of a bad L3 path. Only known host-vNIC
+ // components may be explicitly tested; positive evidence of a tunnel/cycle still rejects.
+ public static bool ManualCandidate(AdapterEvidence a,AdapterEvidence[] all){
+  if(!a.Up||!(a.IPv4||a.IPv6)||!Supported(a)||!NonTunnel(a))return false;
+  var proof=Associate(a,all);
+  if(proof.Verified||!(proof.Reason=="stack-member-missing"||proof.Reason=="no-supported-lower-layer-proof"||proof.Reason=="no-physical-member"))return false;
+  var visiting=new HashSet<uint>();var by=all.ToDictionary(x=>x.Index);
+  Func<uint,bool> safe=null;safe=id=>{AdapterEvidence x;if(!by.TryGetValue(id,out x))return true;
+   if(!visiting.Add(id))return false;
+   if(!x.Up||!NonTunnel(x)||(!x.Physical&&!Supported(x)))return false;
+   foreach(uint child in x.Lower)if(!safe(child))return false;
+   visiting.Remove(id);return true;};
+  return safe(a.Index);
+ }
+ // Selection is distinct from automatic structural association.
+ public static AdapterEvidence[] Choices(AdapterEvidence[] all){return all.Where(a=>a.Up&&(a.IPv4||a.IPv6)&&(Associate(a,all).Verified||ManualCandidate(a,all))).ToArray();}
+ public static uint? AutomaticSelection(AdapterEvidence[] all){var c=Choices(all);return c.Length==1&&Associate(c[0],all).Verified?(uint?)c[0].Index:null;}
 }
 }

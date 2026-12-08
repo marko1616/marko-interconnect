@@ -23,7 +23,7 @@ sealed class MainForm:Form {
   enable=B("啟動本包 Marko",24,386,190,()=>{if(installed&&!connected)Control("start");else Begin("install",Json.Map("base",api.Text,"token",token.Text,"preferences",Prefs(),"adopt_legacy",adopt.Checked),"install");});
   forward=B("停止轉發（保留 WG）",230,386,220,()=>Control("stop_forward"));wg=B("啟動 WG 內網",466,386,180,()=>{if(!wgRunning||Confirm("停止 WG 前會先停 Forward，內網連線會中斷。繼續？"))Control(wgRunning?"stop_wg":"start_wg");});allStop=B("全部停止",662,386,228,()=>Control("stop_all"));
   apply=B("套用規則／模式／出口",24,430,240,()=>Begin("control",Json.Map("op","configure","preferences",Prefs()),"changed"));copy=B("複製本機代理",280,430,210,()=>Begin("control",Json.Map("op","proxy_access"),"proxy"));recover=B("停止本包／服務恢復",510,430,220,()=>{if(serviceMode)Begin("recover",Json.Map(),"changed");else Control("stop_all");});cancel=B("取消預檢",750,430,140,CancelProbe);cancel.Enabled=false;
-  L("出口：唯一可用時自選；多個可用時請單選。只綁定所選出口，不是 kill switch。",24,477,866,24);
+  L("出口：唯一自動確認者自選；缺堆疊證據者可手動指定並探測。只綁定所選出口，不是 kill switch。",24,477,866,24);
   group=C(24,510,280);member=C(320,510,570);detail=I(24,552,866);detail.Height=128;detail.Multiline=true;detail.ReadOnly=true;detail.ScrollBars=ScrollBars.Vertical;
   retry=B("重試",24,700,100,()=>{if(lastAction!=null)Begin(lastAction,lastPayload,lastKind);});export=B("匯出診斷",134,700,130,Export);settings=B("更換共用憑證",274,700,200,()=>{connected=false;CredentialsVisible(true);next.Enabled=uplink.SelectedIndex>=0;enable.Enabled=false;});upgrade=B("檢查元件",484,700,120,()=>Begin(serviceMode?"upgrade":"preflight",Json.Map(),serviceMode?"install":"preflight"));remove=B("清除本包憑證",614,700,130,()=>{if(serviceMode){if(Confirm("移除本程式常駐服務及受保護憑證？"))Begin("remove",Json.Map(),"removed");}else if(Confirm("停止本包工作並清除本資料夾憑證？保留偏好，不操作常駐服務。")){Begin("forget",Json.Map(),"clear-portable");}});
   mutating.AddRange(new Control[]{next,bridge,enable,forward,wg,allStop,apply,settings,upgrade,remove,recover,copy,profile,mode,uplink,group,member,adopt,api,token,services});
@@ -61,17 +61,18 @@ sealed class MainForm:Form {
     bool elevate=starts&&(wgConfigured||op=="start_wg"||Json.Text(prefs,"mode")=="capture");
     if(session!=null&&elevate&&!session.Elevated){if(!Confirm("此操作需要 UAC；會先停止本包工作，再建立臨時提升程序。不安裝服務、不接管其他資料夾。繼續？"))return;resumeAfterConfigure=op=="configure"&&forwardRunning;Enabled=false;try{var previous=session;await System.Threading.Tasks.Task.Run(()=>previous.Dispose());session=null;}finally{Enabled=true;}}
     if(session==null)session=new PortableSession(exe,elevate);
-    job=new Worker(session,action,payload,kind);
+    job=new Worker(session,action,payload,kind);if(action=="install"||op=="configure")job.Stage="所選出口綁定資料檢查與套用";
    }else if(!serviceMode&&action=="preflight_admin"){
     probeSession=new PortableSession(exe,true,true);job=new Worker(probeSession,"preflight",Json.Map(),kind);
    }else job=new Worker(exe,action,payload,kind,serviceMode);
 saved=mutating.ToDictionary(x=>x,x=>x.Enabled);foreach(var c in mutating)c.Enabled=false;cancel.Enabled=job.ReadOnly;retry.Enabled=rescan.Enabled=false;UseWaitCursor=true;detail.ForeColor=Color.FromArgb(45,55,70);detail.Text="正在處理…";}
   catch(Exception e){job=null;TaskError(kind,"背景工作啟動失敗："+e.Message);}finally{transitioning=false;}
  }
- void End(Worker w){w.Dispose();job=null;if(probeSession!=null){var temp=probeSession;probeSession=null;System.Threading.Tasks.Task.Run(()=>{try{temp.Dispose();}catch{}});}UseWaitCursor=false;cancel.Enabled=false;retry.Enabled=rescan.Enabled=true;if(saved!=null)foreach(var kv in saved)kv.Key.Enabled=kv.Value;saved=null;}
+ void End(Worker w){if(w.Kind!="preflight"&&w.Kind!="status"&&w.Kind!="nodes")network.Text="本地工作已結束，結果見下方。";w.Dispose();job=null;if(probeSession!=null){var temp=probeSession;probeSession=null;System.Threading.Tasks.Task.Run(()=>{try{temp.Dispose();}catch{}});}UseWaitCursor=false;cancel.Enabled=false;retry.Enabled=rescan.Enabled=true;if(saved!=null)foreach(var kv in saved)kv.Key.Enabled=kv.Value;saved=null;}
  void CancelProbe(){if(job==null||!job.ReadOnly)return;var w=job;End(w);preflight=null;next.Enabled=false;network.Text="預檢已取消，未修改網路；可重新檢查。";Error("唯讀背景工作已取消。既有服務不受影響。");}
  void TickWorker(){try{if(job==null){if(installed&&!pollPaused&&!api.Visible&&(DateTime.UtcNow-lastPoll).TotalSeconds>8){lastPoll=DateTime.UtcNow;Begin("control",Json.Map("op","status"),"status");}return;}
   var w=job;string state=w.WaitState();if(w.Kind=="preflight")network.Text="網路預檢："+w.CurrentStage()+" · "+(int)w.Clock.Elapsed.TotalSeconds+" / "+(w.ReadOnly?90:300)+" 秒";
+  if(w.Kind!="preflight"&&w.Kind!="status"&&w.Kind!="nodes")network.Text=w.CurrentStage()+" · "+(int)w.Clock.Elapsed.TotalSeconds+" / 300 秒";
   if(state=="running"||state=="draining")return;
   if(state!="ready"){string stage=w.CurrentStage();End(w);if(!w.ReadOnly){lastAction=null;lastPayload=null;retry.Enabled=false;}TaskError(w.Kind,"等待已停止："+state+"，階段："+stage+"。唯讀預檢可重試；控制／安裝結果不明請先重新讀狀態或恢復，勿重複提交。");return;}
   string output;try{output=w.Output.GetAwaiter().GetResult();}catch(Exception e){End(w);TaskError(w.Kind,"worker stdout："+e.Message);return;}
@@ -81,10 +82,11 @@ saved=mutating.ToDictionary(x=>x,x=>x.Enabled);foreach(var c in mutating)c.Enabl
  void Complete(Worker w,object v){detail.ForeColor=Color.FromArgb(45,55,70);detail.Text="已完成。停止接管後恢復一般網路，沒有 kill switch。";
   switch(w.Kind){
    case "preflight":{
-    preflight=v;installed=Json.Yes(v,"installed");var top=Json.Get(v,"topology");var choices=Json.Arr(Json.Get(top,"candidates"));suppress=true;uplink.Items.Clear();foreach(var c in choices)uplink.Items.Add(Json.Text(c,"name")+" [IPv4:"+(Json.Yes(c,"ipv4")?"地址+預設路由":"無")+", IPv6:"+(Json.Yes(c,"ipv6")?"地址+預設路由":"無")+"] ← "+String.Join(",",Json.Arr(Json.Get(c,"carrier"))));uplink.SelectedIndex=choices.Length==1?0:-1;suppress=false;uplink.Enabled=choices.Length>0;next.Enabled=choices.Length==1;
-    network.Text=choices.Length==0?"無可信可用出口；尚未讀取憑證。":choices.Length==1?"預檢完成，唯一可用出口已選定。":"有多個可用出口，請在下方單選；不會同時使用。";
+    preflight=v;installed=Json.Yes(v,"installed");var top=Json.Get(v,"topology");var choices=Json.Arr(Json.Get(top,"candidates"));suppress=true;uplink.Items.Clear();foreach(var c in choices)uplink.Items.Add(Json.Text(c,"name")+" [IPv4:"+(Json.Yes(c,"ipv4")?"地址+預設路由":"無")+", IPv6:"+(Json.Yes(c,"ipv6")?"地址+預設路由":"無")+"] "+(Json.Yes(c,"manual")?"[手動指定；實體關聯未確認]":"← "+String.Join(",",Json.Arr(Json.Get(c,"carrier")))));uplink.SelectedIndex=choices.Length==1&&!Json.Yes(choices[0],"manual")?0:-1;suppress=false;uplink.Enabled=choices.Length>0;next.Enabled=uplink.SelectedIndex>=0;
+    network.Text=choices.Length==0?"無可信可用出口；尚未讀取憑證。":uplink.SelectedIndex>=0?"預檢完成，唯一自動確認出口已選定。":"請在下方單選出口；未確認實體關聯者將做綁定資料探測，通過才套用。";
     var p=Json.Get(top,"probe");var lines=new List<string>{(w.Action=="preflight_admin"?"提升後查詢已返回":"唯讀查詢已返回")+"；管理員="+Json.Text(p,"elevated")+"；關聯方法="+Json.Text(p,"hyperv")};
     foreach(var a in Json.Arr(Json.Get(p,"associations")))lines.Add(Json.Text(a,"reason")+"；host="+String.Join(",",Json.Arr(Json.Get(a,"host_indices")))+"；physical="+String.Join(",",Json.Arr(Json.Get(a,"physical_indices"))));
+    foreach(var c in choices)if(Json.Yes(c,"manual"))lines.Add("可手動指定 "+Json.Text(c,"name")+"："+Json.Text(c,"association_reason")+"；並非自動證實實體出口，選後探測通過才套用。");
     foreach(var r in Json.Arr(Json.Get(top,"rejected")))lines.Add("不可選 "+Json.Text(r,"name")+" ["+Json.Text(r,"index")+"]："+Json.Text(r,"reason"));foreach(var r in Json.Arr(Json.Get(top,"warnings")))lines.Add(Convert.ToString(r));detail.Text=String.Join("\r\n",lines);if(Json.Text(v,"credential_warning")!="")detail.AppendText("\r\n"+Json.Text(v,"credential_warning"));
     bridge.Enabled=!Json.Yes(p,"elevated");
     if(!Json.Yes(v,"active_capture")&&(Json.Arr(Json.Get(top,"stale")).Length>0||Json.Arr(Json.Get(top,"collision")).Length>0)){mode.SelectedIndex=1;detail.AppendText("\r\n舊 Marko 介面／位址衝突：不啟用接管，可使用僅代理或恢復。未刪除未知介面。");}
@@ -105,6 +107,7 @@ saved=mutating.ToDictionary(x=>x,x=>x.Enabled);foreach(var c in mutating)c.Enabl
   if(!dirty){var p=Json.Get(v,"preferences");profile.SelectedItem=Json.Text(p,"profile");mode.SelectedIndex=Json.Text(p,"mode")=="capture"?0:1;var choices=Json.Arr(Json.Get(Json.Get(preflight,"topology"),"candidates"));for(int i=0;i<choices.Length;i++)if(Json.Text(choices[i],"name")==Json.Text(p,"uplink"))uplink.SelectedIndex=i;}
   suppress=false;foreach(var c in new Control[]{profile,mode,uplink,enable,forward,wg,allStop,apply,group,member,settings,copy})c.Enabled=true;
   wg.Visible=Json.Yes(v,"wg_configured");wgRunning=Json.Text(v,"wg")=="Running";wg.Text=wgRunning?"停止 WG（先停轉發）":"啟動 WG 內網";enable.Text="啟動轉發";CredentialsVisible(false);
+  if(Json.Text(v,"path_probe")!="")detail.Text=Json.Text(v,"path_probe");
   if(Json.Text(v,"forward")=="Stopped"&&!String.IsNullOrEmpty(Json.Text(v,"forward_error")))detail.Text=Json.Text(v,"forward_error");
  }
  void RenderNodes(object v){string keep=Convert.ToString(group.SelectedItem);suppress=true;nodes=v;group.Items.Clear();member.Items.Clear();foreach(var k in Json.Obj(Json.Get(v,"groups")).Keys)group.Items.Add(k);if(group.Items.Count>0){group.SelectedIndex=0;if(group.Items.Contains(keep))group.SelectedItem=keep;RenderMembers();}suppress=false;}

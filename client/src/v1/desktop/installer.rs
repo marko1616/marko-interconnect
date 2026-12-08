@@ -61,7 +61,12 @@ fn stage_probe(
         .prefix("probe-")
         .tempdir_in(root()?.join("private"))
         .map_err(error)?;
-    for n in ["marko-capture.exe", "Marko.Native.exe"] {
+    for n in [
+        "marko-capture.exe",
+        "Marko.Native.exe",
+        "sing-box.exe",
+        "libcronet.dll",
+    ] {
         let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
         if files.get(n) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
             return Err(format!("預檢元件雜湊不符：{n}"));
@@ -141,9 +146,12 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     {
         return Err("偵測到既有 Marko 介面或位址衝突；沒有安裝路由，請改用僅代理或先恢復".into());
     }
-    source
+    let pair = source
         .ready_pair(&catalog.device_id, &pref.0.profile)
+        .map_err(error)?
+        .with_egress(&pref.0.uplink)
         .map_err(error)?;
+    crate::v1::path_probe::before_change(&pair, &_probe_guard.path().join("sing-box.exe"))?;
     let sid = if let Some(i) = &previous {
         i.operator_sid.as_str()
     } else {

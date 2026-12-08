@@ -293,21 +293,26 @@ pub fn service_run(
             WireGuard::NotConfigured => Ok(()),
             WireGuard::Configured(c) => {
                 let b = binding(&i)?;
+                let pair = source
+                    .ready_pair(&i.device, &i.preferences.profile)?
+                    .with_egress(b.name())?;
+                crate::v1::path_probe::before_change(&pair, &exe)
+                    .map_err(|_| "所選出口探測失敗；未啟動 WG，詳見探測訊息")?;
                 let mut c = c.config().clone();
                 crate::v1::egress::bind_config(&mut c, b.name())?;
                 crate::v1::service::wg_process(&exe, &c, Some(b), stop, ready)
             }
         }
     } else {
-        let mut pair = source.ready_pair(&i.device, &i.preferences.profile)?;
+        let observed = binding(&i)?;
+        let pair = source
+            .ready_pair(&i.device, &i.preferences.profile)?
+            .with_egress(observed.name())?;
         let b = if i.preferences.mode == Mode::Capture {
-            Some(binding(&i)?)
+            Some(observed)
         } else {
             None
         };
-        if let Some(b) = &b {
-            pair = pair.with_egress(b.name())?;
-        }
         let helper = b.as_ref().map(|b| b.helper().to_owned());
         let password = crypto(&i.password, false).map_err(|_| "local credential unavailable")?;
         let pipe = marko_windows_selector_pipe::Pipe::new(&i.operator_sid)?;
@@ -387,9 +392,12 @@ fn request(req: Request) -> Result<Value, String> {
         Request::Configure { preferences } => {
             let t = topology(&bin("marko-capture.exe")?)?;
             let v = VerifiedPreferences::validate(preferences, &candidates(&t)).map_err(error)?;
-            source(&i)?
+            let pair = source(&i)?
                 .ready_pair(&i.device, &v.0.profile)
+                .map_err(error)?
+                .with_egress(&v.0.uplink)
                 .map_err(error)?;
+            crate::v1::path_probe::before_change(&pair, &bin("sing-box.exe")?)?;
             let f = status(FORWARD)? == ServiceState::Running;
             let w = status(WG)? == ServiceState::Running;
             let old = i.preferences.clone();

@@ -93,3 +93,28 @@ fn secret_redaction_before_publication() {
         "bad [redacted] [redacted]"
     );
 }
+
+fn path_buffer() -> &'static std::sync::Mutex<String> {
+    static PATH: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+pub(super) fn path_note(text: &str) {
+    if let Ok(mut b) = path_buffer().lock() {
+        *b = text.chars().take(2048).collect();
+    }
+    if let Ok(mut b) = buffer().lock() {
+        b.push_str("\n出口探測：");
+        b.extend(text.chars().take(2048));
+        if b.len() > 16384 {
+            let at = b
+                .char_indices()
+                .find(|(i, _)| *i >= b.len() - 8192)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            *b = b[at..].to_owned();
+        }
+    }
+}
+pub(super) fn path_snapshot() -> String {
+    path_buffer().lock().map(|b| b.clone()).unwrap_or_default()
+}

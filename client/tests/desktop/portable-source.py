@@ -20,7 +20,10 @@ assert 'Json.Wire(payload)' in worker and 'StandardInput.Close()' in worker
 assert 'exchange_portable' in portable and 'ProcessWatch::open(parent)' in portable
 assert 'self.stop_forward()?' in portable and 'self.stop_wg()?' in portable
 assert 'bridge.Enabled=!Json.Yes(p,"elevated")' in ui
-assert 'uplink.SelectedIndex=choices.Length==1?0:-1' in ui
+assert 'uplink.SelectedIndex=choices.Length==1&&!Json.Yes(choices[0],"manual")?0:-1' in ui
 assert 'resumeAfterConfigure=false;' in ui
 assert 'PortableLayout.PreferenceBase' in ui and 'Json.Text(storage,"credential")' in ui
 print('Portable static wiring checks passed (not OS/GUI behavior)')
+
+assert 'before_change' in portable
+assert 'path_probe::verify' in (r/'src/v1/forward.rs').read_text()

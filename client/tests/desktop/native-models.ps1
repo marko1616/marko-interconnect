@@ -22,6 +22,18 @@ $bridge.Lower=@(6);$physical.Up=$false;Check (-not [MarkoDesktop.InventoryModel]
 $physical.Up=$true;$hostnic.Lower=@(999);Check (-not [MarkoDesktop.InventoryModel]::Associate($hostnic,$all).Verified) 'missing member'
 $hostnic.Lower=@(55);Check (-not [MarkoDesktop.InventoryModel]::Associate($hostnic,$all).Verified) 'tunnel lower layer'
 $hostnic.Lower=@(12);$bridge.Guid=$hostnic.Guid;Check (-not [MarkoDesktop.InventoryModel]::Associate($hostnic,$all).Verified) 'duplicated GUID'
+# Exact reported shape: 22 lacks a lower member; 6/12 no L3; 55/88 are tunnels.
+$physical.Up=$true;$bridge.Guid=[guid]::NewGuid().ToString();$bridge.IPv4=$false
+$hostnic.Lower=@(999);$hostnic.Name='vEthernet (Bridge)';$bridge.Name='network bridge'
+$wg=A 88 '' $false $false $true @();$wg.InterfaceType=53
+$all=[MarkoDesktop.AdapterEvidence[]]@($physical,$bridge,$hostnic,$tun,$unknown,$wg)
+Check ([MarkoDesktop.InventoryModel]::Associate($hostnic,$all).Reason -eq 'stack-member-missing') 'reported reason preserved'
+Check ([MarkoDesktop.InventoryModel]::ManualCandidate($hostnic,$all)) '22 must be manually selectable'
+Check ([MarkoDesktop.InventoryModel]::Choices($all).Count -eq 1) 'only host-vNIC22 selectable'
+Check ($null -eq [MarkoDesktop.InventoryModel]::AutomaticSelection($all)) 'not automatically confirmed even when sole manual candidate'
+$hostnic.Lower=@(999,55);Check (-not [MarkoDesktop.InventoryModel]::ManualCandidate($hostnic,$all)) 'missing member must not hide known tunnel member'
+$hostnic.Lower=@(999);$hostnic.Component='unknown';Check (-not [MarkoDesktop.InventoryModel]::ManualCandidate($hostnic,$all)) 'not all virtual default routes are eligible'
+$hostnic.Component='vms_mp';$hostnic.IPv4=$false;$hostnic.IPv6=$false;Check (-not [MarkoDesktop.InventoryModel]::ManualCandidate($hostnic,$all)) 'L3 unavailable remains unselectable'
 # WorkerPolicy internal: reflection invokes the exact compiled production implementation.
 $type=[MarkoDesktop.InventoryModel].Assembly.GetType('MarkoDesktop.WorkerPolicy');$state=$type.GetMethod('State')
 foreach($case in @(@(0,90,$false,$false,0,'running'),@(1,90,$true,$true,0,'ready'),@(2,90,$true,$false,1,'draining'),@(3,90,$true,$false,2,'eof-timeout'),@(90,90,$false,$false,0,'timeout'))){$v=$state.Invoke($null,[object[]]@([double]$case[0],[double]$case[1],[bool]$case[2],[bool]$case[3],[double]$case[4]));Check ($v -eq $case[5]) "worker $($case[5])"}

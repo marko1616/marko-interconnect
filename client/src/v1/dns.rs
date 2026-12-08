@@ -225,7 +225,7 @@ impl DnsRuntime {
         self.exchange(policy, dial, core, dns, &route, request)
     }
 }
-fn contains(pool: (IpAddr, u32), ip: IpAddr) -> bool {
+pub(super) fn contains(pool: (IpAddr, u32), ip: IpAddr) -> bool {
     match (pool.0, ip) {
         (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros() >= pool.1,
         (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros() >= pool.1,

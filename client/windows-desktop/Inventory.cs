@@ -27,13 +27,13 @@ static class Inventory {
    var rows=new List<object>();var associations=new List<object>();
    foreach(var a in model){var proof=InventoryModel.Associate(a,model);bool linked=proof.Verified&&!a.Physical;
     // Existing wire fields carry the trusted uplink relationship; proof source is explicit.
-    rows.Add(Json.Map("name",a.Name,"index",a.Index,"guid",a.Guid,"up",a.Up,"physical",a.Physical&&proof.Verified,"ipv4",a.IPv4,"ipv6",a.IPv6,"external",false,"management_os",false,"stack_verified",linked,"members",proof.Members,"component_id",a.Component,"lower_indices",a.Lower));
+    rows.Add(Json.Map("name",a.Name,"index",a.Index,"guid",a.Guid,"up",a.Up,"physical",a.Physical&&proof.Verified,"ipv4",a.IPv4,"ipv6",a.IPv6,"external",false,"management_os",false,"stack_verified",linked,"manual_candidate",InventoryModel.ManualCandidate(a,model),"association_reason",proof.Reason,"members",proof.Members,"component_id",a.Component,"lower_indices",a.Lower));
     if(!a.Physical)associations.Add(Json.Map("reason",proof.Reason,"host_indices",new[]{a.Index},"physical_indices",proof.Members));
    }
    bool elevated=new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
    var stale=model.Where(a=>a.Name.StartsWith("Marko-",StringComparison.OrdinalIgnoreCase)||a.Name=="MarkoV1ForwardTun").Select(a=>a.Name).ToArray();
    var collision=addresses.Where(a=>Text(a,"IPAddress").StartsWith("172.31.255.")||Text(a,"IPAddress").StartsWith("fd7a:6d61:726b:ffff:",StringComparison.OrdinalIgnoreCase)).Select(a=>Text(a,"InterfaceAlias")).Distinct().ToArray();
-   return Json.Map("adapters",rows,"stale",stale,"collision",collision,"warnings",new[]{"關聯來自 MSFT_NetAdapter 的介面 GUID／PnP ComponentID／LowerLayerInterfaceIndices；不是 MAC 或路由推測。缺少介面堆疊證據時保留不可選原因。"},"probe",Json.Map("elevated",elevated,"hyperv","native-interface-stack","external_switches",null,"management_adapters",model.Count(a=>String.Equals(a.Component,"vms_mp",StringComparison.OrdinalIgnoreCase)),"associations",associations));
+   return Json.Map("adapters",rows,"stale",stale,"collision",collision,"warnings",new[]{"關聯來自 MSFT_NetAdapter 的介面 GUID／PnP ComponentID／LowerLayerInterfaceIndices；不是 MAC 或路由推測。已知主機 vNIC 缺少堆疊成員時列為手動候選；不是自動確認，套用前須通過綁定資料探測。"},"probe",Json.Map("elevated",elevated,"hyperv","native-interface-stack","external_switches",null,"management_adapters",model.Count(a=>String.Equals(a.Component,"vms_mp",StringComparison.OrdinalIgnoreCase)),"associations",associations));
   }finally{foreach(var a in adapters.Concat(addresses).Concat(routes))a.Dispose();}
  }
 }

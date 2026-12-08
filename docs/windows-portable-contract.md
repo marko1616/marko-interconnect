@@ -87,3 +87,40 @@ keep API upstream loopback and expose only test probes on the chosen test LAN in
 This requires explicit DNS/certificate/listen authorization before provisioning. No public
 listener, Windows trust-root edit, TLS bypass, formal backend or production identity is proposed
 as an implicit action. Until approved, GUI-login E2E is pending a trusted isolated endpoint.
+
+
+## Follow-up: reported missing-member host-vNIC
+Baseline 8eefbdb7766c1796a328a523a87e3a608907f194, still same worktree and original
+cumulative baseline. Existing generated selector-pipe files retained, no other edits imported.
+The source fixture is client/tests/fixtures/windows-reported-8eefbdb-l3.json.
+
+Structural association and manual eligibility are now separate production methods.
+Only known host-vNIC components with live L3 and missing-graph evidence may be explicitly
+selected. Visible bad graph members (tunnel/down/cycle/unknown virtual) still exclude it.
+A sole manual candidate is NOT auto-selected. Go Candidates/Evaluate is shared by the GUI
+--topology response, --probe runtime check, and openRing, so there is no old second strict
+physical-member gate after the GUI accepts a manual choice.
+
+The before_change path starts a temporary real bound core and performs certificate-verified
+numeric bootstrap DoH with a random reserved DNS question. It does not modify routes or send
+API credentials. The same check runs before capture and after capture but BEFORE foreground
+accept handling/readiness; recursively captured outer traffic therefore cannot be reported
+ready merely because a socket opened. A failed post-check drops this activation's Capture
+owner. No existing adapter is opened/adopted. This is a runtime check, not a static proof of
+Windows interface behavior or of every destination/address family.
+
+The ordinary service configuration/install path uses the same probe (protected staging
+includes verified core DLL dependencies); portable launch/install/configure and candidate
+refresh do too. WG is not reconfigured by these probes. Existing wg0 conflicts still remain
+explicit and are not adopted just because the L3 exit is now selectable.
+
+Host verification includes 30 compiled C# production-method checks, the exact reported
+manual-only shape plus negative tunnels/unknown-vNIC paths in Go, and shared production
+checked_capture ordering (pre-fail: no activation; post-fail: drop only new owner; normal:
+owner retained until stop). The real core/TLS probe test uses test-only loopback trust/port
+and checks DNS payload, destination failure and dead core; production rejects that loopback
+address as an egress proof. It does NOT measure a Windows interface or install host routes.
+
+No Windows/VM/RDP run. Actual 22 physical path, IPv6 payload, post-Wintun routing and real
+cleanup remain unmeasured here. Default portable state location remains unchanged; no
+AppData/ProgramData fallback or persistent installation was introduced.

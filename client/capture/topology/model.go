@@ -12,10 +12,12 @@ type Adapter struct {
 	IPv4     bool   `json:"ipv4"`
 	IPv6     bool   `json:"ipv6"`
 	// External switch and ManagementOS association are supplied by native Hyper-V APIs.
-	External      bool     `json:"external"`
-	ManagementOS  bool     `json:"management_os"`
-	StackVerified bool     `json:"stack_verified"`
-	Members       []uint32 `json:"members"`
+	External          bool     `json:"external"`
+	ManagementOS      bool     `json:"management_os"`
+	StackVerified     bool     `json:"stack_verified"`
+	ManualCandidate   bool     `json:"manual_candidate"`
+	AssociationReason string   `json:"association_reason"`
+	Members           []uint32 `json:"members"`
 }
 type Candidate struct {
 	Name    string   `json:"name"`
@@ -24,6 +26,8 @@ type Candidate struct {
 	IPv4    bool     `json:"ipv4"`
 	IPv6    bool     `json:"ipv6"`
 	Carrier []string `json:"carrier"`
+	Manual  bool     `json:"manual"`
+	Reason  string   `json:"association_reason"`
 }
 
 type Rejection struct {
@@ -67,6 +71,9 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 		carrier := []string{}
 		if a.Physical {
 			carrier = append(carrier, a.Name)
+		} else if a.ManualCandidate && (a.AssociationReason == "stack-member-missing" || a.AssociationReason == "no-supported-lower-layer-proof" || a.AssociationReason == "no-physical-member") {
+			// Trusted native provider classified a known non-tunnel host-vNIC.
+			// This only permits explicit selection, NOT path validation or route installation.
 		} else {
 			if (!(a.External && a.ManagementOS) && !a.StackVerified) || len(a.Members) == 0 {
 				reject(a, "未證實原生介面堆疊或 External switch → ManagementOS → 實體成員關係；不是按名稱／MAC 判定")
@@ -86,7 +93,7 @@ func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 				continue
 			}
 		}
-		result = append(result, Candidate{a.Name, a.Index, a.Guid, a.IPv4, a.IPv6, carrier})
+		result = append(result, Candidate{a.Name, a.Index, a.Guid, a.IPv4, a.IPv6, carrier, a.ManualCandidate, a.AssociationReason})
 	}
 	return result, rejected, nil
 }

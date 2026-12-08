@@ -728,14 +728,39 @@ pub(super) fn supervise_bound(
         let password = auth
             .as_ref()
             .ok_or("capture requires authenticated ingress")?;
-        Some(super::capture::Capture::start_bound(
-            exe,
-            listen.get(),
-            std::str::from_utf8(&password.0).map_err(|_| "invalid capture password")?,
-            pair.policy().private_prefixes(),
-            binding.as_ref().map(|b| b.name()).unwrap_or(""),
-        )?)
+        let start = || {
+            super::capture::Capture::start_bound(
+                exe,
+                listen.get(),
+                std::str::from_utf8(&password.0).map_err(|_| "invalid capture password")?,
+                pair.policy().private_prefixes(),
+                binding.as_ref().map(|b| b.name()).unwrap_or(""),
+            )
+        };
+        Some(if pair.egress_name().is_some() {
+            super::path_probe::checked_capture(
+                |post| {
+                    super::path_probe::verify(
+                        &pair,
+                        &dial,
+                        addr,
+                        if post {
+                            "捕獲後防迴圈驗證"
+                        } else {
+                            "啟動前／未安裝本次路由"
+                        },
+                    )
+                },
+                start,
+            )?
+        } else {
+            start()?
+        })
     } else {
+        if pair.egress_name().is_some() {
+            super::path_probe::verify(&pair, &dial, addr, "僅代理／未安裝捕獲路由")
+                .map_err(|_| "所選出口實際資料探測失敗")?;
+        }
         None
     };
     ready()?;
@@ -775,11 +800,22 @@ pub(super) fn supervise_bound(
                     return;
                 };
                 let staged = if next == current {
+                    if pair.egress_name().is_some()
+                        && super::path_probe::before_change(&pair, &exe).is_err()
+                    {
+                        continue;
+                    }
                     None
                 } else {
                     let Ok(staged) = start_core(&pair, &exe) else {
                         continue;
                     };
+                    if pair.egress_name().is_some()
+                        && super::path_probe::verify(&pair, &staged.2, staged.1, "刷新候選／未切換")
+                            .is_err()
+                    {
+                        continue;
+                    }
                     Some(staged)
                 };
                 if stop.load(Ordering::Relaxed) || publish.send((pair, staged)).is_err() {
