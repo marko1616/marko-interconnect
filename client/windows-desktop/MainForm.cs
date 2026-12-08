@@ -14,13 +14,13 @@ sealed class MainForm:Form {
  public MainForm(string backend){exe=backend;Text="interconn-client";ClientSize=new Size(960,860);MinimumSize=new Size(976,899);StartPosition=FormStartPosition.CenterScreen;Font=new Font("Segoe UI",9.5f);BackColor=Color.FromArgb(245,247,250);AutoScaleMode=AutoScaleMode.Dpi;
   title=L("interconn-client / Portable",24,14,500,34);title.Font=new Font(Font.FontFamily,16,FontStyle.Bold);
   journal=new PortableLog(Path.Combine(Path.GetDirectoryName(exe),"data","logs"));
-  title.Width=300; L("Log level:",324,20,68,24);logLevel=C(392,17,134);
+  title.Width=300; L("View level:",324,20,68,24);logLevel=C(392,17,134);
   logLevel.Items.AddRange(new object[]{"Off","Fatal","Error","Warn","Info","Debug","Trace"});logLevel.SelectedItem="Info";
-  string levelFile=Path.Combine(Path.GetDirectoryName(exe),"data","tun-log-level.txt");
+  string levelFile=Path.Combine(Path.GetDirectoryName(exe),"data","view-log-level.txt");
   try{if(File.Exists(levelFile)){string level=File.ReadAllText(levelFile).Trim();if(level=="Errors")level="Error";if(logLevel.Items.Contains(level))logLevel.SelectedItem=level;}}catch(IOException){}
-  journal.Threshold=(string)logLevel.SelectedItem;journal.Write("INFO","gui","app.start","Portable UI started",DateTime.UtcNow);
+  journal.Threshold="Info";journal.Write("INFO","gui","app.start","Portable UI started",DateTime.UtcNow);
   FormClosed+=(s,e)=>{journal.Write("INFO","gui","app.stop","Portable UI closed",DateTime.UtcNow);journal.Close();};
-  logLevel.SelectionChangeCommitted+=(s,e)=>{try{journal.Threshold=(string)logLevel.SelectedItem;Directory.CreateDirectory(Path.GetDirectoryName(levelFile));File.WriteAllText(levelFile,(string)logLevel.SelectedItem,new System.Text.UTF8Encoding(false));}catch(Exception ex){Error("Cannot save TUN log level: "+ex.Message);}};
+  logLevel.SelectionChangeCommitted+=(s,e)=>{try{RenderLogView();Directory.CreateDirectory(Path.GetDirectoryName(levelFile));File.WriteAllText(levelFile,(string)logLevel.SelectedItem,new System.Text.UTF8Encoding(false));}catch(Exception ex){Error("Cannot save TUN log level: "+ex.Message);}};
   recoverTop=B("Recover",540,14,120,StartRecover);bridge=B("Elevated Check",670,14,135,()=>Begin("preflight_admin",Json.Map(),"preflight"));rescan=B("Rescan",815,14,120,()=>Begin("preflight",Json.Map(),"preflight"));
   network=L("Scanning local adapters and default routes...",24,52,912,38);
   baseLabel=L("Connection string (interconn://...) or HTTPS API base URL",24,94,540,22);api=I(24,118,912);
@@ -360,6 +360,11 @@ sealed class MainForm:Form {
   foreach(var c in new Control[]{profile,uplink,enable,forward,wg,allStop,apply,group,member,settings,copy})c.Enabled=true;
   wg.Visible=Json.Yes(v,"wg_configured");wgRunning=Json.Text(v,"wg")=="Running";wg.Text=wgRunning?"Stop WG (Stops Forward)":"Start WG";
   enable.Text="Start Forward";CredentialsVisible(false);
+  cachedLogStatus=v;RenderLogView();
+ }
+ object cachedLogStatus;
+ void RenderLogView(){
+  object v=cachedLogStatus;if(v==null)return;
   tunEvents=Json.Text(v,"tun_events")??"";string display=Json.Text(v,"path_probe");
   int pid=Json.Num(v,"log_pid");if(pid!=logPid){lastLogSeq=0;logPid=pid;}
   var recent=new List<string>();
@@ -371,10 +376,10 @@ sealed class MainForm:Form {
     if(seq>lastLogSeq+1)journal.Write("WARN","logging","buffer.gap",(seq-lastLogSeq-1)+" events no longer retained",stamp);
     journal.Write(level,comp,name,msg,stamp);lastLogSeq=seq;
    }
-   if(journal.Enabled(level))recent.Add(stamp.ToString("HH:mm:ss.fff")+"Z "+level+" "+comp+" "+name+" "+msg);
+   if((string)logLevel.SelectedItem!="Off" && NLog.LogLevel.FromString(level).Ordinal>=NLog.LogLevel.FromString((string)logLevel.SelectedItem).Ordinal)recent.Add(stamp.ToString("HH:mm:ss.fff")+"Z "+level+" "+comp+" "+name+" "+msg);
   }
   tunEvents+="\r\n"+String.Join("\r\n",recent);
-  if((string)logLevel.SelectedItem!="Off")display+="\r\n"+tunEvents;
+  display+="\r\n"+String.Join("\r\n",recent);
   if(!String.IsNullOrEmpty(display)&&detail.Text!=display){detail.Text=display;detail.SelectionStart=detail.TextLength;detail.ScrollToCaret();}
   if(Json.Text(v,"forward")=="Stopped"&&!String.IsNullOrEmpty(Json.Text(v,"forward_error")))detail.Text=Json.Text(v,"forward_error");
  }

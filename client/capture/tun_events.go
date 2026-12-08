@@ -5,10 +5,8 @@ package capture
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -36,40 +34,8 @@ func parseLevel(s string) int32 {
 	}
 }
 
-// Only read a bounded level selector; never write from the elevated capture helper.
-func WatchLogLevel(ctx context.Context) {
-	verbosity.Store(4)
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	path := filepath.Join(filepath.Dir(filepath.Dir(exe)), "data", "tun-log-level.txt")
-	read := func() {
-		f, err := os.Open(path)
-		if err != nil {
-			verbosity.Store(4)
-			return
-		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, 16))
-		if err == nil {
-			verbosity.Store(parseLevel(string(b)))
-		}
-	}
-	read()
-	go func() {
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				read()
-			}
-		}
-	}()
-}
+// View filtering belongs to the GUI; retain all levels in the broker ring.
+func WatchLogLevel(context.Context) { verbosity.Store(6) }
 func note(level int32, flow uint64, event string, target netip.AddrPort, start time.Time, direction string, n int64) {
 	v := verbosity.Load()
 	required := int32(2)

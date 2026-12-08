@@ -412,13 +412,24 @@ fn http_connect(
         stream,
         auth,
         open,
+        || Ok(()),
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
-fn http_connect_cancel(
+struct Permit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Permit {
+    fn take(pool: &std::sync::Arc<std::sync::atomic::AtomicUsize>, max: usize) -> io::Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        pool.fetch_update(Relaxed, Relaxed, |n| (n < max).then_some(n+1))
+            .map(|_| Self(pool.clone())).map_err(|_| io::Error::new(io::ErrorKind::WouldBlock,"connection pool exhausted"))
+    }
+}
+impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1,std::sync::atomic::Ordering::Relaxed); } }
+fn http_connect_cancel<G>(
     mut stream: TcpStream,
     auth: Option<&IngressAuth>,
     open: impl FnOnce(Target) -> io::Result<TcpStream>,
+    promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -493,6 +504,7 @@ fn http_connect_cancel(
             return Err(err);
         }
     };
+    let _session = promote()?;
     stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     relay_cancellable(stream, egress, stop)
 }
@@ -525,16 +537,18 @@ pub(super) fn handle_with_dns(
         auth,
         choose,
         answer,
+        || Ok(()),
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
-pub(super) fn handle_with_dns_cancel(
+pub(super) fn handle_with_dns_cancel<G>(
     mut stream: TcpStream,
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
     choose: impl Fn(Target) -> io::Result<(Route, Target)>,
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?; // Handshake uses blocking read_exact across protocol rounds.
@@ -549,6 +563,7 @@ pub(super) fn handle_with_dns_cancel(
             stream,
             auth,
             |dest| connect(choose(dest)?, dial, core),
+            promote,
             stop,
         );
     }
@@ -582,12 +597,14 @@ pub(super) fn handle_with_dns_cancel(
     };
     let dest = target(&mut stream, kind)?;
     if command == 3 {
+        let _session = promote()?;
         return super::udp::associate(stream, dest, dial, core, choose, answer, stop);
     }
     if dest.port == 0 {
         return Err(invalid());
     }
     if dest.port == 53 {
+        let _session = promote()?;
         stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
         loop {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -617,6 +634,7 @@ pub(super) fn handle_with_dns_cancel(
             return Err(e);
         }
     };
+    let _session = promote()?;
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
     relay_cancellable(stream, egress, stop)
 }
@@ -940,6 +958,7 @@ pub(super) fn supervise_bound_with_options(
             }
         });
     }
+    let established = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut saturated = false;
@@ -1024,11 +1043,11 @@ pub(super) fn supervise_bound_with_options(
                 Ok(Some((stream, _))) => {
                     accepted_any = true;
                     let state = Arc::clone(&state);
-                    let counter = Arc::clone(&count);
+                    let established = established.clone();
                     let auth = Arc::clone(&auth);
                     let dns = Arc::clone(&dns);
                     let stop = Arc::clone(&stop);
-                    count.fetch_add(1, Ordering::Relaxed);
+                    let handshake = Permit::take(&count,64).map_err(error)?;
                     if std::thread::Builder::new()
                         .spawn(move || {
                             let result = handle_with_dns_cancel(
@@ -1048,15 +1067,16 @@ pub(super) fn supervise_bound_with_options(
                                 |query| {
                                     dns.answer(&state.0.inspect(Clone::clone)?, &state.1, addr, query)
                                 },
+                                move || { let relay = Permit::take(&established,512)?; drop(handshake); Ok(relay) },
                                 &stop,
                             );
                             if result.is_err() { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Handshake); }
-                            counter.fetch_sub(1, Ordering::Relaxed);
+
                         })
                         .is_err()
                     {
                         super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Spawn);
-                        count.fetch_sub(1, Ordering::Relaxed);
+
                     }
                 }
 
