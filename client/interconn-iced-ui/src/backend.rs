@@ -607,6 +607,14 @@ pub fn execute_elevated_probe(exe: PathBuf) -> Result<BackendReply, String> {
     res
 }
 
+pub fn active_broker_pid(broker_slot: &SharedBroker) -> Option<u32> {
+    broker_slot
+        .child
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.pid))
+}
+
 pub fn shutdown_shared_broker(broker_slot: SharedBroker) -> Result<(), String> {
     let mut guard = broker_slot.child.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
     if let Some(b) = guard.as_mut() { b.shutdown()?; }

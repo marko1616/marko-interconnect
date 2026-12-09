@@ -583,6 +583,10 @@ pub fn entry(manifest: &str) -> Result<(), String> {
     if args.get(1).map(String::as_str) == Some("--portable-recover") {
         return portable::recover_elevated(manifest);
     }
+    if args.get(1).map(String::as_str) == Some("--portable-kill") {
+        let csv = args.get(2).ok_or("missing PID list for --portable-kill")?;
+        return portable::debug_kill_elevated(csv, manifest);
+    }
     if args.get(1).map(String::as_str) == Some("--install") {
         let _install = marko_windows_selector_pipe::InstallationGuard::acquire().map_err(error)?;
         let path = PathBuf::from(args.get(2).ok_or("missing pending installation")?);
@@ -645,6 +649,8 @@ pub fn entry(manifest: &str) -> Result<(), String> {
                         "preflight" => portable::inventory(manifest),
                         "connect" => task("connect", v, manifest),
                         "recover" => portable::recover(manifest),
+                        "debug-inspect" => portable::debug_inspect(&v, manifest),
+                        "debug-kill" => portable::debug_kill(&v, manifest),
                         _ => Err("Portable control requires the broker process owned by this window".into()),
                     }
                 } else {

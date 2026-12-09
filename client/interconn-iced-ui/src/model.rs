@@ -302,6 +302,71 @@ impl LogEntry {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DebugProcessItem {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub owned_folder: bool,
+    pub elevated: bool,
+    pub tracked: bool,
+    pub active_broker: bool,
+    pub stray: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DebugAdapterItem {
+    pub name: String,
+    pub index: u64,
+    pub up: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DebugInspectReport {
+    pub processes: Vec<DebugProcessItem>,
+    pub adapters: Vec<DebugAdapterItem>,
+}
+
+impl DebugInspectReport {
+    pub fn parse(v: &Value) -> Self {
+        let processes = v["processes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| DebugProcessItem {
+                        pid: p["pid"].as_u64().unwrap_or(0) as u32,
+                        name: p["name"].as_str().unwrap_or("").to_owned(),
+                        path: p["path"].as_str().unwrap_or("").to_owned(),
+                        owned_folder: p["owned_folder"].as_bool().unwrap_or(false),
+                        elevated: p["elevated"].as_bool().unwrap_or(false),
+                        tracked: p["tracked"].as_bool().unwrap_or(false),
+                        active_broker: p["active_broker"].as_bool().unwrap_or(false),
+                        stray: p["stray"].as_bool().unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let adapters = v["adapters"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| DebugAdapterItem {
+                        name: a["name"].as_str().unwrap_or("").to_owned(),
+                        index: a["index"].as_u64().unwrap_or(0),
+                        up: a["up"].as_bool().unwrap_or(false),
+                        reason: a["reason"].as_str().unwrap_or("").to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            processes,
+            adapters,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RendererChoice {
     #[default]

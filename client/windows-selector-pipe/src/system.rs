@@ -32,6 +32,24 @@ pub fn is_trusted_install_owner(sid: &str) -> bool {
 /// Access mask bits that allow modifying files, directories, ACLs, or ownership.
 pub const UNTRUSTED_WRITE_RIGHTS: u32 = 0x000D_0156;
 
+/// Executables that portable debug inspect/kill is permitted to target.
+pub fn is_debug_runtime_exe(name: &str) -> bool {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case("sing-box.exe")
+        || base.eq_ignore_ascii_case("marko-capture.exe")
+        || base.eq_ignore_ascii_case("interconn-client.exe")
+}
+
+/// Snapshot entry for a live Windows process matching our runtime executables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub image_path: Option<String>,
+    pub access_denied: bool,
+}
+
 #[cfg(windows)]
 mod win {
     use super::{is_trusted_install_owner, normalize_machine_guid, UNTRUSTED_WRITE_RIGHTS};
@@ -100,7 +118,80 @@ mod win {
         fn GetCurrentProcess() -> Handle;
         fn LocalFree(mem: Handle) -> Handle;
         fn CreateDirectoryW(path: *const u16, attrs: *const SecurityAttributes) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(process: Handle, code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+        fn CreateJobObjectW(attrs: Handle, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: Handle,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<ProcessEntry32W>() == 568);
+        assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+    };
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -641,13 +732,143 @@ mod win {
         }
         Ok(())
     }
+
+    /// Holds a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    /// Every child process spawned by the attached process is automatically terminated
+    /// by the OS kernel if this process exits or is killed abnormally.
+    pub struct KillOnCloseJob(#[allow(dead_code)] OwnedHandle);
+
+    impl KillOnCloseJob {
+        pub fn attach_current_process() -> io::Result<Self> {
+            let job = unsafe { CreateJobObjectW(null_mut(), null()) };
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = unsafe { OwnedHandle::from_raw_handle(job) };
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)
+            info.basic_limit_information.limit_flags = 0x2000;
+            // JobObjectExtendedLimitInformation = 9
+            if unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    9,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(job))
+        }
+    }
+
+    fn query_image_path(pid: u32) -> (Option<String>, bool) {
+        // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        let h = unsafe { OpenProcess(0x1000, 0, pid) };
+        if h.is_null() {
+            let denied = io::Error::last_os_error().raw_os_error() == Some(5);
+            return (None, denied);
+        }
+        let h = unsafe { OwnedHandle::from_raw_handle(h) };
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(h.as_raw_handle(), 0, buf.as_mut_ptr(), &mut len) }
+            == 0
+        {
+            return (None, false);
+        }
+        let path = OsString::from_wide(&buf[..len as usize])
+            .to_string_lossy()
+            .into_owned();
+        (Some(path), false)
+    }
+
+    /// Lists all live Windows processes whose executable name matches one of our runtime binaries.
+    pub fn list_runtime_processes() -> io::Result<Vec<super::RuntimeProcessEntry>> {
+        // TH32CS_SNAPPROCESS = 0x2
+        let snap = unsafe { CreateToolhelp32Snapshot(0x2, 0) };
+        if snap.is_null() || snap == (-1isize) as Handle {
+            return Err(io::Error::last_os_error());
+        }
+        let snap = unsafe { OwnedHandle::from_raw_handle(snap) };
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut out = Vec::new();
+        if unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) } == 0 {
+            return Ok(out);
+        }
+        loop {
+            let len = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let exe_name = OsString::from_wide(&entry.sz_exe_file[..len])
+                .to_string_lossy()
+                .into_owned();
+            if super::is_debug_runtime_exe(&exe_name) {
+                let (image_path, access_denied) = query_image_path(entry.th32_process_id);
+                out.push(super::RuntimeProcessEntry {
+                    pid: entry.th32_process_id,
+                    parent_pid: entry.th32_parent_process_id,
+                    exe_name,
+                    image_path,
+                    access_denied,
+                });
+            }
+            if unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) } == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Terminates a single allowlisted runtime process by PID.
+    /// Returns `Ok(true)` if terminated, `Ok(false)` if already exited, or `Err` (including PermissionDenied).
+    pub fn terminate_runtime_process(pid: u32) -> io::Result<bool> {
+        if pid == 0 || pid == std::process::id() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to terminate PID 0 or self",
+            ));
+        }
+        let listed = list_runtime_processes()?;
+        if !listed.iter().any(|p| p.pid == pid) {
+            return Ok(false);
+        }
+        // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x00100000)
+        let h = unsafe { OpenProcess(0x0010_0001, 0, pid) };
+        if h.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(87) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        let h = unsafe { OwnedHandle::from_raw_handle(h) };
+        if unsafe { TerminateProcess(h.as_raw_handle(), 1) } == 0 {
+            let err = io::Error::last_os_error();
+            if unsafe { WaitForSingleObject(h.as_raw_handle(), 500) } == 0 {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        let _ = unsafe { WaitForSingleObject(h.as_raw_handle(), 5000) };
+        Ok(true)
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
     current_user_sid, dpapi_protect, dpapi_unprotect, grant_service_operator_acl,
-    is_administrator, machine_guid, prepare_protected_root, program_data_root,
-    verify_protected_dir, verify_protected_root,
+    is_administrator, list_runtime_processes, machine_guid, prepare_protected_root,
+    program_data_root, terminate_runtime_process, verify_protected_dir, verify_protected_root,
+    KillOnCloseJob,
 };
 
 #[cfg(test)]
@@ -670,5 +891,16 @@ mod tests {
         assert!(is_trusted_install_owner("S-1-5-32-544"));
         assert!(!is_trusted_install_owner("S-1-5-32-545"));
         assert!(!is_trusted_install_owner("S-1-5-21-1-2-3-1001"));
+    }
+
+    #[test]
+    fn debug_runtime_exe_allowlist_blocks_unrelated_binaries() {
+        assert!(is_debug_runtime_exe("sing-box.exe"));
+        assert!(is_debug_runtime_exe(r"C:\Interconn\bin\SING-BOX.EXE"));
+        assert!(is_debug_runtime_exe("marko-capture.exe"));
+        assert!(is_debug_runtime_exe("interconn-client.exe"));
+        assert!(!is_debug_runtime_exe("explorer.exe"));
+        assert!(!is_debug_runtime_exe("svchost.exe"));
+        assert!(!is_debug_runtime_exe("interconn-iced-ui.exe"));
     }
 }

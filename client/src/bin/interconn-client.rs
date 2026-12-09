@@ -17,7 +17,7 @@ fn main() {
                 );
                 1
             }
-            Some("--portable-broker" | "--portable-probe" | "--portable-recover") => {
+            Some("--portable-broker" | "--portable-probe" | "--portable-recover" | "--portable-kill") => {
                 // Never block on a modal dialog: exit promptly with a structured stage code
                 // and sanitized stderr so the parent GUI observes failure without timing out.
                 let single = e.replace(['\r', '\n'], " ");

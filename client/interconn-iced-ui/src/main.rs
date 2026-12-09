@@ -18,8 +18,9 @@ use overlay_scrollable::{self as scrollable, scrollable};
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
     format_bytes, format_duration_ms, format_rate, now_epoch_ms,
-    parse_candidates, validate_mixed_inputs, DraftMixed, DraftSettings, LogEntry, LogLevel,
-    NavPage, RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
+    parse_candidates, validate_mixed_inputs, DebugInspectReport, DraftMixed, DraftSettings,
+    LogEntry, LogLevel, NavPage, RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot,
+    UplinkCandidate,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -112,6 +113,10 @@ enum Message {
     CopyDetails,
     RestartCapture,
     SetCaptureRetries(u8),
+    DebugInspectClicked,
+    DebugOpenAndInspect,
+    DebugKillPid(u32),
+    DebugKillAllStray,
     ViewportChanged(ListKind, f32, f32),
     // Async backend results & lifecycle
     TaskFinished {
@@ -280,6 +285,7 @@ struct InterconnApp {
     proxy_viewport: ListViewport,
     status_samples: u64,
     list_update_us: u128,
+    debug_report: Option<DebugInspectReport>,
 }
 
 impl InterconnApp {
@@ -297,6 +303,7 @@ impl InterconnApp {
             boot_renderer_choice: saved_renderer,
             renderer_logged: false,
             page: NavPage::Dashboard,
+            debug_report: None,
 
             service_mode: false,
             installed: false,
@@ -521,6 +528,19 @@ impl InterconnApp {
                 },
             )
         }
+    }
+
+    fn start_debug_inspect(&mut self) -> Task<Message> {
+        if self.busy_label.is_some() || self.service_mode {
+            return Task::none();
+        }
+        let broker_pid = backend::active_broker_pid(&self.broker);
+        self.busy_label = Some("Inspecting runtime processes and adapters...".into());
+        self.spawn_oneshot(
+            "debug-inspect",
+            json!({"broker_pid": broker_pid}),
+            "debug-inspect",
+        )
     }
 
     fn spawn_elevated_probe(&mut self) -> Task<Message> {
@@ -1199,6 +1219,44 @@ impl InterconnApp {
                 self.busy_label = Some("Updating capture retry limit…".into());
                 self.spawn_portable_or_service("control", json!({"op":"set_capture_retries","retries":retries}), "capture-debug", false)
             }
+            Message::DebugOpenAndInspect => {
+                self.page = NavPage::Settings;
+                self.start_debug_inspect()
+            }
+            Message::DebugInspectClicked => self.start_debug_inspect(),
+            Message::DebugKillPid(pid) => {
+                if self.busy_label.is_some() || self.service_mode {
+                    return Task::none();
+                }
+                self.busy_label = Some(format!("Terminating PID {pid}..."));
+                self.spawn_oneshot("debug-kill", json!({"pid": pid}), "debug-kill")
+            }
+            Message::DebugKillAllStray => {
+                if self.busy_label.is_some() || self.service_mode {
+                    return Task::none();
+                }
+                let pids: Vec<u32> = self
+                    .debug_report
+                    .as_ref()
+                    .map(|r| {
+                        r.processes
+                            .iter()
+                            .filter(|p| p.stray || (!p.active_broker && !p.tracked))
+                            .map(|p| p.pid)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if pids.is_empty() {
+                    self.banner = Some((
+                        BannerKind::Info,
+                        "No Stray Processes".into(),
+                        "Run Inspect first or there are no stray processes to terminate.".into(),
+                    ));
+                    return Task::none();
+                }
+                self.busy_label = Some(format!("Terminating {} stray process(es)...", pids.len()));
+                self.spawn_oneshot("debug-kill", json!({"pids": pids}), "debug-kill")
+            }
             Message::PollTick => {
                 if self.busy_label.is_some() || self.closing {
                     return Task::none();
@@ -1587,6 +1645,28 @@ impl InterconnApp {
                 }
             }
             "capture-debug" => return self.spawn_portable_or_service("control", json!({"op":"status"}), "status", false),
+            "debug-inspect" => {
+                let report = DebugInspectReport::parse(&v);
+                let proc_n = report.processes.len();
+                let stray_n = report.processes.iter().filter(|p| p.stray).count();
+                let ad_n = report.adapters.len();
+                self.debug_report = Some(report);
+                self.push_local_log(
+                    LogLevel::Info,
+                    "debug",
+                    "debug.inspect",
+                    format!("processes={proc_n} stray={stray_n} adapters={ad_n}"),
+                );
+            }
+            "debug-kill" => {
+                let summary = v["summary"]
+                    .as_str()
+                    .unwrap_or("Runtime process termination finished.")
+                    .to_owned();
+                self.banner = Some((BannerKind::Success, "Process Cleanup".into(), summary.clone()));
+                self.push_local_log(LogLevel::Info, "debug", "debug.kill", summary);
+                return self.start_debug_inspect();
+            }
             "nodes" | "select" => {
                 let parsed = SelectorNodes::parse(&v);
                 if !parsed.groups.contains_key(&self.selected_group) {
@@ -2158,7 +2238,21 @@ impl InterconnApp {
                 }
                 actions = actions.push(button(text(if self.details_open { "Hide details" } else { "Details" }).size(12))
                     .style(theme::secondary_btn(p)).on_press(Message::ToggleDetails));
-                if self.recovery_needed {
+                let suggest_recover = self.recovery_needed
+                    || (!self.service_mode
+                        && (summary.contains("already exists")
+                            || summary.contains("leftover")
+                            || summary.contains("collision")
+                            || summary.contains("Recover")));
+                if suggest_recover && !self.service_mode {
+                    actions = actions.push(
+                        button(text("Debug").size(12))
+                            .padding(Padding::from([5, 10]))
+                            .style(theme::secondary_btn(p))
+                            .on_press(Message::DebugOpenAndInspect),
+                    );
+                }
+                if suggest_recover {
                     actions = actions.push(
                         button(text("Recover").size(12))
                             .padding(Padding::from([5, 10]))
@@ -3627,19 +3721,158 @@ impl InterconnApp {
         .padding(16)
         .style(theme::danger_card_container(p));
 
-        let mut debug = column![text("Debug — TUN Capture").size(14).font(font_ui(Weight::Semibold)),
-            text("Automatic restarts per 10 minutes (0 disables auto-retry). Applies to this portable session.")
-                .size(12).color(p.text_secondary),
-            row![
-                pick_list(RETRY_OPTIONS.to_vec(), Some(self.capture_retries), Message::SetCaptureRetries),
-                text(format!("State: {}  •  Attempts: {}", if self.capture_phase.is_empty() { "idle" } else { &self.capture_phase }, self.capture_attempts)).size(12)
-            ].spacing(10).align_y(Alignment::Center)];
-        if matches!(self.capture_phase.as_str(), "stopped" | "waiting") && self.forward_running {
-            debug = debug.push(button(text("Restart TUN only")).on_press(Message::RestartCapture));
+        let mut debug = column![
+            text("Debug — Processes, Recovery & TUN")
+                .size(14)
+                .font(font_ui(Weight::Semibold)),
+            text("Inspect stray sing-box / capture processes or WireGuard/TUN adapters, kill stuck instances, or run Recover.")
+                .size(12)
+                .color(p.text_secondary),
+            {
+                let stray_count = self
+                    .debug_report
+                    .as_ref()
+                    .map(|r| r.processes.iter().filter(|x| x.stray).count())
+                    .unwrap_or(0);
+                let mut btns = row![
+                    button(text("Inspect Processes").size(12))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::DebugInspectClicked),
+                    button(text("Recover Leftover State").size(12))
+                        .padding(Padding::from([7, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::RecoverClicked),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if stray_count > 0 {
+                    btns = btns.push(
+                        button(text(format!("Kill Stray ({stray_count})")).size(12))
+                            .padding(Padding::from([7, 12]))
+                            .style(theme::danger_btn(p, false))
+                            .on_press(Message::DebugKillAllStray),
+                    );
+                }
+                btns
+            },
+        ]
+        .spacing(8);
+
+        if let Some(report) = &self.debug_report {
+            if report.processes.is_empty() && report.adapters.is_empty() {
+                debug = debug.push(
+                    text("Clean: no sing-box / capture processes or WireGuard/TUN adapters detected.")
+                        .size(12)
+                        .color(p.success),
+                );
+            } else {
+                let mut list = column![].spacing(6);
+                for proc_item in &report.processes {
+                    let mut tags = Vec::new();
+                    if proc_item.active_broker {
+                        tags.push("active broker");
+                    } else if proc_item.tracked {
+                        tags.push("tracked");
+                    } else if proc_item.stray {
+                        tags.push("stray");
+                    }
+                    if proc_item.elevated {
+                        tags.push("elevated");
+                    } else if proc_item.owned_folder {
+                        tags.push("this folder");
+                    }
+                    let tag_str = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{}]", tags.join(", "))
+                    };
+                    let mut line = row![
+                        text(format!("PID {}  {}{}", proc_item.pid, proc_item.name, tag_str))
+                            .size(12)
+                            .font(self.mono_font.font())
+                            .color(if proc_item.stray { p.danger } else { p.text_primary })
+                            .width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if !proc_item.active_broker {
+                        line = line.push(
+                            button(text("Kill").size(11))
+                                .padding(Padding::from([4, 10]))
+                                .style(theme::danger_btn(p, false))
+                                .on_press(Message::DebugKillPid(proc_item.pid)),
+                        );
+                    }
+                    list = list.push(line);
+                }
+                for ad in &report.adapters {
+                    let st = if ad.up { "up" } else { "down" };
+                    list = list.push(
+                        text(format!(
+                            "Adapter {}  (ifIndex={}, {})",
+                            ad.name, ad.index, st
+                        ))
+                        .size(12)
+                        .font(self.mono_font.font())
+                        .color(p.warning),
+                    );
+                }
+                debug = debug.push(
+                    container(list)
+                        .width(Length::Fill)
+                        .padding(10)
+                        .style(theme::canvas_container(p)),
+                );
+            }
+        }
+
+        if self.installed {
+            debug = debug
+                .push(iced::widget::horizontal_rule(1))
+                .push(
+                    text("TUN Capture Auto-Restart (per 10 min; 0 disables auto-retry)")
+                        .size(12)
+                        .color(p.text_secondary),
+                )
+                .push(
+                    row![
+                        pick_list(
+                            RETRY_OPTIONS.to_vec(),
+                            Some(self.capture_retries),
+                            Message::SetCaptureRetries,
+                        ),
+                        text(format!(
+                            "State: {}  •  Attempts: {}",
+                            if self.capture_phase.is_empty() {
+                                "idle"
+                            } else {
+                                &self.capture_phase
+                            },
+                            self.capture_attempts
+                        ))
+                        .size(12),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            if matches!(self.capture_phase.as_str(), "stopped" | "waiting") && self.forward_running {
+                debug = debug.push(
+                    button(text("Restart TUN only").size(12))
+                        .padding(Padding::from([6, 12]))
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::RestartCapture),
+                );
+            }
         }
         let mut content = column![header, routing_card, mixed_card, tools_card].spacing(14);
-        if !self.service_mode && self.installed {
-            content = content.push(container(debug.spacing(8)).width(Length::Fill).padding(16).style(theme::card_container(p)));
+        if !self.service_mode {
+            content = content.push(
+                container(debug)
+                    .width(Length::Fill)
+                    .padding(16)
+                    .style(theme::card_container(p)),
+            );
         }
         let content = content
             .push(danger_card)
