@@ -93,7 +93,7 @@ sealed class MainForm:Form {
      var owner=session;
      await System.Threading.Tasks.Task.Run(()=>owner.Dispose());
      session=null;
-     ClearRuntimeStateFile();
+
      closeReady=true;Close();
     }catch(Exception ex){closing=false;timer.Start();Error(ex.Message);}
    }
@@ -181,9 +181,9 @@ sealed class MainForm:Form {
     if(session!=null&&elevate&&!session.Elevated){
      if(!Confirm("This operation requires UAC elevation; this portable session will stop briefly and start an elevated broker for this folder only (no Windows service installed). Continue?"))return;
      resumeAfterConfigure=op=="configure"&&forwardRunning;Enabled=false;
-     try{var previous=session;await System.Threading.Tasks.Task.Run(()=>previous.Dispose());session=null;ClearRuntimeStateFile();}finally{Enabled=true;}
+     try{var previous=session;await System.Threading.Tasks.Task.Run(()=>previous.Dispose());session=null;}finally{Enabled=true;}
     }
-    if(session==null){session=new PortableSession(exe,elevate);RecordBrokerStart(session);}
+    if(session==null){session=new PortableSession(exe,elevate);}
     job=new Worker(session,action,payload,kind);
     if(action=="install"||op=="configure")job.Stage="Validating uplink path and applying settings";
    }else if(!serviceMode&&action=="preflight_admin"){
@@ -222,7 +222,6 @@ sealed class MainForm:Form {
   }
   End(w);object reply;try{reply=Json.Read(output);}catch{TaskError(w.Kind,PortablePipePolicy.FormatInvalidJsonError(w.IsPipeSession));return;}
   Store(Json.Get(reply,"storage"));
-  SaveRuntimeState(Json.Get(reply,"instance_state"));
   if(!Json.Yes(reply,"ok")){
    string errText=Json.Text(reply,"error");
    if(errText.IndexOf("Recover",StringComparison.OrdinalIgnoreCase)>=0)HighlightRecover(true);
@@ -388,27 +387,6 @@ sealed class MainForm:Form {
  void RenderMembers(){member.Items.Clear();if(group.SelectedIndex<0)return;var g=Json.Get(Json.Get(nodes,"groups"),Convert.ToString(group.SelectedItem));object selected=Json.Get(g,"selected");int i=0,chosen=-1;foreach(var m in Json.Arr(Json.Get(g,"members"))){member.Items.Add(MemberText(m));if(Json.Codec.Serialize(m)==Json.Codec.Serialize(selected))chosen=i;i++;}member.SelectedIndex=chosen;}
  string Data(string name){string path=PortableLayout.Data(exe,name);Directory.CreateDirectory(Path.GetDirectoryName(path));return path;}
  void Atomic(string name,object value){string dest=Data(name),temp=dest+"."+Guid.NewGuid().ToString("N")+".tmp";File.WriteAllText(temp,Json.Codec.Serialize(value),new System.Text.UTF8Encoding(false));if(File.Exists(dest))File.Replace(temp,dest,null);else File.Move(temp,dest);}
- void RecordBrokerStart(PortableSession s){
-  if(serviceMode||s==null)return;
-  try{
-   Atomic("runtime-state.json",Json.Map(
-    "schema",1,
-    "root_dir",PortableLayout.Root(exe),
-    "run_id",s.Nonce,
-    "clean_exit",false,
-    "broker",Json.Map("role","broker","pid",s.Process.Id,"create_time",s.BrokerCreateTime,"image",s.BrokerImage),
-    "children",new object[0],
-    "capture_adapter",null));
-  }catch{}
- }
- void SaveRuntimeState(object state){
-  if(serviceMode||state==null)return;
-  try{
-   if(Json.Yes(state,"clean_exit"))ClearRuntimeStateFile();
-   else Atomic("runtime-state.json",state);
-  }catch{}
- }
- void ClearRuntimeStateFile(){try{string p=Data("runtime-state.json");if(File.Exists(p))File.Delete(p);}catch{}}
  void Store(object storage){if(storage==null||serviceMode)return;Atomic("session.json",Json.Map("credential",Json.Text(storage,"credential")));Atomic("preferences.json",Json.Get(storage,"preferences"));}
  object PrefsOrNull(){try{return Prefs();}catch{return Json.Map("mode",tunCheck.Checked?"capture":"proxy","tun_capture",tunCheck.Checked);}}
  void SaveDraft(){

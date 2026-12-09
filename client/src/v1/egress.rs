@@ -206,7 +206,7 @@ impl Binding {
     }
     // Dropping the sender ends this diagnostic timer. Never wait for a helper on a traffic thread.
     #[cfg(any(windows,test))]
-    pub(super) fn observe_uplink(self, role: &'static str) -> std::sync::mpsc::Sender<()> {
+    pub(super) fn observe_uplink(self: std::sync::Arc<Self>, role: &'static str) -> std::sync::mpsc::Sender<()> {
         use std::{sync::mpsc, time::{Duration,Instant}};
         let (tx,rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("uplink-diagnostic".into()).spawn(move || {

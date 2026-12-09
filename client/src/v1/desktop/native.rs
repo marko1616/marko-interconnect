@@ -369,6 +369,8 @@ fn request(req: Request) -> Result<Value, String> {
             )?;
             Ok(json!("Forward stopped; WireGuard kept running"))
         }
+        Request::RestartCapture | Request::SetCaptureRetries { .. } =>
+            Err("Capture debug controls require portable mode".into()),
         Request::StopAll | Request::StopWg => {
             super::lifecycle::stop(
                 &mut NativeControl {

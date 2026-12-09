@@ -459,6 +459,7 @@ impl PortableBrokerStage {
             Self::RuntimeLock => 25,
             Self::PipeCreate => 26,
             Self::PipePoll => 27,
+            Self::RecoveryRequired => 28,
         }
     }
     pub const fn tag(self) -> &'static str {
@@ -470,6 +471,7 @@ impl PortableBrokerStage {
             Self::RuntimeLock => "runtime-lock",
             Self::PipeCreate => "pipe-create",
             Self::PipePoll => "pipe-poll",
+            Self::RecoveryRequired => "recovery-required",
         }
     }
     pub fn format_error(self, detail: impl std::fmt::Display) -> String {
@@ -486,6 +488,7 @@ impl PortableBrokerStage {
             "runtime-lock" => Some(Self::RuntimeLock),
             "pipe-create" => Some(Self::PipeCreate),
             "pipe-poll" => Some(Self::PipePoll),
+            "recovery-required" => Some(Self::RecoveryRequired),
             _ => None,
         }
     }
@@ -505,6 +508,7 @@ fn portable_broker_stage_tags_and_exit_codes_roundtrip() {
         (PortableBrokerStage::RuntimeLock, 25, "runtime-lock"),
         (PortableBrokerStage::PipeCreate, 26, "pipe-create"),
         (PortableBrokerStage::PipePoll, 27, "pipe-poll"),
+        (PortableBrokerStage::RecoveryRequired, 28, "recovery-required"),
     ];
     for (stage, code, tag) in stages {
         assert_eq!(stage.exit_code(), code);

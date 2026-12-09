@@ -51,6 +51,8 @@ pub enum Request {
     StartWg,
     StopWg,
     StopAll,
+    RestartCapture,
+    SetCaptureRetries { retries: u8 },
     Configure {
         preferences: Preferences,
         #[serde(default)]
@@ -93,6 +95,7 @@ pub enum PortableBrokerStage {
     RuntimeLock,
     PipeCreate,
     PipePoll,
+    RecoveryRequired,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

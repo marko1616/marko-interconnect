@@ -268,7 +268,7 @@ pub(super) fn wg_process_owned_with_pid(
 ) -> Result<(), &'static str> {
     let spawn = |action| -> Result<forward::Running, &'static str> {
         use std::os::windows::process::CommandExt;
-        let mut child = forward::Running(
+        let mut child = forward::Running::new(
             Command::new(exe)
                 .args([action, "-c", "stdin"])
                 .creation_flags(0x08000000)
@@ -277,10 +277,9 @@ pub(super) fn wg_process_owned_with_pid(
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|_| "WG core unavailable")?,
+            super::diagnostics::secrets(config),
+            if action == "check" { "wg-check" } else { "wg" },
         );
-        if let Some(stderr) = child.0.stderr.take() {
-            super::diagnostics::capture(stderr, super::diagnostics::secrets(config), "WG core");
-        }
         serde_json::to_writer(child.0.stdin.take().ok_or("WG core has no stdin")?, config)
             .map_err(|_| "WG config input failed")?;
         Ok(child)
@@ -323,7 +322,7 @@ pub(super) fn wg_process_owned_with_pid(
         Vec::new()
     };
     ready()?;
-    let _monitor = binding.map(|b| b.observe_uplink("WG"));
+    let _monitor = binding.map(|b| Arc::new(b).observe_uplink("WG"));
     while !stop.load(Ordering::Relaxed) {
         if let Some(pipe) = &mut status_pipe {
             pipe.poll(|r| {

@@ -22,6 +22,7 @@ const NODE_TYPES: &[&str] = &[
 ];
 
 pub(super) type WgCheck = std::sync::Arc<dyn Fn(&Policy) -> bool + Send + Sync>;
+#[derive(Clone)]
 pub struct Pair {
     pub(super) wg_check: Option<WgCheck>,
     policy: Policy,

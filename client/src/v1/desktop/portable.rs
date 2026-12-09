@@ -4,8 +4,12 @@ use super::super::{
     RuntimeState, VerifiedMixedListener,
 };
 use super::*;
-use fs2::FileExt;
+#[path = "portable_files.rs"]
+mod files;
+use files::RuntimeFiles;
+use marko_windows_selector_pipe::UserFiles;
 use std::sync::{mpsc, Mutex};
+use crate::v1::diagnostics;
 
 fn home() -> Result<PathBuf, String> {
     Ok(std::env::current_exe()
@@ -224,6 +228,13 @@ pub(super) fn recover_elevated(manifest: &str) -> Result<(), String> {
 pub(super) fn recover(manifest: &str) -> Result<Value, String> {
     eprintln!("MARKO_STAGE:Verifying portable components for recovery");
     let _payload = verify_payload(manifest)?;
+    let root = home()?;
+    let directory = root.join("data");
+    std::fs::create_dir_all(&directory).map_err(error)?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(directory.join("runtime.lock")).map_err(error)?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|e| format!("Cannot recover while the portable directory is in use: {e}"))?;
     eprintln!("MARKO_STAGE:Inspecting this folder's runtime state and owned processes");
     let t = topology(&payload("marko-capture.exe")?)?;
     let plan = build_recovery_plan(&t)?;
@@ -323,7 +334,10 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }));
     }
     let state_path = home()?.join("data/runtime-state.json");
-    if state_path.exists() {
+    if let Some(current) = files::read(&state_path).map_err(error)? {
+        if plan.run_id.as_deref() != Some(current.run_id.as_str()) {
+            return Err("Recovery receipt changed during cleanup; kept the new record".into());
+        }
         std::fs::remove_file(&state_path).map_err(error)?;
         cleaned.push("Cleared data/runtime-state.json crash marker".into());
     }
@@ -339,6 +353,7 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
 struct Owned {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
+    failure: Arc<Mutex<Option<String>>>,
 }
 impl Owned {
     fn running(&self) -> bool {
@@ -365,11 +380,15 @@ fn spawn(
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let (tx, rx) = mpsc::channel();
+    let failure = Arc::new(Mutex::new(None));
+    let report = failure.clone();
     let mut owned = Owned {
         stop,
+        failure,
         thread: Some(thread::spawn(move || {
             let result = run(signal, tx.clone());
             if let Err(e) = &result {
+                if let Ok(mut detail) = report.lock() { *detail = Some(e.clone()); }
                 let _ = tx.send(Err(e.clone()));
             }
             result
@@ -407,60 +426,55 @@ fn receipt_for(role: &str, pid: u32, fallback_image: &Path) -> ProcessReceipt {
         },
     }
 }
+struct RunReceipts {
+    files: Arc<RuntimeFiles>,
+    root_dir: String,
+    nonce: String,
+    broker: ProcessReceipt,
+}
+impl RunReceipts {
+    fn write(&self, live: &LiveReceipts) -> Result<(), String> {
+        let state = RuntimeState {
+            schema: 1,
+            root_dir: self.root_dir.clone(),
+            run_id: self.nonce.clone(),
+            clean_exit: false,
+            broker: Some(self.broker.clone()),
+            children: [&live.core, &live.capture, &live.wg].into_iter().flatten().cloned().collect(),
+            capture_adapter: live.capture_adapter.clone(),
+        };
+        let result = self.files.write(&state);
+        diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "broker", "runtime_state.write",
+            format!("run={} pid={} {}", self.nonce, self.broker.pid, result.as_ref().err().map_or_else(|| "written".into(), error)));
+        result.map_err(error)
+    }
+}
 struct Broker {
     installation: Option<Installation>,
     guid: String,
     nonce: String,
     sid: String,
-    root_dir: String,
-    broker_receipt: ProcessReceipt,
+    receipts: Arc<RunReceipts>,
     forward: Option<Owned>,
     wg: Option<Owned>,
     wg_receipt: Arc<Mutex<Option<Vec<u8>>>>,
     live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
+    capture_control: Arc<crate::v1::capture::CaptureControl>,
 }
 impl Broker {
-    fn runtime_state_value(&self, clean_exit: bool) -> Value {
-        let mut children = Vec::new();
-        let mut capture_adapter = None;
-        if let Ok(live) = self.live.lock() {
-            if self.forward.as_ref().is_some_and(Owned::running) {
-                if let Some(c) = &live.core {
-                    children.push(c.clone());
-                }
-                if let Some(c) = &live.capture {
-                    children.push(c.clone());
-                }
-                capture_adapter = live.capture_adapter.clone();
-            }
-            if self.wg.as_ref().is_some_and(Owned::running) {
-                if let Some(c) = &live.wg {
-                    children.push(c.clone());
-                }
-            }
-        }
-        serde_json::to_value(RuntimeState {
-            schema: 1,
-            root_dir: self.root_dir.clone(),
-            run_id: self.nonce.clone(),
-            clean_exit,
-            broker: Some(self.broker_receipt.clone()),
-            children,
-            capture_adapter,
-        })
-        .unwrap_or(Value::Null)
-    }
     fn stop_forward(&mut self) -> Result<(), String> {
         let res = if let Some(mut x) = self.forward.take() {
             x.stop()
         } else {
             Ok(())
         };
-        if let Ok(mut live) = self.live.lock() {
+        if res.is_ok() {
+            let mut live = self.live.lock().map_err(error)?;
             live.core = None;
             live.capture = None;
             live.capture_adapter = None;
+            self.receipts.write(&live)?;
         }
         res
     }
@@ -471,14 +485,17 @@ impl Broker {
             Ok(())
         };
         *self.wg_receipt.lock().map_err(error)? = None;
-        if let Ok(mut live) = self.live.lock() {
+        if res.is_ok() {
+            let mut live = self.live.lock().map_err(error)?;
             live.wg = None;
+            self.receipts.write(&live)?;
         }
         res
     }
     fn stop_all(&mut self) -> Result<(), String> {
-        self.stop_forward()?;
-        self.stop_wg()
+        let forward = self.stop_forward();
+        let wg = self.stop_wg();
+        forward.and(wg)
     }
     fn i(&self) -> Result<&Installation, String> {
         self.installation
@@ -551,6 +568,7 @@ impl Broker {
         let live = self.live.clone();
         let exe = payload("sing-box.exe")?;
         let exe_for_receipt = exe.clone();
+        let receipts = self.receipts.clone();
         self.wg = Some(spawn(move |stop, ready| {
             struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
             impl Drop for Clear {
@@ -577,6 +595,7 @@ impl Broker {
                 move |pid| {
                     if let Ok(mut l) = live.lock() {
                         l.wg = Some(receipt_for("wg", pid, &exe_for_receipt));
+                        let _ = receipts.write(&l);
                     }
                 },
             )
@@ -648,6 +667,9 @@ impl Broker {
         let helper_for_rec = helper.clone();
         let exe_for_rec = exe.clone();
         let live = self.live.clone();
+        let receipts = self.receipts.clone();
+        let capture_control = self.capture_control.clone();
+        capture_control.reset();
         let b = b.for_portable(self.wg_receipt.clone());
         self.forward = Some(spawn(move |stop, ready| {
             struct ClearForward(Arc<Mutex<LiveReceipts>>);
@@ -679,11 +701,13 @@ impl Broker {
                 stop,
                 || ready.send(Ok(())).map_err(|_| "UI closed"),
                 if capture { Some(b) } else { None },
+                Some(capture_control),
                 move |core_pid, cap_pid, adapter| {
                     if let Ok(mut l) = live.lock() {
                         l.core = core_pid.map(|p| receipt_for("sing-box", p, &exe_for_rec));
                         l.capture = cap_pid.map(|p| receipt_for("capture", p, &helper_for_rec));
                         l.capture_adapter = adapter;
+                        let _ = receipts.write(&l);
                     }
                 },
             )
@@ -858,17 +882,33 @@ impl Broker {
                     "tun_enabled": tun_enabled,
                     "tun_running": tun_running,
                     "capture_adapter": capture_adapter,
+                    "capture_status": self.capture_control.status(),
                     "portable": true,
                     "log_pid":std::process::id(),"log_events":crate::v1::diagnostics::events(),
                     "traffic": crate::v1::diagnostics::traffic_snapshot(),
                     "tun_events":format!("Forward counters (broker lifetime): {}",crate::v1::diagnostics::forward_summary()),
                     "path_probe": crate::v1::diagnostics::path_snapshot(),
+                    "forward_reason": self.forward.as_ref()
+                        .and_then(|worker| worker.failure.lock().ok()?.clone()),
+                    "capture_diagnostic": if tun_enabled && !tun_running { diagnostics::capture_snapshot() } else { String::new() },
                     "forward_error": if self.forward.as_ref().is_some_and(|x| !x.running()) {
                         crate::v1::diagnostics::snapshot()
                     } else {
                         String::new()
                     }
                 }))
+            }
+            Request::RestartCapture => {
+                if !self.forward.as_ref().is_some_and(Owned::running) || !self.i()?.preferences.tun_enabled() {
+                    return Err("Start Forward with TUN enabled first".into());
+                }
+                self.capture_control.request_retry().map_err(error)?;
+                Ok(json!("TUN restart requested; mixed proxy and WireGuard stay running"))
+            }
+            Request::SetCaptureRetries { retries } => {
+                let limit = crate::v1::capture::RetryLimit::new(retries).ok_or("Capture retry limit must be 0-10")?;
+                self.capture_control.set_limit(limit);
+                Ok(json!("Capture retry limit updated for this portable session"))
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
             Request::Start => {
@@ -1042,11 +1082,6 @@ impl Broker {
         }
     }
 }
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.stop_all();
-    }
-}
 pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
     use super::super::PortableBrokerStage as Stage;
     let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
@@ -1059,14 +1094,31 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     }
     let watch = marko_windows_selector_pipe::ProcessWatch::open(parent)
         .map_err(|e| Stage::ParentWatch.format_error(e))?;
-    // Created by ordinary GUI first. Elevated runtime only reads/locks, never follows it for writes.
-    let lock = std::fs::File::open(home()?.join("data/runtime.lock"))
-        .map_err(|e| Stage::RuntimeLock.format_error(e))?;
-    lock.try_lock_exclusive().map_err(|e| {
-        Stage::RuntimeLock.format_error(format!(
-            "This portable directory is locked by another running instance ({e}); click Recover if a previous window crashed"
-        ))
-    })?;
+    let user = UserFiles::from_parent(parent).map_err(|e| Stage::ParentWatch.format_error(e))?;
+    let root = home()?;
+    let data = root.join("data");
+    let files = RuntimeFiles::acquire(&data, user.clone(), nonce).map_err(|e|
+        Stage::RuntimeLock.format_error(format!("Cannot acquire the portable directory lock: {e}")))?;
+    // A new lock owner may replace an empty/stale marker, but never erase
+    // evidence for still-live children or an adapter that may need recovery.
+    let previous = user.run(|| files::read(&data.join("runtime-state.json")))
+        .map_err(|e| Stage::RecoveryRequired.format_error(format!("Cannot read previous runtime receipt: {e}")))?;
+    if let Some(previous) = previous {
+        let root_str = root.to_string_lossy();
+        let adapter_names = if previous.capture_adapter.is_some()
+            && super::super::norm_path(&previous.root_dir) == super::super::norm_path(&root_str)
+        {
+            live_adapter_names(&topology(&payload("marko-capture.exe")?)
+                .map_err(|e| Stage::RecoveryRequired.format_error(e))?)
+        } else { Vec::new() };
+        let plan = RuntimeState::plan_recovery(Some(&previous), &root_str, observe_live_process, &adapter_names);
+        if plan.items.iter().any(|item| matches!(item.kind, RecoveryItemKind::TerminateOwnedProcess | RecoveryItemKind::RemoveOwnedAdapter)) {
+            return Err(Stage::RecoveryRequired.format_error("Verified leftovers from a previous run remain. Use Recover before starting another runtime."));
+        }
+    }
+    let files = Arc::new(files); // Keep the lock through disk-writer drain.
+    let _logs = crate::v1::diagnostic_disk::start_disk(data.join("logs"), nonce, move |work| user.run(work));
+    diagnostics::event("INFO", "broker", "runtime_lock.acquired", format!("run={nonce} pid={}", std::process::id()));
     let mut pipe = marko_windows_selector_pipe::Pipe::portable_detailed(sid, nonce, false)
         .map_err(|e| Stage::PipeCreate.format_error(e))?;
     let initial = load_local().ok().flatten();
@@ -1080,22 +1132,28 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         guid,
         nonce: nonce.into(),
         sid: sid.into(),
-        root_dir: home()?.to_string_lossy().into_owned(),
-        broker_receipt,
+        receipts: Arc::new(RunReceipts { files: files.clone(), root_dir: root.to_string_lossy().into_owned(), nonce: nonce.into(), broker: broker_receipt }),
         forward: None,
         wg: None,
         wg_receipt: Arc::new(Mutex::new(None)),
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,
+        capture_control: Arc::new(crate::v1::capture::CaptureControl::default()),
     };
+    b.receipts.write(&LiveReceipts::default())?;
     let mut shutdown = false;
     while watch.alive() && !shutdown {
         pipe.poll_detailed(|raw| {
+            let started = Instant::now();
+            let mut is_status = false;
             let result = (|| {
                 let v = super::super::json_boundary::object(raw, "portable IPC")?;
                 let action = v["action"].as_str().ok_or("missing portable action")?;
                 match action {
-                    "control" => b.control(v["payload"].clone()),
+                    "control" => {
+                        is_status = v["payload"]["op"] == "status";
+                        b.control(v["payload"].clone())
+                    },
                     "install" => b.install(v["payload"].clone()),
                     "forget" => {
                         b.stop_all()?;
@@ -1113,17 +1171,23 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
                 }
             })();
             let storage = b.storage.take();
-            let instance_state = b.runtime_state_value(shutdown);
+            if is_status {
+                diagnostics::event("INFO", "broker", "status.query", format!("elapsed_ms={} ok={}", started.elapsed().as_millis(), result.is_ok()));
+            }
             serde_json::to_vec(&match result {
-                Ok(v) => json!({"ok":true,"value":v,"storage":storage,"instance_state":instance_state}),
-                Err(e) => json!({"ok":false,"error":e,"storage":storage,"instance_state":instance_state}),
+                Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
+                Err(e) => json!({"ok":false,"error":e,"storage":storage}),
             })
             .unwrap_or_default()
         })
         .map_err(|e| Stage::PipePoll.format_error(e))?;
         thread::sleep(Duration::from_millis(20));
     }
-    b.stop_all()
+    if !shutdown { b.stop_all()?; }
+    let cleared = b.receipts.files.clear().map_err(error);
+    diagnostics::event(if cleared.is_ok() { "INFO" } else { "ERROR" }, "broker", "runtime_state.clear",
+        format!("run={nonce} {}", cleared.as_ref().err().map_or("clean shutdown", |e| e.as_str())));
+    cleared
 }
 
 pub(super) fn probe_broker(

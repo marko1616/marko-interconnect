@@ -691,12 +691,20 @@ pub(super) fn handle_with_dns_cancel<G>(
 }
 
 #[cfg(any(windows, test))]
-pub(super) struct Running(pub(super) Child);
+pub(super) struct Running(pub(super) Child, Option<super::diagnostics::ChildDiagnostics>);
+#[cfg(any(windows, test))]
+impl Running {
+    pub(super) fn new(mut child: Child, keys: Vec<String>, role: &'static str) -> Self {
+        let diag = child.stderr.take().map(|stderr| super::diagnostics::ChildDiagnostics::start(child.id(), stderr, keys, role));
+        Self(child, diag)
+    }
+}
 #[cfg(any(windows, test))]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let result = self.0.wait();
+        if let Some(d) = &mut self.1 { d.finish(&result); }
     }
 }
 
@@ -730,14 +738,8 @@ pub(super) fn start_core(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut core = Running(cmd.spawn().map_err(error)?);
-        if let Some(stderr) = core.0.stderr.take() {
-            super::diagnostics::capture(
-                stderr,
-                super::diagnostics::secrets(dial.config()),
-                "sing-box",
-            );
-        }
+        let role = if action == "check" { "forward-check" } else { "forward" };
+        let mut core = Running::new(cmd.spawn().map_err(error)?, super::diagnostics::secrets(dial.config()), role);
         serde_json::to_writer(
             core.0.stdin.take().ok_or("core stdin unavailable")?,
             dial.config(),
@@ -832,8 +834,48 @@ pub(super) fn supervise_bound(
         stop,
         ready,
         binding,
+        None,
         |_, _, _| {},
     )
+}
+
+#[cfg(any(windows, test))]
+struct CaptureJob(Option<std::thread::JoinHandle<Result<super::capture::Capture, &'static str>>>);
+#[cfg(any(windows, test))]
+impl Drop for CaptureJob {
+    fn drop(&mut self) {
+        // Reap the pending child before releasing the topology guard.
+        if let Some(join) = self.0.take() { let _ = join.join(); }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn publish_capture<F: Fn(Option<u32>, Option<u32>, Option<String>)>(
+    callback: &Arc<F>, core: u32, capture: Option<&super::capture::Capture>,
+) {
+    callback(Some(core), capture.map(super::capture::Capture::pid),
+        capture.and_then(|c| c.adapter_name().map(str::to_owned)));
+}
+
+#[cfg(any(windows, test))]
+fn capture_failed(control: &super::capture::CaptureControl, detail: String) {
+    super::diagnostics::event("ERROR", "capture", "capture.stopped", detail.clone());
+    control.phase("waiting", detail);
+}
+
+#[cfg(any(windows, test))]
+fn launch_capture(exe: &Path, pair: &Pair, dial: &Dial, addr: SocketAddr,
+    auth: Option<&IngressAuth>, port: u16, egress: &str,
+) -> Result<super::capture::Capture, &'static str> {
+    let (user, pass) = match auth {
+        Some(a) => (a.username_str()?, a.password_str()?),
+        None => ("", ""),
+    };
+    let start = || super::capture::Capture::start_bound(exe, port, user, pass, pair.policy().private_prefixes(), egress);
+    if pair.egress_name().is_some() {
+        super::path_probe::checked_capture(|post| super::path_probe::verify(pair, dial, addr,
+            if post { "Post-capture probe" } else { "Pre-capture probe" }), start)
+    } else { start() }
 }
 
 #[cfg(any(windows, test))]
@@ -850,7 +892,8 @@ pub(super) fn supervise_bound_with_options(
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
     binding: Option<super::egress::Binding>,
-    on_runtime: impl Fn(Option<u32>, Option<u32>, Option<String>),
+    capture_control: Option<Arc<super::capture::CaptureControl>>,
+    on_runtime: impl Fn(Option<u32>, Option<u32>, Option<String>) + Send + Sync + 'static,
 ) -> Result<(), &'static str> {
     #[cfg(not(windows))]
     let _ = &mut pipe;
@@ -892,40 +935,27 @@ pub(super) fn supervise_bound_with_options(
     }
     let (mut core, mut addr, dial) = start_core(&pair, exe)?;
     on_runtime(Some(core.0.id()), None, None);
+    let on_runtime = Arc::new(on_runtime);
+    let binding = binding.map(Arc::new);
+    let retry_pair = (capture_exe.is_some() && capture_control.is_some()).then(|| pair.clone());
+    let retry_binding = binding.clone();
+    let start_capture = |exe: &Path, pair: &Pair, dial: &Dial, addr, auth: Option<&IngressAuth>| {
+        launch_capture(exe, pair, dial, addr, auth, capture_port,
+            binding.as_ref().map(|b| b.name()).unwrap_or(""))
+    };
+    let mut capture_error = None;
     let mut capture = if let Some(exe) = capture_exe {
-        let (cap_user, cap_pass) = match auth.as_ref() {
-            Some(a) => (a.username_str()?, a.password_str()?),
-            None => ("", ""),
-        };
-        let start = || {
-            super::capture::Capture::start_bound(
-                exe,
-                capture_port,
-                cap_user,
-                cap_pass,
-                pair.policy().private_prefixes(),
-                binding.as_ref().map(|b| b.name()).unwrap_or(""),
-            )
-        };
-        Some(if pair.egress_name().is_some() {
-            super::path_probe::checked_capture(
-                |post| {
-                    super::path_probe::verify(
-                        &pair,
-                        &dial,
-                        addr,
-                        if post {
-                            "Post-capture probe"
-                        } else {
-                            "Pre-capture probe"
-                        },
-                    )
-                },
-                start,
-            )?
-        } else {
-            start()?
-        })
+        match start_capture(exe, &pair, &dial, addr, auth.as_ref()) {
+            Ok(c) => {
+                if let Some(control) = &capture_control { control.phase("running", String::new()); }
+                Some(c)
+            }
+            Err(e) if capture_control.is_some() => {
+                capture_error = Some(e.to_owned());
+                None
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         if pair.egress_name().is_some() {
             super::path_probe::verify(&pair, &dial, addr, "Mixed proxy startup probe")
@@ -933,13 +963,10 @@ pub(super) fn supervise_bound_with_options(
         }
         None
     };
-    on_runtime(
-        Some(core.0.id()),
-        capture.as_ref().map(super::capture::Capture::pid),
-        capture
-            .as_ref()
-            .and_then(|c| c.adapter_name().map(str::to_owned)),
-    );
+    if let Some(control) = &capture_control {
+        if let Some(e) = capture_error.take() { capture_failed(control, e); }
+    }
+    publish_capture(&on_runtime, core.0.id(), capture.as_ref());
     ready()?;
     eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let refresh_wg = pair.wg_check.clone();
@@ -1014,6 +1041,9 @@ pub(super) fn supervise_bound_with_options(
     let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut saturated = false;
     let _monitor = binding.map(|b| b.observe_uplink("Forward"));
+    let mut pending = CaptureJob(None);
+    let mut retry_at = Instant::now() + Duration::from_secs(2);
+    let mut status_error_logged = false;
     while !stop.load(Ordering::Relaxed) {
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
@@ -1041,8 +1071,65 @@ pub(super) fn supervise_bound_with_options(
                 let _ = state.0.refresh(identity, candidate);
             }
         }
-        if let Some(capture) = &mut capture {
-            capture.check()?;
+        if let Some(check) = capture.as_mut().map(|capture| capture.check()) {
+            match check {
+                Ok(()) => status_error_logged = false,
+                Err(super::capture::CaptureFailure::Status(e)) => {
+                    // An OS query error does not prove the adapter is gone. Never
+                    // install a second capture alongside a possibly live one.
+                    if !status_error_logged {
+                        super::diagnostics::event("ERROR", "capture", "child.status_failed", e.to_string());
+                        status_error_logged = true;
+                    }
+                }
+                Err(e) => {
+                    let Some(control) = &capture_control else { return Err("capture helper exited"); };
+                    capture_failed(control, e.to_string());
+                    capture.take(); // reap old helper before clearing its receipt
+                    publish_capture(&on_runtime, core.0.id(), None);
+                    retry_at = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        if let (Some(control), Some(helper), Some(pair)) = (&capture_control, capture_exe, &retry_pair) {
+            if pending.0.as_ref().is_some_and(|t| t.is_finished()) {
+                match pending.0.take().unwrap().join() {
+                    Ok(Ok(c)) => {
+                        publish_capture(&on_runtime, core.0.id(), Some(&c));
+                        capture = Some(c);
+                        control.phase("running", String::new());
+                    }
+                    result => {
+                        let error = result.map_or("Capture restart worker panicked", |r| r.err().unwrap_or("Capture restart failed"));
+                        capture_failed(control, error.into());
+                        retry_at = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+            let now = Instant::now();
+            if capture.is_none() && pending.0.is_none() && control.begin_retry(now, now >= retry_at) {
+                let helper = helper.to_owned();
+                let pair = pair.clone();
+                let binding = retry_binding.clone();
+                let state = state.clone();
+                let auth = auth.clone();
+                let on_runtime = on_runtime.clone();
+                let core_pid = core.0.id();
+                let job = std::thread::Builder::new().name("capture-restart".into()).spawn(move || {
+                    if let Some(b) = &binding { b.check(&pair.policy().private_prefixes())?; }
+                    let c = launch_capture(&helper, &pair, &state.1, addr, auth.as_ref().as_ref(),
+                        capture_port, binding.as_ref().map(|b| b.name()).unwrap_or(""))?;
+                    publish_capture(&on_runtime, core_pid, Some(&c));
+                    Ok(c)
+                });
+                match job {
+                    Ok(t) => pending.0 = Some(t),
+                    Err(e) => {
+                        capture_failed(control, format!("Cannot start capture restart worker: {e}"));
+                        retry_at = now + Duration::from_secs(2);
+                    }
+                }
+            }
         }
         #[cfg(windows)]
         if let Some(pipe) = &mut pipe {

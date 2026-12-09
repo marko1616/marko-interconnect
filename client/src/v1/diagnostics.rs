@@ -4,10 +4,63 @@ use std::{
     sync::{Mutex, OnceLock},
     thread,
 };
-static LAST: OnceLock<Mutex<String>> = OnceLock::new();
-fn buffer() -> &'static Mutex<String> {
-    LAST.get_or_init(|| Mutex::new(String::new()))
+#[derive(Default)]
+struct Lines {
+    head: String,
+    tail: std::collections::VecDeque<String>,
+    tail_len: usize,
+    omitted: u64,
+    fatal: Option<String>,
+    head_full: bool,
 }
+impl Lines {
+    fn append(&mut self, line: &str, head: usize, tail: usize, important: bool) {
+        if important {
+            let lower = line.to_ascii_lowercase();
+            if self.fatal.is_none() && ["fatal error:", "panic:", "exception ", "unexpected fault"].iter().any(|prefix| lower.starts_with(prefix)) {
+                self.fatal = Some(line.trim().to_owned());
+            }
+        }
+        if important && !self.head_full {
+            if self.head.len() + line.len() <= head {
+                self.head.push_str(line);
+                return;
+            }
+            self.head_full = true;
+        }
+        self.tail_len += line.len();
+        self.tail.push_back(line.into());
+        while self.tail_len > tail {
+            self.tail_len -= self.tail.pop_front().unwrap().len();
+            self.omitted += 1;
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = self.head.clone();
+        if let Some(fatal) = &self.fatal {
+            if !out.contains(fatal) {
+                out.push_str(&format!("First fatal diagnostic: {fatal}\n"));
+            }
+        }
+        if self.omitted != 0 {
+            out.push_str(&format!("[{} older or oversized lines omitted]\n", self.omitted));
+        }
+        for line in &self.tail { out.push_str(line); }
+        out
+    }
+}
+static LAST: OnceLock<Mutex<Lines>> = OnceLock::new();
+fn buffer() -> &'static Mutex<Lines> { LAST.get_or_init(Default::default) }
+fn capture_buffer() -> &'static Mutex<Lines> {
+    static CAPTURE: OnceLock<Mutex<Lines>> = OnceLock::new();
+    CAPTURE.get_or_init(Default::default)
+}
+#[cfg(windows)]
+pub(super) fn capture_snapshot() -> String {
+    capture_buffer().lock().map(|s| s.render()).unwrap_or_default()
+}
+
 pub(super) fn secrets(v: &serde_json::Value) -> Vec<String> {
     fn visit(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
@@ -37,6 +90,8 @@ pub(super) fn secrets(v: &serde_json::Value) -> Vec<String> {
     }
     let mut out = Vec::new();
     visit(v, &mut out);
+    out.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out.dedup();
     out
 }
 fn redact(mut text: String, keys: &[String]) -> String {
@@ -48,46 +103,96 @@ fn redact(mut text: String, keys: &[String]) -> String {
     text
 }
 pub(super) fn capture(input: impl Read + Send + 'static, keys: Vec<String>, stage: &'static str) {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(input);
-        let mut dropping = false;
-        loop {
-            let mut b = Vec::new();
-            match reader.by_ref().take(8193).read_until(b'\n', &mut b) {
-                Ok(0) | Err(_) => break,
-                _ => (),
-            };
-            let complete = b.last() == Some(&b'\n');
-            // Never publish part of an overlong line: a secret may cross the boundary.
-            if b.len() > 8192 || dropping {
-                dropping = !complete;
-                continue;
-            }
-            let s = redact(String::from_utf8_lossy(&b).to_string(), &keys);
-            if stage=="capture" && s.starts_with("tun_event ") {
-                let name=s.split_ascii_whitespace().find_map(|t|t.strip_prefix("event=")).unwrap_or("unknown");
-                let level=match name {"tcp_intercept"|"copy_finished"=>"TRACE","socks_connected"=>"DEBUG",_=>"ERROR"};
-                event(level,"capture",name,s.trim().to_owned());
-                continue;
-            }
-            if let Ok(mut log) = buffer().lock() {
-                log.push_str(stage);
-                log.push_str(": ");
-                log.push_str(&s);
-                if log.len() > 16384 {
-                    let start = log
-                        .char_indices()
-                        .find(|(i, _)| *i >= log.len() - 8192)
-                        .map(|(i, _)| i)
-                        .unwrap_or(log.len());
-                    *log = log[start..].to_owned();
-                }
-            }
+    thread::spawn(move || { let _ = read_stderr(input, &keys, stage, false); });
+}
+
+fn read_stderr(input: impl Read, keys: &[String], stage: &'static str, archive: bool) -> Lines {
+    let mut saved = Lines::default();
+    let mut reader = BufReader::new(input);
+    let mut dropping = false;
+    loop {
+        let mut b = Vec::new();
+        match reader.by_ref().take(8193).read_until(b'\n', &mut b) {
+            Ok(0) => break,
+            Err(_) => { saved.omitted += 1; break; }
+            _ => (),
         }
-    });
+        let complete = b.last() == Some(&b'\n');
+        // Do not emit a partial oversized line: a credential may straddle the cut.
+        if b.len() > 8192 || dropping {
+            if !dropping { saved.omitted += 1; }
+            dropping = !complete;
+            continue;
+        }
+        let mut s = redact(String::from_utf8_lossy(&b).into_owned(), keys);
+        if !complete { s.push('\n'); }
+        let flow_event = stage == "capture" && s.starts_with("tun_event ");
+        if archive { saved.append(&s, 256 * 1024, 1024 * 1024, !flow_event); }
+        if flow_event {
+            let name = s.split_ascii_whitespace().find_map(|t| t.strip_prefix("event=")).unwrap_or("unknown");
+            let level = match name { "tcp_intercept" | "copy_finished" => "TRACE", "socks_connected" => "DEBUG", "dns_slots_full" | "udp_slots_full" => "WARN", _ => "ERROR" };
+            event(level, "capture", name, s.trim().to_owned());
+        } else {
+            let target = if stage == "capture" { capture_buffer() } else { buffer() };
+            if let Ok(mut log) = target.lock() { log.append(&s, 8192, 8192, true); }
+        }
+    }
+    saved
 }
 pub(super) fn snapshot() -> String {
-    buffer().lock().map(|s| s.clone()).unwrap_or_default()
+    buffer().lock().map(|s| s.render()).unwrap_or_default()
+}
+
+pub(super) struct ChildDiagnostics {
+    stage: &'static str,
+    pid: u32,
+    started: Instant,
+    tx: Option<std::sync::mpsc::Sender<String>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+impl ChildDiagnostics {
+    pub(super) fn start(pid: u32, stderr: std::process::ChildStderr, keys: Vec<String>, stage: &'static str) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        if stage == "capture" {
+            if let Ok(mut log) = capture_buffer().lock() { *log = Lines::default(); }
+        }
+        event("INFO", stage, "child.start", format!("pid={pid} serial={id}"));
+        thread::spawn(move || {
+            let saved = read_stderr(stderr, &keys, stage, cfg!(windows));
+            if let Ok(exit) = rx.recv() {
+                #[cfg(any(windows, test))]
+                super::diagnostic_disk::child(pid, stage, id, saved.render(), exit);
+                #[cfg(not(any(windows, test)))]
+                let _ = (saved, exit);
+            }
+            let _ = finished.send(());
+        });
+        Self { stage, pid, started: Instant::now(), tx: Some(tx), done }
+    }
+
+    pub(super) fn finish(&mut self, result: &std::io::Result<std::process::ExitStatus>) {
+        let Some(tx) = self.tx.take() else { return };
+        let detail = match result {
+            Ok(status) => exit_detail(*status),
+            Err(e) => format!("wait_failed={e}"),
+        };
+        let exit = format!("elapsed_ms={} {detail}", self.started.elapsed().as_millis());
+        event("INFO", self.stage, "child.exit", format!("pid={} {exit}", self.pid));
+        let _ = tx.send(exit);
+        // Bound shutdown if a grandchild inherited the pipe.
+        let _ = self.done.recv_timeout(std::time::Duration::from_millis(250));
+    }
+}
+
+pub(super) fn exit_detail(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exit_code={code} (0x{:08X})", code as u32)
+    } else {
+        status.to_string()
+    }
 }
 #[cfg(test)]
 #[test]
@@ -100,6 +205,24 @@ fn secret_redaction_before_publication() {
     );
 }
 
+#[test]
+fn bounded_stderr_keeps_complete_head_fatal_and_tail_without_secret() {
+    let keys = vec!["test-secret".to_owned()];
+    let mut input = b"first test-secret\n".to_vec();
+    input.extend_from_slice(&vec![b'x'; 10_000]);
+    input.extend_from_slice(b"test-secret\n");
+    input.extend_from_slice("ordinary line\n".repeat(30_000).as_bytes());
+    input.extend_from_slice(b"fatal error: synthetic\n");
+    input.extend_from_slice("new tail line\n".repeat(80_000).as_bytes());
+    let archived = read_stderr(&input[..], &keys, "test", true).render();
+    assert!(archived.starts_with("first [redacted]\n"));
+    assert!(archived.contains("First fatal diagnostic: fatal error: synthetic"));
+    assert!(archived.contains("omitted]\n"));
+    assert!(archived.ends_with("new tail line\n"));
+    assert!(!archived.contains("test-secret"));
+    assert!(archived.len() < 1_320_000);
+}
+
 fn path_buffer() -> &'static std::sync::Mutex<String> {
     static PATH: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| std::sync::Mutex::new(String::new()))
@@ -109,16 +232,8 @@ pub(super) fn path_note(text: &str) {
         *b = text.chars().take(2048).collect();
     }
     if let Ok(mut b) = buffer().lock() {
-        b.push_str("\nPath probe: ");
-        b.extend(text.chars().take(2048));
-        if b.len() > 16384 {
-            let at = b
-                .char_indices()
-                .find(|(i, _)| *i >= b.len() - 8192)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            *b = b[at..].to_owned();
-        }
+        let line = format!("Path probe: {}\n", text.chars().take(2048).collect::<String>());
+        b.append(&line, 8192, 8192, false);
     }
 }
 pub(super) fn path_snapshot() -> String {
@@ -139,19 +254,29 @@ pub(super) fn forward_summary() -> String {
 }
 
 
-// Sanitized portable status transport only. NLog in the unprivileged UI owns disk I/O.
+// Bounded status mirror. Sequence gaps are reported by the reader.
 type Journal = (u64,std::collections::VecDeque<serde_json::Value>);
 fn journal() -> &'static Mutex<Journal> {
     static J: OnceLock<Mutex<Journal>> = OnceLock::new();
     J.get_or_init(Default::default)
 }
-pub(super) fn event(level:&str,component:&str,name:&str,message:String){
-    if let Ok(mut j)=journal().lock(){
-        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        j.0+=1;let seq=j.0;
-        if j.1.len()==64 {j.1.pop_front();}
-        j.1.push_back(serde_json::json!({"seq":seq,"ms":now,"level":level,"component":component,"event":name,"message":message.chars().take(256).collect::<String>()}));
-    }
+pub(super) fn memory_event(level: &str, component: &str, name: &str, message: String) -> serde_json::Value {
+    let Ok(mut j) = journal().lock() else { return serde_json::Value::Null };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64;
+    j.0 += 1;
+    let value = serde_json::json!({"seq":j.0,"ms":now,"level":level,"component":component,"event":name,"message":message.chars().take(512).collect::<String>()});
+    if j.1.len() == 64 { j.1.pop_front(); }
+    j.1.push_back(value.clone());
+    value
+}
+pub(super) fn event(level: &str, component: &str, name: &str, message: String) {
+    let value = memory_event(level, component, name, message);
+    #[cfg(any(windows, test))]
+    // Per-flow TRACE remains in the GUI mirror and per-child bounded tail.
+    if level != "TRACE" { super::diagnostic_disk::event(value); }
+    #[cfg(not(any(windows, test)))]
+    let _ = value;
 }
 pub(super) fn events()->Vec<serde_json::Value>{journal().lock().map(|j|j.1.iter().cloned().collect()).unwrap_or_default()}
 

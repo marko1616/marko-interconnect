@@ -23,6 +23,10 @@ url = "=2.4.1"
 rustls = "=0.22.4"
 webpki-roots = "=0.26.11"
 
+file-rotate = "=0.8.0"
+tracing = "=0.1.41"
+tracing-subscriber = { version = "=0.3.19", default-features = false, features = ["fmt", "json", "std", "registry"] }
+
 [profile.release]
 lto = true
 strip = true

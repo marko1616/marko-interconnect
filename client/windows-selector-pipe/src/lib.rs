@@ -1126,3 +1126,8 @@ fn operator_pipe_acl_includes_read_attributes_without_pipe_instance_creation() {
         "create_named_pipe (Win32 error 5): Access is denied."
     );
 }
+
+#[cfg(windows)]
+mod user_files;
+#[cfg(windows)]
+pub use user_files::UserFiles;

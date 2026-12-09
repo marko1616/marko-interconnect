@@ -13,6 +13,7 @@ pub(super) struct Capture {
     child: Child,
     input: Option<ChildStdin>,
     adapter_name: Option<String>,
+    diag: Option<super::diagnostics::ChildDiagnostics>,
 }
 impl Capture {
     #[cfg(test)]
@@ -45,14 +46,16 @@ impl Capture {
             child: cmd.spawn().map_err(|_| "capture helper unavailable")?,
             input: None,
             adapter_name: None,
+            diag: None,
         };
         if let Some(stderr) = child.child.stderr.take() {
-            let secrets = if password.is_empty() {
-                Vec::new()
-            } else {
-                vec![password.to_owned()]
-            };
-            super::diagnostics::capture(stderr, secrets, "capture");
+            let secrets = super::diagnostics::secrets(&serde_json::json!({"password":password}));
+            child.diag = Some(super::diagnostics::ChildDiagnostics::start(
+                child.child.id(),
+                stderr,
+                secrets,
+                "capture",
+            ));
         }
         child.input = child.child.stdin.take();
         let input = child.input.as_mut().ok_or("missing capture input")?;
@@ -77,7 +80,12 @@ impl Capture {
             let mut reader = BufReader::new(stdout);
             // The helper has one fixed, bounded readiness response: "ready\n" or "ready <adapter>\n".
             use std::io::Read;
-            let parsed = if reader.by_ref().take(96).read_until(b'\n', &mut line).is_ok() {
+            let parsed = if reader
+                .by_ref()
+                .take(96)
+                .read_until(b'\n', &mut line)
+                .is_ok()
+            {
                 if let Ok(text) = std::str::from_utf8(&line) {
                     let trimmed = text.trim_end_matches(['\r', '\n']);
                     if trimmed == "ready" {
@@ -100,7 +108,9 @@ impl Capture {
             Ok(Some(adapter)) => child.adapter_name = adapter,
             _ => return Err("capture ring did not become ready"),
         }
-        child.check()?;
+        child
+            .check()
+            .map_err(|_| "capture helper stopped before activation")?;
         Ok(child)
     }
     pub(super) fn pid(&self) -> u32 {
@@ -109,10 +119,29 @@ impl Capture {
     pub(super) fn adapter_name(&self) -> Option<&str> {
         self.adapter_name.as_deref()
     }
-    pub(super) fn check(&mut self) -> Result<(), &'static str> {
+    pub(super) fn check(&mut self) -> Result<(), CaptureFailure> {
         match self.child.try_wait() {
             Ok(None) => Ok(()),
-            _ => Err("capture helper exited"),
+            Ok(Some(status)) => Err(CaptureFailure::Exited(status)),
+            Err(error) => Err(CaptureFailure::Status(error)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum CaptureFailure {
+    Exited(std::process::ExitStatus),
+    Status(std::io::Error),
+}
+impl std::fmt::Display for CaptureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exited(status) => write!(
+                f,
+                "Capture helper exited: {}",
+                super::diagnostics::exit_detail(*status)
+            ),
+            Self::Status(error) => write!(f, "Capture process status query failed: {error}"),
         }
     }
 }
@@ -121,16 +150,125 @@ impl Drop for Capture {
     fn drop(&mut self) {
         drop(self.input.take());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
+        let result = loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(_) => break,
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = self.child.kill();
+                    break self.child.wait();
+                }
             }
+        };
+        if let Some(d) = &mut self.diag {
+            d.finish(&result);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RetryLimit(u8);
+impl RetryLimit {
+    pub(super) const DEFAULT: Self = Self(3);
+    pub(super) fn new(n: u8) -> Option<Self> {
+        (n <= 10).then_some(Self(n))
+    }
+}
+
+pub(super) struct CaptureControl(std::sync::Mutex<RetryState>);
+struct RetryState {
+    limit: RetryLimit,
+    manual: bool,
+    attempts: std::collections::VecDeque<Instant>,
+    phase: &'static str,
+    detail: String,
+}
+const WINDOW: Duration = Duration::from_secs(600);
+impl Default for CaptureControl {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(RetryState {
+            limit: RetryLimit::DEFAULT,
+            manual: false,
+            attempts: Default::default(),
+            phase: "idle",
+            detail: String::new(),
+        }))
+    }
+}
+impl CaptureControl {
+    pub(super) fn set_limit(&self, limit: RetryLimit) {
+        self.0.lock().unwrap().limit = limit;
+    }
+    pub(super) fn request_retry(&self) -> Result<(), &'static str> {
+        let mut s = self
+            .0
+            .lock()
+            .map_err(|_| "Capture retry state unavailable")?;
+        if s.phase != "stopped" && s.phase != "waiting" {
+            return Err("TUN is not stopped, or a restart is already in progress");
+        }
+        s.manual = true;
+        Ok(())
+    }
+    pub(super) fn reset(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.manual = false;
+        s.attempts.clear();
+        s.phase = "idle";
+        s.detail.clear();
+    }
+    pub(super) fn phase(&self, phase: &'static str, detail: String) {
+        let mut s = self.0.lock().unwrap();
+        s.phase = phase;
+        s.detail = detail;
+    }
+    pub(super) fn begin_retry(&self, now: Instant, ready: bool) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if std::mem::take(&mut s.manual) {
+            s.attempts.clear();
+            s.phase = "starting";
+            return true;
+        }
+        // Once suspended, do not wake spontaneously as the window ages.
+        if s.phase != "waiting" || !ready {
+            return false;
+        }
+        while s
+            .attempts
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= WINDOW)
+        {
+            s.attempts.pop_front();
+        }
+        if s.attempts.len() >= s.limit.0.into() {
+            s.phase = "stopped";
+            return false;
+        }
+        s.attempts.push_back(now);
+        s.phase = "starting";
+        true
+    }
+    pub(super) fn status(&self) -> serde_json::Value {
+        let s = self.0.lock().unwrap();
+        serde_json::json!({"phase":s.phase,"detail":s.detail,"retries":s.limit.0,"attempts":s.attempts.len()})
+    }
+}
+
+#[test]
+fn bounded_retry_allows_manual_resume_without_spontaneous_restart() {
+    let control = CaptureControl::default();
+    control.set_limit(RetryLimit::new(1).unwrap());
+    let now = Instant::now();
+    control.phase("waiting", "failed".into());
+    assert!(control.begin_retry(now, true));
+    control.phase("waiting", "failed again".into());
+    assert!(!control.begin_retry(now, true));
+    assert_eq!(control.status()["phase"], "stopped");
+    assert!(!control.begin_retry(now + WINDOW, true));
+    control.request_retry().unwrap();
+    assert!(control.begin_retry(now + WINDOW, false));
+    assert!(!control.begin_retry(now + WINDOW, true));
+    assert!(RetryLimit::new(11).is_none());
 }
 
 #[cfg(all(test, unix))]
