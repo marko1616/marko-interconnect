@@ -82,7 +82,9 @@ def verified_asset(cache, url, digest):
     return path
 
 
-def build_windows_release(root, source_revision=None):
+def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
+    if Path(output_name).name != output_name or not output_name.endswith('.zip'):
+        raise Invalid('Windows release output must be a ZIP filename')
     root = Path(root).resolve()
     dist = root / 'dist'
     cache = root / 'client/target/runtime-downloads'
@@ -94,7 +96,7 @@ def build_windows_release(root, source_revision=None):
     desktop = build_desktop(root)
     iced_ui = build_iced_ui(root)
     binaries = root / 'client/target' / TARGETS['windows'] / 'release'
-    dest = dist / RELEASE_ZIP
+    dest = dist / output_name
     with tempfile.TemporaryDirectory(dir=dist) as tmp:
         stage = Path(tmp) / 'payload'; stage.mkdir()
         (stage / 'bin').mkdir()

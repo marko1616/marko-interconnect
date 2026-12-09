@@ -37,11 +37,13 @@ The status header displays actual live runtime state for Mixed HTTP/SOCKS5 (runn
 There is no kill switch; stopping restores normal routing.
 
 ## Crash Recovery and Safe Restart
-While running, the unprivileged GUI records this folder's owned broker/child PIDs, process creation times, executable paths, and exact owned capture adapter name in `data/runtime-state.json`, and clears it on clean exit.
+Only the broker holding `data/runtime.lock` writes `data/runtime-state.json`. It records owned PIDs, process creation times, executable paths, and the exact capture adapter name when known. It writes and clears under the GUI parent's same-user token; a clean shutdown clears only its own run ID. Elevated probes never write or delete this receipt.
 - If the GUI, broker, core, or capture process crashes or is killed, the next startup detects the unclean exit automatically (without depending on any dead control pipe) and highlights **Recover**.
 - Clicking **Recover** shows the exact verified owned items to clean, what will be preserved (`data/preferences.json`, `data/draft.json`, `data/session.json`), and whether the instance is ready to start/retry.
 - Recovery verifies `root_dir`, process PID + creation time + executable path under this folder, and exact owned capture adapter name before signaling anything. Another portable folder copy, Windows services, and unrelated WireGuard tunnels, adapters, or routes are never modified.
-- Repeating **Recover** on a clean folder is a safe no-op.
+- Repeating **Recover** on a clean folder is a safe no-op. If another broker holds the lock, close that session rather than deleting the lock or running recovery against live traffic. The UI checks again with bounded backoff.
+- A full Wintun send ring drops packets instead of stopping capture. Managed DNS releases its slot after one transaction and has a separate budget from other UDP.
+- In portable mode, if TUN stops, the mixed listener and WireGuard stay running. The broker waits briefly before restarting only capture; it defaults to at most three automatic attempts in ten minutes. Once exhausted, it waits for **Restart TUN**. **Settings → Debug — TUN Capture** changes the current broker's retry limit (0–10, 0 disables automatic retries). Manual restart starts a fresh retry budget. There is no added TCP idle timeout.
 
 ## Portability and Legacy `data/` Compatibility
 - Existing `data/draft.json`, `data/preferences.json`, and `data/session.json` created by previous portable builds remain compatible: old `mode: "capture" | "proxy"` maps to the TUN capture toggle with default loopback mixed listener settings, and legacy saved sessions preserve their existing proxy credentials.
@@ -57,8 +59,16 @@ Portable diagnostics: Forward and WireGuard independently check the bound uplink
 background threads every five minutes at every log threshold, including Off.
 After startup a diagnostic result cannot stop or reroute traffic. Success is DEBUG,
 failure ERROR. Info is the default; TRACE includes per-flow capture events.
-The WinForms UI uses NLog 6.2.2 to write UTC JSON Lines under data/logs. The file
-target rolls daily or at 4 MiB, retaining five archives. A bounded broker window
-is consumed on status polls; a sequence gap emits WARN rather than duplicating
-the previous snapshot. Files are diagnostic records, not a lossless packet audit.
-Debug/Trace can include destination addresses. Never share logs without review.
+The lock-owning portable broker writes structured `data/logs/broker.jsonl` even
+without status polling. It keeps the current file and nine numbered backups,
+rotating at about 8 MiB without splitting JSON records. It reports disk queue
+loss separately from the 64-event status mirror; the UI reports mirror sequence
+gaps. Per-flow TRACE is excluded from the broker disk journal.
+On child exit, `data/logs/proc` keeps the most recent 20 bounded stderr archives
+with run ID, PID, elapsed time, exit status, redacted head/tail and first fatal
+line when recognized. Archives are best effort if the broker itself is killed.
+The GUI diagnostic banner shows a short reason; **Details** shows and copies the
+full bounded diagnostic. GUI-local logs have a separate retention policy.
+Debug/Trace and child stderr can include destinations and other sensitive
+operational data even after configured credentials are redacted. Review before
+sharing. Files are not a lossless packet audit.

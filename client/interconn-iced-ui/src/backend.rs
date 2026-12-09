@@ -18,7 +18,6 @@ pub struct BackendReply {
     pub value: Value,
     pub error: String,
     pub storage: Option<Value>,
-    pub instance_state: Option<Value>,
 }
 
 pub fn app_root(exe: &Path) -> PathBuf {
@@ -168,39 +167,6 @@ pub fn clear_session_file(exe: &Path) {
     let _ = fs::remove_file(data_file(exe, "session.json"));
 }
 
-pub fn clear_runtime_state(exe: &Path) {
-    let _ = fs::remove_file(data_file(exe, "runtime-state.json"));
-}
-
-pub fn save_runtime_state(exe: &Path, state: &Value) {
-    if state["clean_exit"].as_bool() == Some(true) {
-        clear_runtime_state(exe);
-    } else if state.is_object() {
-        let _ = atomic_write_json(exe, "runtime-state.json", state);
-    }
-}
-
-pub fn record_broker_start(exe: &Path, nonce: &str, pid: u32, create_time: u64) {
-    let _ = atomic_write_json(
-        exe,
-        "runtime-state.json",
-        &json!({
-            "schema": 1,
-            "root_dir": app_root(exe).to_string_lossy(),
-            "run_id": nonce,
-            "clean_exit": false,
-            "broker": {
-                "role": "broker",
-                "pid": pid,
-                "create_time": create_time,
-                "image": exe.to_string_lossy(),
-            },
-            "children": [],
-            "capture_adapter": null,
-        }),
-    );
-}
-
 pub fn load_view_log_level(exe: &Path) -> String {
     fs::read_to_string(data_file(exe, "view-log-level.txt"))
         .ok()
@@ -250,9 +216,10 @@ fn describe_broker_exit(code: u32, stderr: &str) -> String {
         22 => "Portable component hash verification failed or required file is missing",
         23 => "Elevated broker Windows user SID did not match (no runtime started or credential saved)",
         24 => "Broker could not watch the GUI parent process lifecycle",
-        25 => "Portable folder lock is held by another window (click Recover if a previous window crashed)",
+        25 => "Portable directory is unavailable (runtime lock)",
         26 => "Portable control pipe creation or ACL setup failed",
         27 => "Portable control pipe poll failed",
+        28 => "Portable runtime recovery is required before starting",
         _ => "Portable broker process exited unexpectedly",
     };
     let clean: String = stderr
@@ -269,6 +236,29 @@ fn describe_broker_exit(code: u32, stderr: &str) -> String {
     }
 }
 
+pub fn is_runtime_lock_error(message: &str) -> bool { message.contains("[ExitCode 25]") }
+
+fn lock_context(exe: &Path, message: String) -> String {
+    #[cfg(windows)]
+    if is_runtime_lock_error(&message) {
+        let path = data_file(exe, "runtime-state.json");
+        if let Some(value) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            let b = &value["broker"];
+            if let Some(pid) = b["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+                let found = marko_windows_selector_pipe::inspect_process(pid);
+                let same_image = b["image"].as_str().is_some_and(|image|
+                    image.eq_ignore_ascii_case(&found.image));
+                if found.alive && found.create_time != 0 && b["create_time"].as_u64() == Some(found.create_time) && same_image {
+                    let name = Path::new(&found.image).file_name().unwrap_or_default().to_string_lossy();
+                    return format!("{message}. Recorded running broker: {name} (PID {pid}); lock ownership not independently verified.");
+                }
+            }
+        }
+    }
+    let _ = exe;
+    message
+}
+
 fn parse_reply(bytes: &[u8], context: &str) -> Result<BackendReply, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| format!("{context}: reply is not valid UTF-8 (content not logged)"))?;
@@ -279,7 +269,6 @@ fn parse_reply(bytes: &[u8], context: &str) -> Result<BackendReply, String> {
         value: v["value"].clone(),
         error: v["error"].as_str().unwrap_or("").to_owned(),
         storage: v.get("storage").filter(|x| !x.is_null()).cloned(),
-        instance_state: v.get("instance_state").filter(|x| !x.is_null()).cloned(),
     })
 }
 
@@ -385,8 +374,7 @@ pub struct PortableBroker {
     pub nonce: String,
     pub elevated: bool,
     pub pid: u32,
-    pub create_time: u64,
-    pub ever_connected: bool,
+        pub ever_connected: bool,
     pub broken: bool,
     proc: BrokerProc,
 }
@@ -407,12 +395,11 @@ impl PortableBroker {
         let params = format!("{flag} {nonce} {sid} {parent_pid}");
 
         #[cfg(windows)]
-        let (proc, pid, create_time) = if elevated {
+        let (proc, pid) = if elevated {
             let child = marko_windows_selector_pipe::spawn_elevated(exe, &params)
                 .map_err(|e| format!("UAC elevation failed or was canceled: {e}"))?;
             let pid = child.pid();
-            let ct = child.create_time();
-            (BrokerProc::Elevated(child), pid, ct)
+            (BrokerProc::Elevated(child), pid)
         } else {
             let mut cmd = Command::new(exe);
             cmd.args([flag, &nonce, &sid, &parent_pid.to_string()])
@@ -424,12 +411,11 @@ impl PortableBroker {
                 .spawn()
                 .map_err(|e| format!("Failed to start portable broker: {e}"))?;
             let pid = child.id();
-            let ct = marko_windows_selector_pipe::inspect_process(pid).create_time;
-            (BrokerProc::Normal(child), pid, ct)
+            (BrokerProc::Normal(child), pid)
         };
 
         #[cfg(not(windows))]
-        let (proc, pid, create_time) = {
+        let (proc, pid) = {
             let _ = (elevated, params);
             let child = Command::new(exe)
                 .args([flag, &nonce, &sid, &parent_pid.to_string()])
@@ -439,19 +425,15 @@ impl PortableBroker {
                 .spawn()
                 .map_err(|e| format!("Failed to start portable broker: {e}"))?;
             let pid = child.id();
-            (BrokerProc::Normal(child), pid, 0)
+            (BrokerProc::Normal(child), pid)
         };
 
-        if !probe {
-            record_broker_start(exe, &nonce, pid, create_time);
-        }
 
         Ok(Self {
             exe: exe.to_path_buf(),
             nonce,
             elevated,
             pid,
-            create_time,
             ever_connected: false,
             broken: false,
             proc,
@@ -496,7 +478,8 @@ impl PortableBroker {
     pub fn request(&mut self, action: &str, payload: &Value) -> Result<BackendReply, String> {
         if !self.is_alive() {
             self.broken = true;
-            return Err(self.exit_summary());
+            let summary = self.exit_summary();
+            return Err(lock_context(&self.exe, summary));
         }
         let body = serde_json::to_vec(&json!({ "action": action, "payload": payload }))
             .map_err(|e| e.to_string())?;
@@ -507,7 +490,10 @@ impl PortableBroker {
         #[cfg(windows)]
         {
             let pid = self.pid;
-            let io_wait_ms = if action == "preflight" { 90_000 } else { 300_000 };
+            let io_wait_ms = if action == "preflight" { 90_000 }
+                else if payload["op"] == "status" { 8_000 }
+                else if action == "shutdown" { 45_000 }
+                else { 300_000 };
             let reply_bytes = marko_windows_selector_pipe::exchange_portable_wait(
                 &self.nonce,
                 &body,
@@ -519,7 +505,8 @@ impl PortableBroker {
             .map_err(|e| {
                 if !self.is_alive() {
                     self.broken = true;
-                    return self.exit_summary();
+                    let summary = self.exit_summary();
+                    return lock_context(&self.exe, summary);
                 }
                 if matches!(e.raw_os_error(), Some(109 | 233)) {
                     self.broken = true;
@@ -531,9 +518,6 @@ impl PortableBroker {
             if let Some(ref st) = parsed.storage {
                 store_session(&self.exe, st);
             }
-            if let Some(ref inst) = parsed.instance_state {
-                save_runtime_state(&self.exe, inst);
-            }
             Ok(parsed)
         }
 
@@ -544,36 +528,55 @@ impl PortableBroker {
         }
     }
 
-    pub fn shutdown(&mut self) {
-        if self.ever_connected && !self.broken && self.is_alive() {
-            let _ = self.request("shutdown", &json!({}));
-            match &mut self.proc {
-                BrokerProc::Normal(c) => {
-                    for _ in 0..40 {
-                        if !matches!(c.try_wait(), Ok(None)) {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    let _ = c.kill();
-                    let _ = c.wait();
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        if !self.is_alive() { return Ok(()); }
+        if !self.broken {
+            match self.request("shutdown", &json!({})) {
+                Ok(reply) if reply.ok => (),
+                Ok(reply) => return Err(reply.error),
+                Err(e) if !self.is_alive() => {
+                    // A probe may have already exited; a normal broker that was
+                    // never usable has no runtime to stop.
+                    if !self.ever_connected { return Ok(()); }
+                    return Err(e);
                 }
-                #[cfg(windows)]
-                BrokerProc::Elevated(e) => {
-                    let _ = e.wait_timeout(4000);
+                Err(e) => return Err(e),
+            }
+        } else {
+            return Err("The broker is still running but its pipe is unavailable; close this window to release its parent watch".into());
+        }
+        match &mut self.proc {
+            BrokerProc::Normal(c) => {
+                for _ in 0..80 {
+                    if let Some(exit) = c.try_wait().map_err(|e| e.to_string())? {
+                        return if exit.success() { Ok(()) } else { Err(format!("Broker cleanup exited with {exit}")) };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
-        } else if !self.elevated {
-            if let BrokerProc::Normal(c) = &mut self.proc {
-                let _ = c.kill();
-                let _ = c.wait();
+            #[cfg(windows)]
+            BrokerProc::Elevated(e) => {
+                let _ = e.wait_timeout(4000);
+                if let Some(code) = e.exit_code() {
+                    return if code == 0 { Ok(()) } else { Err(format!("Broker cleanup exited with code {code}")) };
+                }
             }
         }
-        clear_runtime_state(&self.exe);
+        Err("Portable broker did not exit after shutdown".into())
     }
 }
 
-pub type SharedBroker = Arc<Mutex<Option<PortableBroker>>>;
+#[derive(Default)]
+pub struct BrokerSlot {
+    suspended: std::sync::atomic::AtomicBool,
+    child: Mutex<Option<PortableBroker>>,
+}
+impl BrokerSlot {
+    pub fn suspend(&self, value: bool) {
+        self.suspended.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+pub type SharedBroker = Arc<BrokerSlot>;
 
 pub fn execute_portable(
     broker_slot: SharedBroker,
@@ -582,21 +585,23 @@ pub fn execute_portable(
     payload: Value,
     elevate: bool,
 ) -> Result<BackendReply, String> {
-    let mut guard = broker_slot.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
+    let mut guard = broker_slot.child.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
+    if broker_slot.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Portable runtime is switching modes or closing".into());
+    }
     let need_restart = match guard.as_mut() {
         None => true,
         Some(b) => !b.can_reuse() || (elevate && !b.elevated),
     };
     if need_restart {
-        if let Some(mut old) = guard.take() {
-            old.shutdown();
-        }
+        if let Some(old) = guard.as_mut() { old.shutdown()?; }
+        guard.take();
         let fresh = PortableBroker::start(&exe, elevate, false)?;
         *guard = Some(fresh);
     }
     let broker = guard.as_mut().ok_or("Portable broker unavailable")?;
     let res = broker.request(&action, &payload);
-    if res.is_err() && !broker.can_reuse() {
+    if res.is_err() && !broker.is_alive() {
         *guard = None;
     }
     res
@@ -605,14 +610,13 @@ pub fn execute_portable(
 pub fn execute_elevated_probe(exe: PathBuf) -> Result<BackendReply, String> {
     let mut probe = PortableBroker::start(&exe, true, true)?;
     let res = probe.request("preflight", &json!({}));
-    probe.shutdown();
+    let _ = probe.shutdown();
     res
 }
 
-pub fn shutdown_shared_broker(broker_slot: SharedBroker) {
-    if let Ok(mut guard) = broker_slot.lock() {
-        if let Some(mut b) = guard.take() {
-            b.shutdown();
-        }
-    }
+pub fn shutdown_shared_broker(broker_slot: SharedBroker) -> Result<(), String> {
+    let mut guard = broker_slot.child.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
+    if let Some(b) = guard.as_mut() { b.shutdown()?; }
+    guard.take();
+    Ok(())
 }

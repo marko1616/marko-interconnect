@@ -22,7 +22,7 @@ use model::{
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{font_ui, ui_text as text, BannerKind, MonoFontChoice, Palette};
 
@@ -104,6 +104,11 @@ enum Message {
     ClearCredentialsClicked,
     ToggleServiceMode(bool),
     DismissBanner,
+    ToggleDetails,
+    CopyDetails,
+    RestartCapture,
+    SetCaptureRetries(u8),
+    ViewportChanged(bool, f32, f32),
     // Async backend results & lifecycle
     TaskFinished {
         kind: String,
@@ -113,6 +118,24 @@ enum Message {
     PollTick,
     CloseRequested(iced::window::Id),
     ShutdownDone(iced::window::Id),
+}
+
+const LOG_ROW: f32 = 26.0;
+const CONNECTION_ROW: f32 = 28.0;
+const RETRY_OPTIONS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const TRAFFIC_LIST: &str = "traffic-virtual-list";
+const LOG_LIST: &str = "log-virtual-list";
+
+#[derive(Clone, Copy, Default)]
+struct ListViewport { y: f32, height: f32 }
+impl ListViewport {
+    fn range(self, count: usize, row: f32) -> std::ops::Range<usize> {
+        let height = if self.height > 0.0 { self.height } else { 640.0 };
+        let y = self.y.max(0.0).min((count as f32 * row - height).max(0.0));
+        let first = (y / row).floor() as usize;
+        let end = ((y + height) / row).ceil() as usize;
+        first.saturating_sub(3)..end.saturating_add(3).min(count)
+    }
 }
 
 struct InterconnApp {
@@ -201,6 +224,22 @@ struct InterconnApp {
     pending_confirm: Option<(ConfirmAction, String, String)>,
     last_action: Option<(String, Value, String)>,
     closing: bool,
+    switching_mode: bool,
+    status_started: Option<Instant>,
+    lock_notice: Option<String>,
+    next_poll: Option<Instant>,
+    lock_failures: u32,
+    capture_phase: String,
+    capture_detail: String,
+    capture_retries: u8,
+    capture_attempts: u64,
+    details_open: bool,
+    log_viewport: ListViewport,
+    log_rows: Vec<usize>,
+    traffic_rows: Vec<(usize, String)>,
+    traffic_viewport: ListViewport,
+    status_samples: u64,
+    list_update_us: u128,
 }
 
 impl InterconnApp {
@@ -216,7 +255,7 @@ impl InterconnApp {
 
         let mut app = Self {
             exe: exe.clone(),
-            broker: Arc::new(Mutex::new(None)),
+            broker: Arc::new(backend::BrokerSlot::default()),
             dark_mode: false,
             mono_font: MonoFontChoice::from_key(&draft.mono_font),
             page: NavPage::Dashboard,
@@ -296,6 +335,22 @@ impl InterconnApp {
             pending_confirm: None,
             last_action: None,
             closing: false,
+            switching_mode: false,
+            status_started: None,
+            lock_notice: None,
+            next_poll: None,
+            lock_failures: 0,
+            capture_phase: String::new(),
+            capture_detail: String::new(),
+            capture_retries: 3,
+            capture_attempts: 0,
+            details_open: false,
+            log_viewport: ListViewport::default(),
+            log_rows: Vec::new(),
+            traffic_rows: Vec::new(),
+            traffic_viewport: ListViewport::default(),
+            status_samples: 0,
+            list_update_us: 0,
         };
 
         app.push_local_log(LogLevel::Info, "gui", "app.start", "Interconn iced UI started");
@@ -329,6 +384,7 @@ impl InterconnApp {
             event: event.to_owned(),
             message,
         });
+        self.refresh_log_rows();
     }
 
     fn persist_draft(&self) {
@@ -435,6 +491,14 @@ impl InterconnApp {
         kind: &str,
         elevate: bool,
     ) -> Task<Message> {
+        if kind == "status" {
+            if self.status_started.is_some() || self.switching_mode || self.closing ||
+                self.next_poll.is_some_and(|t| Instant::now() < t)
+            {
+                return Task::none();
+            }
+            self.status_started = Some(Instant::now());
+        }
         if self.service_mode {
             return self.spawn_oneshot(action, payload, kind);
         }
@@ -483,7 +547,7 @@ impl InterconnApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let close = iced::window::close_requests().map(Message::CloseRequested);
-        if self.installed && !self.editing_credentials && !self.closing {
+        if (self.installed && !self.editing_credentials || self.lock_notice.is_some()) && !self.closing {
             let interval = if self.forward_running {
                 Duration::from_secs(1)
             } else {
@@ -654,10 +718,21 @@ impl InterconnApp {
                     ConfirmAction::Recover => {
                         let slot = Arc::clone(&self.broker);
                         self.busy_label = Some("Running crash & leftover recovery...".into());
-                        if !self.service_mode {
-                            backend::shutdown_shared_broker(slot);
+                        if self.service_mode {
+                            self.spawn_oneshot("recover", json!({}), "recover")
+                        } else {
+                            let exe = self.exe.clone();
+                            slot.suspend(true);
+                            Task::perform(run_blocking(move || {
+                                let result = backend::shutdown_shared_broker(slot.clone())
+                                    .and_then(|_| backend::run_oneshot(&exe, "recover", &json!({}), false));
+                                slot.suspend(false);
+                                result
+                            }), |res| Message::TaskFinished {
+                                kind: "recover".into(), action: "recover".into(),
+                                result: res.map_err(|e| e.to_string()).and_then(|r| r),
+                            })
                         }
-                        self.spawn_oneshot("recover", json!({}), "recover")
                     }
                     ConfirmAction::ClearCredentials => {
                         self.busy_label = Some(if self.service_mode {
@@ -671,18 +746,7 @@ impl InterconnApp {
                             self.spawn_portable_or_service("forget", json!({}), "clear-portable", false)
                         }
                     }
-                    ConfirmAction::SwitchToServiceMode => {
-                        let slot = Arc::clone(&self.broker);
-                        backend::shutdown_shared_broker(slot);
-                        self.service_mode = true;
-                        self.installed = false;
-                        self.connected_preview = false;
-                        self.editing_credentials = false;
-                        self.forward_running = false;
-                        self.wg_running = false;
-                        self.busy_label = Some("Scanning Windows Service Mode state...".into());
-                        self.spawn_oneshot("preflight", json!({}), "preflight")
-                    }
+                    ConfirmAction::SwitchToServiceMode => self.switch_to_service(),
                 }
             }
             Message::ProfileSelected(p) => {
@@ -834,20 +898,28 @@ impl InterconnApp {
             }
             Message::TrafficSearchChanged(s) => {
                 self.traffic_search = s;
-                Task::none()
+                self.refresh_traffic_rows();
+                self.traffic_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(TRAFFIC_LIST), scrollable::RelativeOffset::START)
             }
             Message::TrafficFilterChanged(f) => {
                 self.traffic_filter = f;
-                Task::none()
+                self.refresh_traffic_rows();
+                self.traffic_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(TRAFFIC_LIST), scrollable::RelativeOffset::START)
             }
             Message::LogSearchChanged(s) => {
                 self.log_search = s;
-                Task::none()
+                self.refresh_log_rows();
+                self.log_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(LOG_LIST), scrollable::RelativeOffset::START)
             }
             Message::LogLevelChanged(l) => {
                 self.log_level = l;
                 backend::save_view_log_level(&self.exe, l.label());
-                Task::none()
+                self.refresh_log_rows();
+                self.log_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(LOG_LIST), scrollable::RelativeOffset::START)
             }
             Message::ToggleLogPause => {
                 self.log_paused = !self.log_paused;
@@ -855,6 +927,7 @@ impl InterconnApp {
             }
             Message::ClearLogs => {
                 self.logs.clear();
+                self.log_rows.clear();
                 self.error_count = 0;
                 Task::none()
             }
@@ -999,9 +1072,10 @@ impl InterconnApp {
                         ));
                         return Task::none();
                     }
-                    self.service_mode = true;
+                    return self.switch_to_service();
                 } else {
                     self.service_mode = false;
+                    self.broker.suspend(false);
                 }
                 self.installed = false;
                 self.connected_preview = false;
@@ -1011,7 +1085,29 @@ impl InterconnApp {
             }
             Message::DismissBanner => {
                 self.banner = None;
+                self.details_open = false;
                 Task::none()
+            }
+            Message::ToggleDetails => { self.details_open = !self.details_open; Task::none() }
+            Message::CopyDetails => iced::clipboard::write(self.details_text().to_owned()),
+            Message::ViewportChanged(logs, y, height) => {
+                let target = if logs { &mut self.log_viewport } else { &mut self.traffic_viewport };
+                *target = ListViewport { y, height };
+                Task::none()
+            }
+            Message::RestartCapture => {
+                if self.busy_label.is_some() || self.service_mode || !self.forward_running {
+                    return Task::none();
+                }
+                self.busy_label = Some("Requesting TUN restart…".into());
+                self.spawn_portable_or_service("control", json!({"op":"restart_capture"}), "capture-debug", false)
+            }
+            Message::SetCaptureRetries(retries) => {
+                if self.busy_label.is_some() || self.service_mode || !self.installed {
+                    return Task::none();
+                }
+                self.busy_label = Some("Updating capture retry limit…".into());
+                self.spawn_portable_or_service("control", json!({"op":"set_capture_retries","retries":retries}), "capture-debug", false)
             }
             Message::PollTick => {
                 if self.busy_label.is_some() || self.closing {
@@ -1024,6 +1120,7 @@ impl InterconnApp {
                     return Task::none();
                 }
                 self.closing = true;
+                self.broker.suspend(true);
                 self.persist_draft();
                 self.push_local_log(LogLevel::Info, "gui", "app.stop", "Closing Interconn UI");
                 if !self.service_mode {
@@ -1046,12 +1143,68 @@ impl InterconnApp {
         }
     }
 
+    fn switch_to_service(&mut self) -> Task<Message> {
+        if self.switching_mode || self.closing { return Task::none(); }
+        self.switching_mode = true;
+        self.broker.suspend(true);
+        self.busy_label = Some("Stopping the portable runtime before switching…".into());
+        let slot = Arc::clone(&self.broker);
+        Task::perform(run_blocking(move || backend::shutdown_shared_broker(slot)), |res| Message::TaskFinished {
+            kind: "switch-service".into(), action: "shutdown".into(),
+            result: res.map_err(|e| e.to_string()).and_then(|r| r).map(|_| BackendReply {
+                ok: true, value: Value::Null, error: String::new(), storage: None
+            }),
+        })
+    }
+
     fn handle_task_finished(
         &mut self,
         kind: String,
         action: String,
         result: Result<BackendReply, String>,
     ) -> Task<Message> {
+        let status_elapsed = if kind == "status" { self.status_started.take().map(|t| t.elapsed()) } else { None };
+        if kind == "switch-service" {
+            self.switching_mode = false;
+            if result.is_err() { self.broker.suspend(false); }
+            if result.is_ok() && !self.closing {
+                self.service_mode = true;
+                self.installed = false;
+                self.connected_preview = false;
+                self.editing_credentials = false;
+                self.forward_running = false;
+                self.wg_running = false;
+                self.lock_notice = None;
+                self.next_poll = None;
+                self.lock_failures = 0;
+                self.busy_label = Some("Scanning Windows Service Mode state…".into());
+                return self.spawn_oneshot("preflight", json!({}), "preflight");
+            }
+        }
+        if self.closing || ((self.switching_mode || !self.installed && self.service_mode) && kind == "status") { return Task::none(); }
+        if let Err(e) = &result {
+            if e.contains("[ExitCode 28]") {
+                self.recovery_needed = true;
+                self.next_poll = Some(Instant::now() + Duration::from_secs(30));
+                self.banner = Some((BannerKind::Warning, "Recovery Required".into(), e.clone()));
+                self.busy_label = None;
+                return Task::none();
+            }
+            if backend::is_runtime_lock_error(e) {
+                self.lock_failures = self.lock_failures.saturating_add(1);
+                self.next_poll = Some(Instant::now() + Duration::from_secs((2u64 << self.lock_failures.min(4)).min(30)));
+                if self.lock_notice.is_none() {
+                    self.push_local_log(LogLevel::Warn, "gui", "runtime_lock.failed", e.clone());
+                }
+                self.lock_notice = Some(e.clone());
+                if kind != "status" && kind != "nodes" { self.busy_label = None; }
+                return Task::none();
+            }
+        } else if kind == "status" && self.lock_notice.take().is_some() {
+            self.next_poll = None;
+            self.lock_failures = 0;
+            self.push_local_log(LogLevel::Info, "gui", "runtime_lock.available", "Portable directory is available again");
+        }
         let is_bg = matches!(kind.as_str(), "status" | "nodes");
         if !is_bg {
             self.busy_label = None;
@@ -1268,6 +1421,9 @@ impl InterconnApp {
                     v["summary"].as_str().unwrap_or("Recovery finished.").to_owned(),
                 ));
                 if ready {
+                    self.next_poll = None;
+                    self.lock_notice = None;
+                    self.lock_failures = 0;
                     return self.update(Message::RescanUplinks);
                 }
             }
@@ -1292,7 +1448,16 @@ impl InterconnApp {
             }
             "status" => {
                 let was_running = self.forward_running;
+                let start = Instant::now();
                 self.apply_status(&v);
+                self.list_update_us = start.elapsed().as_micros();
+                self.status_samples += 1;
+                if self.status_samples % 30 == 0 {
+                    self.push_local_log(LogLevel::Debug, "gui", "status.timing", format!(
+                        "request_ms={} apply_us={} connections={} retained_logs={}",
+                        status_elapsed.map_or(0, |d| d.as_millis()), self.list_update_us,
+                        self.traffic.connections.len(), self.logs.len()));
+                }
                 if self.forward_running && (self.nodes.is_none() || !was_running) {
                     return self.spawn_portable_or_service(
                         "control",
@@ -1302,8 +1467,10 @@ impl InterconnApp {
                     );
                 } else if !self.forward_running {
                     self.nodes = None;
+                    self.refresh_traffic_rows();
                 }
             }
+            "capture-debug" => return self.spawn_portable_or_service("control", json!({"op":"status"}), "status", false),
             "nodes" | "select" => {
                 let parsed = SelectorNodes::parse(&v);
                 if !parsed.groups.contains_key(&self.selected_group) {
@@ -1315,6 +1482,7 @@ impl InterconnApp {
                         .unwrap_or_default();
                 }
                 self.nodes = Some(parsed);
+                self.refresh_traffic_rows();
                 if kind == "select" {
                     self.banner = Some((
                         BannerKind::Success,
@@ -1399,6 +1567,23 @@ impl InterconnApp {
             .unwrap_or(self.forward_running && tun_enabled);
         self.mixed_running = v["mixed_running"].as_bool().unwrap_or(self.forward_running);
         self.capture_adapter = v["capture_adapter"].as_str().unwrap_or("").to_owned();
+        let capture = &v["capture_status"];
+        let previous_capture_phase = std::mem::replace(&mut self.capture_phase, capture["phase"].as_str().unwrap_or("").to_owned());
+        self.capture_detail = capture["detail"].as_str().unwrap_or("").to_owned();
+        self.capture_retries = capture["retries"].as_u64().unwrap_or(3) as u8;
+        self.capture_attempts = capture["attempts"].as_u64().unwrap_or(0);
+        if self.capture_phase == "running" && self.banner.as_ref().is_some_and(|(_, t, _)| t == "TUN Capture Stopped") {
+            self.banner = None;
+            self.details_open = false;
+        }
+        if self.capture_phase == "stopped" && previous_capture_phase != "stopped" && !self.capture_detail.is_empty()
+            && self.banner.as_ref().is_none_or(|(_, t, _)| t == "TUN Capture Stopped")
+        {
+            let detail = v["capture_diagnostic"].as_str().unwrap_or("");
+            self.banner = Some((BannerKind::Warning, "TUN Capture Stopped".into(),
+                format!("{}\n{detail}", self.capture_detail)));
+
+        }
         let addr = v["listen_addr"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1481,6 +1666,7 @@ impl InterconnApp {
             }
             self.last_traffic_sample = Some((now, snap.upload_bytes, snap.download_bytes));
             self.traffic = snap;
+            self.refresh_traffic_rows();
         } else if !self.forward_running {
             self.current_down_rate = 0.0;
             self.current_up_rate = 0.0;
@@ -1508,6 +1694,15 @@ impl InterconnApp {
             self.last_log_seq = 0;
         }
         if let Some(arr) = v["log_events"].as_array() {
+            let mut batch = Vec::with_capacity(arr.len() + 1);
+            if let Some(first) = arr.first().and_then(|x| x["seq"].as_u64()) {
+                let next = self.last_log_seq.saturating_add(1);
+                if first > next && !self.log_paused {
+                    batch.push(LogEntry { seq: next, time_hms: format_utc_hms_from_ms(now_epoch_ms()),
+                        level: LogLevel::Warn, component: "broker".into(), event: "log.mirror_dropped".into(),
+                        message: format!("{} events fell out of the status mirror (seq {}–{}); see broker.jsonl.", first-next, next, first-1) });
+                }
+            }
             for item in arr {
                 let seq = item["seq"].as_u64().unwrap_or(0);
                 if seq <= self.last_log_seq {
@@ -1520,15 +1715,11 @@ impl InterconnApp {
                 let raw_msg = item["message"].as_str().unwrap_or("");
                 let message = LogEntry::clean_message(raw_msg);
                 let ms = item["ms"].as_u64().unwrap_or_else(now_epoch_ms);
-                backend::append_jsonl_log(&self.exe, level.label(), &component, &event, &message);
                 if level == LogLevel::Error && self.page != NavPage::Logs {
                     self.error_count += 1;
                 }
                 if !self.log_paused {
-                    if self.logs.len() >= MAX_LOGS_RETAINED {
-                        self.logs.pop_front();
-                    }
-                    self.logs.push_back(LogEntry {
+                    batch.push(LogEntry {
                         seq,
                         time_hms: format_utc_hms_from_ms(ms),
                         level,
@@ -1538,33 +1729,59 @@ impl InterconnApp {
                     });
                 }
             }
+            if !batch.is_empty() {
+                let excess = (self.logs.len() + batch.len()).saturating_sub(MAX_LOGS_RETAINED);
+                self.logs.drain(..excess.min(self.logs.len()));
+                self.logs.extend(batch);
+                self.refresh_log_rows();
+            }
         }
 
         if !self.forward_running {
-            if let Some(ferr) = v["forward_error"].as_str().filter(|s| !s.trim().is_empty()) {
-                if self.banner.is_none() {
-                    self.banner = Some((
-                        BannerKind::Danger,
-                        "Forward Runtime Stopped".into(),
-                        ferr.trim().to_owned(),
-                    ));
-                }
+            let diagnostic = v["forward_error"].as_str().unwrap_or("");
+            let reason = v["forward_reason"].as_str().unwrap_or("");
+            if (!diagnostic.trim().is_empty() || !reason.is_empty()) && self.banner.is_none() {
+                let summary = if reason.is_empty() { "No exit reason reported; see diagnostics." } else { reason };
+                self.banner = Some((BannerKind::Danger, "Forward Runtime Stopped".into(),
+                    format!("{summary}\n{diagnostic}")));
             }
         }
     }
 
-    fn filtered_logs(&self) -> Vec<&LogEntry> {
+    fn refresh_log_rows(&mut self) {
         let q = self.log_search.trim().to_ascii_lowercase();
-        self.logs
-            .iter()
-            .filter(|e| self.log_level.allows(e.level))
-            .filter(|e| {
+        self.log_rows = self.logs
+            .iter().enumerate()
+            .filter(|(_, e)| self.log_level.allows(e.level))
+            .filter(|(_, e)| {
                 q.is_empty()
                     || e.message.to_ascii_lowercase().contains(&q)
                     || e.component.to_ascii_lowercase().contains(&q)
                     || e.event.to_ascii_lowercase().contains(&q)
             })
-            .collect()
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn filtered_logs(&self) -> impl Iterator<Item = &LogEntry> {
+        self.log_rows.iter().filter_map(|&index| self.logs.get(index))
+    }
+
+    fn refresh_traffic_rows(&mut self) {
+        let q = self.traffic_search.trim().to_ascii_lowercase();
+        self.traffic_rows = self.traffic.connections.iter().enumerate().filter_map(|(index, c)| {
+            let match_filter = match self.traffic_filter {
+                TrafficFilter::All => true,
+                TrafficFilter::Active => c.state == "active",
+                TrafficFilter::Closed => c.state != "active",
+            };
+            if !match_filter { return None; }
+            let route_label = self.nodes.as_ref().map(|n| n.route_display(&c.route))
+                .unwrap_or_else(|| c.route.clone());
+            if !q.is_empty() && !c.dest.to_ascii_lowercase().contains(&q)
+                && !route_label.to_ascii_lowercase().contains(&q) { return None; }
+            Some((index, route_label))
+        }).collect();
     }
 
     fn filtered_logs_text(&self) -> String {
@@ -1777,16 +1994,25 @@ impl InterconnApp {
             );
         }
 
+        if let Some(notice) = &self.lock_notice {
+            any = true;
+            stack = stack.push(container(text(notice).size(12)).width(Length::Fill)
+                .padding(12).style(theme::banner_container(p, BannerKind::Warning)));
+        }
         if let Some((kind, ref title, ref body)) = self.banner {
             any = true;
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
+            let summary = summarize(body);
             if matches!(kind, BannerKind::Danger | BannerKind::Warning) {
-                actions = actions.push(
-                    button(text("Retry").size(12))
-                        .padding(Padding::from([5, 10]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::RetryLast),
-                );
+                if title == "TUN Capture Stopped" {
+                    actions = actions.push(button(text("Restart TUN").size(12))
+                        .style(theme::secondary_btn(p)).on_press(Message::RestartCapture));
+                } else if self.last_action.is_some() {
+                    actions = actions.push(button(text("Retry").size(12))
+                        .padding(Padding::from([5, 10])).style(theme::secondary_btn(p)).on_press(Message::RetryLast));
+                }
+                actions = actions.push(button(text(if self.details_open { "Hide details" } else { "Details" }).size(12))
+                    .style(theme::secondary_btn(p)).on_press(Message::ToggleDetails));
                 if self.recovery_needed {
                     actions = actions.push(
                         button(text("Recover").size(12))
@@ -1807,7 +2033,7 @@ impl InterconnApp {
                     row![
                         column![
                             text(title).size(13).font(font_ui(Weight::Semibold)),
-                            text(body).size(12).color(p.text_secondary),
+                            text(summary).size(12).color(p.text_secondary),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
@@ -1822,7 +2048,18 @@ impl InterconnApp {
             );
         }
 
+        if self.details_open && self.banner.is_some() {
+            stack = stack.push(container(column![
+                button(text("Copy full diagnostic").size(12)).on_press(Message::CopyDetails),
+                scrollable(text(self.details_text()).size(12).font(self.mono_font.font()))
+                    .height(Length::Fixed(150.0))
+            ].spacing(6)).padding(8).width(Length::Fill).style(theme::card_container(p)));
+        }
         any.then(|| stack.into())
+    }
+
+    fn details_text(&self) -> &str {
+        self.banner.as_ref().map_or("", |(_, _, body)| body)
     }
 
     fn view_dirty_bar(&self, p: Palette) -> Element<'_, Message> {
@@ -2641,7 +2878,6 @@ impl InterconnApp {
         ]
         .spacing(8);
 
-        let q = self.traffic_search.trim().to_ascii_lowercase();
         let mut table = Column::new().spacing(4);
         table = table.push(
             row![
@@ -2660,41 +2896,25 @@ impl InterconnApp {
                 .style(theme::divider_line(p)),
         );
 
-        let mut shown = 0usize;
-        for c in &self.traffic.connections {
-            let match_filter = match self.traffic_filter {
-                TrafficFilter::All => true,
-                TrafficFilter::Active => c.state == "active",
-                TrafficFilter::Closed => c.state != "active",
-            };
-            if !match_filter {
-                continue;
-            }
-            let route_label = self
-                .nodes
-                .as_ref()
-                .map(|n| n.route_display(&c.route))
-                .unwrap_or_else(|| c.route.clone());
-            if !q.is_empty()
-                && !c.dest.to_ascii_lowercase().contains(&q)
-                && !route_label.to_ascii_lowercase().contains(&q)
-            {
-                continue;
-            }
-            shown += 1;
+        let filtered = &self.traffic_rows;
+        let mut rows = Column::new();
+        let range = self.traffic_viewport.range(filtered.len(), CONNECTION_ROW);
+        rows = rows.push(Space::with_height(range.start as f32 * CONNECTION_ROW));
+        for (index, route_label) in &filtered[range.clone()] {
+            let c = &self.traffic.connections[*index];
             let st_color = match c.state.as_str() {
                 "active" => p.success,
                 "error" => p.danger,
                 _ => p.text_muted,
             };
-            table = table.push(
+            rows = rows.push(container(
                 row![
                     text(&c.state).size(11).color(st_color).width(Length::Fixed(58.0)),
                     text(&c.dest)
                         .size(12)
                         .font(self.mono_font.font())
                         .width(Length::FillPortion(4)),
-                    text(route_label)
+                    text(route_label.clone())
                         .size(12)
                         .color(p.primary)
                         .width(Length::FillPortion(3)),
@@ -2713,12 +2933,14 @@ impl InterconnApp {
                         .width(Length::Fixed(58.0)),
                 ]
                 .padding(Padding::from([5, 8]))
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                ).height(Length::Fixed(CONNECTION_ROW)).width(Length::Fill).clip(true),
             );
         }
 
-        if shown == 0 {
-            table = table.push(
+        rows = rows.push(Space::with_height((filtered.len() - range.end) as f32 * CONNECTION_ROW));
+        if filtered.is_empty() {
+            rows = rows.push(
                 container(
                     text("No connections recorded yet. Traffic through HTTP/SOCKS5 or TUN appears here live.")
                         .size(12)
@@ -2728,7 +2950,9 @@ impl InterconnApp {
             );
         }
 
-        let table_card = container(scrollable(table).height(Length::Fill))
+        let table_card = container(table.push(scrollable(rows).height(Length::Fill)
+            .id(scrollable::Id::new(TRAFFIC_LIST))
+            .on_scroll(|v| Message::ViewportChanged(false, v.absolute_offset().y, v.bounds().height))))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(10)
@@ -2788,8 +3012,9 @@ impl InterconnApp {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let filtered = self.filtered_logs();
-        let mut lines_col = Column::new().spacing(2);
+        let filtered = &self.log_rows;
+        let mut lines_col = Column::new();
+        let range = self.log_viewport.range(filtered.len(), LOG_ROW);
         if filtered.is_empty() {
             lines_col = lines_col.push(
                 container(
@@ -2800,7 +3025,9 @@ impl InterconnApp {
                 .padding(16),
             );
         } else {
-            for entry in filtered {
+            lines_col = lines_col.push(Space::with_height(range.start as f32 * LOG_ROW));
+            for &index in &filtered[range.clone()] {
+                let entry = &self.logs[index];
                 let lvl_color = match entry.level {
                     LogLevel::Error => p.danger,
                     LogLevel::Warn => p.warning,
@@ -2836,13 +3063,16 @@ impl InterconnApp {
                     button(row_view)
                         .width(Length::Fill)
                         .padding(Padding::from([3, 8]))
-                        .style(theme::log_row_btn(p))
+                        .style(theme::log_row_btn(p)).clip(true).height(Length::Fixed(LOG_ROW))
                         .on_press(Message::CopySingleLog(full_line)),
                 );
             }
+            lines_col = lines_col.push(Space::with_height((filtered.len() - range.end) as f32 * LOG_ROW));
         }
 
-        let log_card = container(scrollable(lines_col).height(Length::Fill))
+        let log_card = container(scrollable(lines_col).height(Length::Fill)
+            .id(scrollable::Id::new(LOG_LIST))
+            .on_scroll(|v| Message::ViewportChanged(true, v.absolute_offset().y, v.bounds().height)))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(10)
@@ -3108,12 +3338,41 @@ impl InterconnApp {
         .padding(16)
         .style(theme::danger_card_container(p));
 
-        scrollable(
-            column![header, routing_card, mixed_card, tools_card, danger_card].spacing(14),
-        )
+        let mut debug = column![text("Debug — TUN Capture").size(14).font(font_ui(Weight::Semibold)),
+            text("Automatic restarts per 10 minutes (0 disables auto-retry). Applies to this portable session.")
+                .size(12).color(p.text_secondary),
+            row![
+                pick_list(RETRY_OPTIONS.to_vec(), Some(self.capture_retries), Message::SetCaptureRetries),
+                text(format!("State: {}  •  Attempts: {}", if self.capture_phase.is_empty() { "idle" } else { &self.capture_phase }, self.capture_attempts)).size(12)
+            ].spacing(10).align_y(Alignment::Center)];
+        if matches!(self.capture_phase.as_str(), "stopped" | "waiting") && self.forward_running {
+            debug = debug.push(button(text("Restart TUN only")).on_press(Message::RestartCapture));
+        }
+        let mut content = column![header, routing_card, mixed_card, tools_card].spacing(14);
+        if !self.service_mode && self.installed {
+            content = content.push(container(debug.spacing(8)).width(Length::Fill).padding(16).style(theme::card_container(p)));
+        }
+        scrollable(content.push(danger_card))
         .height(Length::Fill)
         .into()
     }
+}
+
+fn summarize(body: &str) -> String {
+    let first = body.lines().find(|line| !line.trim().is_empty()).unwrap_or("No reason reported");
+    let mut text = first.trim().chars().take(160).collect::<String>();
+    if first.trim().chars().count() > 160 { text.push('…'); }
+    text
+}
+
+#[cfg(test)]
+#[test]
+fn viewport_bounds_materialized_rows_and_handles_filtered_tail() {
+    let viewport = ListViewport { y: 2600.0, height: 520.0 };
+    assert_eq!(viewport.range(500, 26.0), 97..123);
+    assert_eq!(viewport.range(5, 26.0), 0..5);
+    assert_eq!(viewport.range(0, 26.0), 0..0);
+    assert_eq!(summarize("exit_code=2\nlong trace"), "exit_code=2");
 }
 
 // Task construction can run on the GUI thread, outside the Tokio runtime.
