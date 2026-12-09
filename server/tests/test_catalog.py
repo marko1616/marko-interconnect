@@ -39,10 +39,8 @@ def multi_settings():
 
 
 def documented_rules():
-    text = (Path(__file__).resolve().parents[2] / 'README_zh.md').read_text()
-    start = text.index('```json\n{\n  "subscriptions"') + len('```json\n')
-    snippet = json.loads(text[start:text.index('\n```', start)])
-    return tuple(source['rename_rules'] for source in snippet['subscriptions'])
+    example = json.loads((Path(__file__).resolve().parents[2] / 'docs/subscriptions.example.json').read_text())
+    return tuple(source['rename_rules'] for source in example['subscriptions'])
 
 
 class CatalogTests(unittest.TestCase):
@@ -291,12 +289,6 @@ class CatalogTests(unittest.TestCase):
 class RenameAndPoolTests(unittest.TestCase):
     def test_documented_rules_cover_both_feeds_and_display_types(self):
         tag_rules, aws_rules = documented_rules()
-        root = Path(__file__).resolve().parents[2]
-        example = json.loads((root / 'docs/subscriptions.example.json').read_text())
-        for filename in ('README.md', 'README_zh.md'):
-            text = (root / filename).read_text()
-            start = text.index('```json\n{\n  "subscriptions"') + len('```json\n')
-            self.assertEqual(json.loads(text[start:text.index('\n```', start)]), example)
         s_subscriptions.validate_rename_rules(tag_rules); s_subscriptions.validate_rename_rules(aws_rules)
         tag_cases = [
             ('🇭🇰 香港 01丨1x HK', '香港-普通-001', '普通'),

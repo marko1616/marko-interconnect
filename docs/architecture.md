@@ -1,109 +1,69 @@
-# Architecture and typed client protocol
+# Architecture & Engineering Contracts
 
-## Ownership
+## Module Layout
 
 ```text
-cli.py                       thin project-manager entrypoint
-management/                  local menu, Docker runner, private settings, client builds
-server/                      Python service package (python -m server)
-  contracts.py               dependency-port signatures and Invalid
-  settings.py, configuration.py closed v2 boundary, v1 normalization, resource binding
-  legacy.py, migration.py     input compatibility only; one runtime model
-  sources.py, subscriptions.py source cache, fetch clocks, acquisition/provenance
-  catalog.py                 classification, identity and health selection
-  compiler.py                single pure PolicyIR -> core artifact lowering
-  selector_graph.py          validated acyclic selector expansion and references
-  model.py, publication.py    immutable values, validation evidence, control and disk
-  explain.py, projection.py   same-IR explanation and bounded request options
-  publisher.py               orchestration only
-  http_api.py, runtime.py     request handling and process composition
-  data/, templates/, tests/  server-owned assets, placeholders and regression suite
-client/                      independent Rust crate
-  src/contracts/             types, states, restrictive traits and CLI schema only
-  src/implementation/        concrete impls, filesystem, network and core process
-  src/application.rs         orchestration over the opaque contract APIs
-  src/cli.rs, src/main.rs     presentation and thin executable entrypoint
-  tests/ui/                  external-crate allowed/forbidden API examples
-skills/type-driven-development/  portable copy of the persistent engineering skill
+cli.py                       Thin CLI entrypoint
+management/                  Interactive menu, Docker runner, private settings, Windows release packaging
+server/                      Python profile publisher (python -m server)
+  contracts.py               Injectable ports and validation error types
+  settings.py, configuration.py  v2 schema boundary, normalization, device binding
+  sources.py, subscriptions.py   Subscription acquisition, per-source cache, clocks
+  catalog.py                 Node deduplication, classification, rename rules, health probes
+  compiler.py                Pure PolicyIR -> sing-box artifact compilation
+  selector_graph.py          Acyclic selector expansion
+  v1_projection.py, rule_assets.py  /v1/profiles projections and SRS rule decoding
+  model.py, publication.py   Immutable byte-backed snapshots and atomic disk persistence
+  explain.py, projection.py  Route explanation and bounded request projection
+  publisher.py, http_api.py, runtime.py  Orchestration and HTTP handlers
+  data/, schema/, templates/, tests/
+client/                      Rust client workspace
+  src/contracts/             Opaque types, typestate transitions, restrictive traits
+  src/implementation/        Filesystem, network, and core process implementations
+  src/v1/                    Windows portable runtime: forwarder, UDP relay, DNS, egress binding,
+                             capture supervisor, diagnostics, desktop broker/launcher
+  capture/                   Go Wintun packet capture + Windows TCP/UDP process lookup
+  interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu / tiny-skia fallback)
+  windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
+  tests/                     Rust contract/integration tests and static wiring checks
+skills/type-driven-development/  Static type-contract engineering rules (Rust/Haskell)
 ```
 
-Contracts and implementations are **different files**. Trait declarations have no
-default method bodies; implementation files do not declare restrictive traits.
-`contracts/mod.rs` mounts the implementation subtree as a private child module so
-only the trusted constructor implementations can access `pub(super)` representations.
-The physical `implementation/` files remain separate from `contracts/` files.
-Application/CLI modules are outside this private boundary: there is no public
-state cast, proof constructor, mutable DTO view, deserializer or Clone for evidence.
+## Key Design Boundaries
 
-The server has explicit module imports and an acyclic dependency graph; it does
-not recreate the old `service.py` as a wildcard re-export or dynamic facade.
-Python Protocols describe injectable ports only, not compile-time capability proofs.
-No language rewrite or static typestate guarantee is claimed for the Python server.
+### 1. Rust Type Contracts (`client/src/contracts/` vs `implementation/`)
+- Contract files declare opaque domain types, state tags, and sealed traits only; concrete I/O and constructors live in separate implementation files.
+- `BundleVerification` enforces the staged pipeline `Received -> ContractChecked -> CanonicalBundle -> Verified` with no public bypass or unchecked deserialization.
+- `Revision` activation transitions (`Staged -> Pending -> Running -> Active`) consume prior states and borrow `LockedStore` + `CheckedCore`, preventing reuse or premature lock release.
+- On the Windows v1 TUN ingress (`client/src/v1/forward.rs`), `ProcessName` is an opaque validated type constructed only on the authenticated loopback `IngressSource::Tun` bridge (never on the public `Mixed` proxy listener).
 
-## Type-directed verification algorithm
+### 2. Windows Portable Runtime Isolation (`client/src/v1/`)
+- **Self-contained folder**: Everything lives relative to `interconn-client.exe` (`bin/` for binaries, `data/` for preferences, encrypted DPAPI session, `runtime.lock`, `runtime-state.json`, and rolling JSONL logs under `data/logs/`).
+- **Independent subsystems**:
+  - **Forward** runs an isolated `sing-box` outbound core + Rust policy forwarder (`127.0.0.1:10808` mixed HTTP/SOCKS5 listener always active while Forward runs).
+  - **TUN Capture** (`marko-capture.exe`) connects to Forward over a dedicated loopback TCP+UDP bridge with a per-session ephemeral 48-hex secret. If TUN exits, Forward's mixed proxy and WireGuard stay up.
+  - **WireGuard** runs its own isolated `sing-box` process and system interface, independent of Forward start/stop.
+- **Diagnostics never break traffic**: Background uplink probes run off the traffic path; log verbosity never alters runtime behavior.
 
-```mermaid
-flowchart LR
-  DTO[Untrusted BundleDocument] --> R[Bundle Received]
-  R -->|check_contract| C[Bundle ContractChecked]
-  C -->|canonicalize| J[Opaque CanonicalBundle]
-  J -->|verify_digest| V[Bundle Verified]
+### 3. Python Server (`server/`)
+- Uses explicit module imports with an acyclic dependency graph.
+- Immutable published artifacts hold JSON bytes; every candidate batch is checked against the real pinned `sing-box 1.14.2` binary before replacing the active generation.
+
+## Running Tests
+
+```bash
+# Python server & management tests
+pytest server/tests management/tests
+
+# Rust client unit & contract tests
+cd client && cargo test
+
+# Go TUN capture unit tests
+cd client/capture && go test -tags with_gvisor ./...
+
+# Desktop GUI host tests (layout, offscreen rendering, virtualization)
+cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui
+
+# Portable static wiring & English-only asset check
+python3 client/tests/desktop/portable-source.py
 ```
-
-`BundleVerification` defines stage signatures and an associated canonical
-representation. Its implementation set is sealed. `CanonicalJsonSha256` implements
-those signatures in `implementation/bundle.rs`; the public `verify` operation
-owns the composition order. The canonical intermediate binds the same checked
-bundle to its bytes. External callers cannot substitute an unchecked algorithm,
-construct intermediate evidence, mutate a verified payload or deserialize it.
-
-The compiler enforces structure and admissible operations, **not** the mathematical
-correctness of SHA-256, semantic truth of server data, or arbitrary external I/O.
-Platform/device/scope/revision equality is established by runtime validation;
-canonicalization compatibility is tested against a real Python-generated fixture.
-The revision is an integrity digest, not a server signature or anti-rollback grant.
-
-## Activation protocol
-
-| Input capability | Operation | Output capability | Effect |
-| --- | --- | --- | --- |
-| Validated Settings | LockedStore::acquire | LockedStore | Own exclusive file lock |
-| Validated Settings | CheckedCore::inspect | CheckedCore | Verify pinned version |
-| LockedStore + CheckedCore + Bundle Verified | Prepare::stage | Revision Staged | Core-check bytes, persist candidate |
-| Revision Staged | Arm::arm (consumes self) | Revision Pending | Persist pending record |
-| Revision Pending | Start::start (consumes self) | Revision Running | Spawn and check startup survival |
-| Revision Running | Confirm::confirm (consumes self) | Revision Active | Select current pointer, clear pending |
-| Revision Active | stop (consumes self) | unit | RAII kill/wait |
-| Revision Staged | SelectWithoutStart | SelectedRevision | Sync-only selection; never an active-process claim |
-
-`Revision` borrows the locked store and checked core, so neither guard can be
-released while its revision is live. Running/Active states own a process handle;
-Staged/Pending do not carry `Option<Child>` or a boolean pretending to be running.
-Consumed states cannot be reused. Revocation is a `ClientError` variant, not an
-error-message comparison. Read-only status remains available while a writer runs.
-
-A new pending record is written **before** the old active core is stopped. Failed
-startup leaves that pending record, and offline restart revalidates it instead of
-silently selecting an older policy. Failed staging leaves the old selection intact.
-The same safe public API is used by the real CLI, not only by demonstration tests.
-
-## Boundaries and compatibility
-
-- HTTP routes, bundle version/revision hashing and private-config/runtime/state paths remain.
-  Server configuration v2 is new; v1 normalizes at input. See [v2 migration and limits](server-v2.md).
-- Internal Python imports move to `server.*`; old root `service.py` and
-  `application_policy.py` are intentionally removed. Start with `python -m server`.
-- Container COPY/health/diagnose paths and template/data references use the new layout.
-- Disk/executable tampering after validation, OS permissions, network failure and
-  process liveness require runtime checks; types are not a sandbox or host kill switch.
-- A surviving core process is not proof of an end-to-end business connection.
-- Native Windows/TUN and Android attribution remain separate unverified gates.
-
-## Validation entrypoints
-
-Python discovery from the repository root finds `server/tests/` and
-`management/tests/`. Cargo tests include a separate-crate compile harness:
-one allowed flow plus twelve forbidden cases, with expected Rust error codes.
-Missing imports/dependencies do not count as successful negative tests.
-The explicitly enabled real-core test exercises the typed activation chain and
-observes its listener appearing and disappearing. See [verification](refactor-verification.md).

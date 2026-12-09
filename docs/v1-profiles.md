@@ -1,42 +1,34 @@
-# Windows profile projections (v1)
+# Profile API Reference
 
-The legacy `/api/config-*` and other existing API paths are unchanged. Use
-HTTPS via the existing reverse proxy and the device's bearer key (no query
-arguments). Responses are private and carry `Cache-Control: no-store`.
-The same device key authorizes both forward and WireGuard projections; they
-are operationally separate, not separate credentials.
+All profile endpoints are served over HTTPS through your reverse proxy, carry `Cache-Control: no-store`, and authenticate per device.
 
-- `GET /v1/profiles` lists the six named profiles with status `ready`,
-  `pending` or `not_configured`. This implementation projects Windows
-  forward profiles first; the device directory also works for other devices.
-- `GET /v1/profiles/policy/{profile}` serves ordered rule atoms, nested selector
-  references, node metadata, private prefixes, and DNS inputs. The consumer
-  scans the same rule list twice: a missing real IP does not match CIDR;
-  after a pass-one miss it can resolve via the final target and rescan.
-  DNS can use bootstrap or follow the resolved rule target.
-- `GET /v1/profiles/sing-box/{profile}` serves native DNS and forward outbounds
-  only. Each node outbound is tagged with the policy node ID. The consumer
-  adds its own local SOCKS inbound and routing. Validate node coverage after
-  fetching both halves, since a refresh can happen between requests.
-- `GET /v1/profiles/sing-box/wireguard` serves the authenticated device's
-  independent system interfaces, or `{"configured": false}` for a device
-  without a system attachment. It is validated before catalog acquisition.
-  A system-mode endpoint only exports its attached private prefixes; it
-  does not depend on forward outbounds or subscription availability.
+## Windows Client Projections (`/v1/profiles`)
 
-Unknown paths return 404, a known but unconfigured forward variant returns
-409, and a configured projection without an accepted candidate returns 503.
-User-space private attachments, multi-hop chains and disabled policy DNS are
-not projected into forward v1; they do not disable the legacy compiler.
+Authenticate using the device's Bearer token in the `Authorization: Bearer <key>` header (no query string tokens). The same device key authorizes both Forward and WireGuard projections.
 
-SRS expansion runs in the publisher using the pinned core. Public assets use
-the server network/proxy, not the device profile's legacy download detour.
-Remote decoded assets are refreshed after seven days; refresh failure retains
-the previous validated decode and retries after five minutes. With no cached
-decode, the affected v1 variant stays pending (or retains its last accepted
-pair for the same configuration); legacy publication remains available.
-Unsupported rule-set operators are rejected rather than silently dropped.
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /v1/profiles` | Lists the device's available profiles and current status (`ready`, `pending`, `not_configured`). |
+| `GET /v1/profiles/policy/{profile}` | Returns ordered routing rules, nested selector groups, node metadata, private prefixes, and DNS settings. |
+| `GET /v1/profiles/sing-box/{profile}` | Returns the companion `sing-box` outbound & native DNS config (each node outbound tagged by policy node ID; the client attaches its own local inbound). |
+| `GET /v1/profiles/sing-box/wireguard` | Returns the device's isolated system WireGuard config (or `{"configured": false}`), independent of forward subscriptions. |
 
-Native bootstrap DNS in both sing-box projections uses a direct connection
-without an explicit outbound detour. The separate `direct` outbound stays
-available for client routing and still uses `bootstrap` to resolve names.
+### Status Codes
+
+- `200 OK`: Ready projection returned.
+- `401 / 403`: Missing or invalid Bearer token.
+- `404 Not Found`: Unknown path or profile name.
+- `409 Conflict`: Known profile variant that is not configured for this device.
+- `503 Service Unavailable`: Configured profile does not yet have a validated candidate.
+
+### Client Fetch Notes
+
+- Because a server refresh can occur between requests, fetch `/policy/{profile}` and `/sing-box/{profile}` as a pair and verify that every dial outbound tag exists in the policy node list (retry on skew).
+- Remote SRS rule-sets are decoded and cached server-side using the pinned `sing-box` binary (refreshed every 7 days; on refresh failure the last validated decode is retained and retried after 5 minutes).
+- Native bootstrap DNS in both `sing-box` projections connects directly without an outbound detour.
+
+## Android (SFA) & Legacy Config Endpoints
+
+- `GET /api/config?key=<CLIENT_KEY>` serves the device's primary composed profile.
+- `GET /api/config-{global|blacklist|whitelist}-{full|proxyonly}?key=<CLIENT_KEY>` serves explicit legacy variants when enabled on the device (returns `409` if omitted).
+- `GET /healthz` reports publisher readiness (`"ready": true`) and per-source freshness.
