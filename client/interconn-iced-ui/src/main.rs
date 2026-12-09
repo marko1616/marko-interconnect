@@ -95,6 +95,7 @@ enum Message {
     ClearLogs,
     CopyAllLogs,
     CopySingleLog(String),
+    CopyConnection(String),
     // Diagnostics & Maintenance
     RescanUplinks,
     ElevatedCheck,
@@ -1020,6 +1021,14 @@ impl InterconnApp {
                 ));
                 iced::clipboard::write(line)
             }
+            Message::CopyConnection(line) => {
+                self.banner = Some((
+                    BannerKind::Info,
+                    "Connection Copied".into(),
+                    line.chars().take(96).collect(),
+                ));
+                iced::clipboard::write(line)
+            }
             Message::RescanUplinks => {
                 if self.busy_label.is_some() {
                     return Task::none();
@@ -1901,8 +1910,15 @@ impl InterconnApp {
             if !match_filter { return None; }
             let route_label = self.nodes.as_ref().map(|n| n.route_display(&c.route))
                 .unwrap_or_else(|| c.route.clone());
-            if !q.is_empty() && !c.dest.to_ascii_lowercase().contains(&q)
-                && !route_label.to_ascii_lowercase().contains(&q) { return None; }
+            let proc_label = c.process.as_deref().unwrap_or("null");
+            if !q.is_empty()
+                && !c.dest.to_ascii_lowercase().contains(&q)
+                && !route_label.to_ascii_lowercase().contains(&q)
+                && !proc_label.to_ascii_lowercase().contains(&q)
+                && !c.inbound.to_ascii_lowercase().contains(&q)
+            {
+                return None;
+            }
             Some((index, route_label))
         }).collect();
     }
@@ -2955,10 +2971,10 @@ impl InterconnApp {
         let header = row![
             text("Traffic & Connections").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
-            text_input("Filter host or route...", &self.traffic_search)
+            text_input("Filter host, route, or process...", &self.traffic_search)
                 .on_input(Message::TrafficSearchChanged)
                 .padding(8)
-                .width(Length::Fixed(220.0))
+                .width(Length::Fixed(240.0))
                 .style(theme::input_style(p)),
         ]
         .align_y(Alignment::Center);
@@ -3034,13 +3050,15 @@ impl InterconnApp {
         let mut table = Column::new().spacing(4);
         table = table.push(
             row![
-                text("State").size(11).color(p.text_muted).width(Length::Fixed(58.0)),
+                text("State").size(11).color(p.text_muted).width(Length::Fixed(50.0)),
+                text("Process").size(11).color(p.text_muted).width(Length::FillPortion(2)),
                 text("Destination").size(11).color(p.text_muted).width(Length::FillPortion(4)),
                 text("Route").size(11).color(p.text_muted).width(Length::FillPortion(3)),
                 text("In").size(11).color(p.text_muted).width(Length::Fixed(52.0)),
-                text("Down / Up").size(11).color(p.text_muted).width(Length::Fixed(128.0)),
-                text("Time").size(11).color(p.text_muted).width(Length::Fixed(58.0)),
+                text("Down / Up").size(11).color(p.text_muted).width(Length::Fixed(116.0)),
+                text("Time").size(11).color(p.text_muted).width(Length::Fixed(50.0)),
             ]
+            .spacing(6)
             .padding(Padding::from([4, 8])),
         );
         table = table.push(
@@ -3081,55 +3099,77 @@ impl InterconnApp {
                                 "error" => p.danger,
                                 _ => p.text_muted,
                             };
-                            let in_color = if c.inbound == "tun" {
+                            let in_color = if c.inbound.starts_with("tun") {
                                 p.info_log
                             } else {
                                 p.text_secondary
                             };
+                            let (proc_display, proc_color, proc_full) = match c.process.as_deref() {
+                                Some(name) => (truncate_display(name, 16), p.text_primary, name),
+                                None => ("null".to_owned(), p.text_muted, "null"),
+                            };
+                            let copy_line = format!(
+                                "{} {} process={} dest={} route={} down={} up={} time={}",
+                                c.state,
+                                c.inbound,
+                                proc_full,
+                                c.dest,
+                                route_label,
+                                format_bytes(c.down),
+                                format_bytes(c.up),
+                                format_duration_ms(c.elapsed_ms),
+                            );
+                            let row_view = row![
+                                text(c.state.clone())
+                                    .size(11)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .color(st_color)
+                                    .width(Length::Fixed(50.0)),
+                                text(proc_display)
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .color(proc_color)
+                                    .width(Length::FillPortion(2)),
+                                text(truncate_display(&c.dest, 34))
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .width(Length::FillPortion(4)),
+                                text(truncate_display(route_label, 22))
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .color(p.primary)
+                                    .width(Length::FillPortion(3)),
+                                text(c.inbound.clone())
+                                    .size(11)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .color(in_color)
+                                    .width(Length::Fixed(52.0)),
+                                text(format!(
+                                    "{} / {}",
+                                    format_bytes(c.down),
+                                    format_bytes(c.up)
+                                ))
+                                .size(11)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .font(font)
+                                .width(Length::Fixed(116.0)),
+                                text(format_duration_ms(c.elapsed_ms))
+                                    .size(11)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .color(p.text_secondary)
+                                    .width(Length::Fixed(50.0)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center);
                             col = col.push(
-                                container(
-                                    row![
-                                        text(c.state.clone())
-                                            .size(11)
-                                            .wrapping(iced::widget::text::Wrapping::None)
-                                            .color(st_color)
-                                            .width(Length::Fixed(58.0)),
-                                        text(truncate_display(&c.dest, 44))
-                                            .size(12)
-                                            .wrapping(iced::widget::text::Wrapping::None)
-                                            .font(font)
-                                            .width(Length::FillPortion(4)),
-                                        text(truncate_display(route_label, 28))
-                                            .size(12)
-                                            .wrapping(iced::widget::text::Wrapping::None)
-                                            .color(p.primary)
-                                            .width(Length::FillPortion(3)),
-                                        text(c.inbound.clone())
-                                            .size(11)
-                                            .wrapping(iced::widget::text::Wrapping::None)
-                                            .color(in_color)
-                                            .width(Length::Fixed(52.0)),
-                                        text(format!(
-                                            "{} / {}",
-                                            format_bytes(c.down),
-                                            format_bytes(c.up)
-                                        ))
-                                        .size(11)
-                                        .wrapping(iced::widget::text::Wrapping::None)
-                                        .font(font)
-                                        .width(Length::Fixed(128.0)),
-                                        text(format_duration_ms(c.elapsed_ms))
-                                            .size(11)
-                                            .wrapping(iced::widget::text::Wrapping::None)
-                                            .font(font)
-                                            .color(p.text_secondary)
-                                            .width(Length::Fixed(58.0)),
-                                    ]
+                                button(row_view)
+                                    .width(Length::Fill)
+                                    .height(Length::Fixed(CONNECTION_ROW))
                                     .padding(Padding::from([5, 8]))
-                                    .align_y(Alignment::Center),
-                                )
-                                .height(Length::Fixed(CONNECTION_ROW))
-                                .width(Length::Fill),
+                                    .style(theme::log_row_btn(p))
+                                    .on_press(Message::CopyConnection(copy_line)),
                             );
                         }
                         col.into()
@@ -3827,7 +3867,20 @@ fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
             id: i,
             dest: format!("[fd00:198:18::{}]:443", i % 250),
             route: "香港-家宽-002".into(),
-            inbound: if i % 2 == 0 { "tun".into() } else { "socks5".into() },
+            inbound: match i % 3 {
+                0 => "tun".into(),
+                1 => "tun/udp".into(),
+                _ => "socks5".into(),
+            },
+            process: if i % 3 != 2 {
+                Some(if i % 2 == 0 {
+                    "chrome.exe".into()
+                } else {
+                    "SearchProtocolHost.exe".into()
+                })
+            } else {
+                None
+            },
             state: if i % 3 == 0 { "active".into() } else { "closed".into() },
             up: i * 1024,
             down: i * 4096,
@@ -4040,4 +4093,99 @@ fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
         hovered_layers, 3,
         "hovering the right edge should reveal the overlay scrollbar"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn traffic_process_column_filters_and_fits_min_window() {
+    use iced::advanced::layout::Limits;
+    use iced::advanced::widget::Tree;
+
+    let dir = std::env::temp_dir().join("interconn-traffic-proc-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
+    app.installed = true;
+    app.forward_running = true;
+    app.page = NavPage::Traffic;
+    app.traffic.connections = vec![
+        model::ConnItem {
+            id: 1,
+            dest: "api.github.com:443".into(),
+            route: "hk".into(),
+            inbound: "tun".into(),
+            process: Some("chrome.exe".into()),
+            up: 1024,
+            down: 8192,
+            elapsed_ms: 420,
+            state: "active".into(),
+        },
+        model::ConnItem {
+            id: 2,
+            dest: "1.1.1.1:443".into(),
+            route: "direct".into(),
+            inbound: "tun/udp".into(),
+            process: Some("SearchProtocolHost.exe".into()),
+            up: 256,
+            down: 512,
+            elapsed_ms: 150,
+            state: "active".into(),
+        },
+        model::ConnItem {
+            id: 3,
+            dest: "example.com:443".into(),
+            route: "hk".into(),
+            inbound: "socks5".into(),
+            process: None,
+            up: 64,
+            down: 128,
+            elapsed_ms: 900,
+            state: "closed".into(),
+        },
+    ];
+
+    app.traffic_search = "chrome".into();
+    app.refresh_traffic_rows();
+    assert_eq!(app.traffic_rows.len(), 1);
+    assert_eq!(app.traffic_rows[0].0, 0);
+
+    app.traffic_search = "tun/udp".into();
+    app.refresh_traffic_rows();
+    assert_eq!(app.traffic_rows.len(), 1);
+    assert_eq!(app.traffic_rows[0].0, 1);
+
+    app.traffic_search = "null".into();
+    app.refresh_traffic_rows();
+    assert_eq!(app.traffic_rows.len(), 1);
+    assert_eq!(app.traffic_rows[0].0, 2);
+
+    app.traffic_search.clear();
+    app.refresh_traffic_rows();
+    assert_eq!(app.traffic_rows.len(), 3);
+
+    let renderer =
+        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
+    for (w, h) in [(1020.0, 680.0), (860.0, 580.0)] {
+        let el = app.view();
+        let mut tree = Tree::new(el.as_widget());
+        let node = el
+            .as_widget()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(w, h)));
+        // root row[2] -> canvas container[0] -> root_col -> body (last child) -> traffic page col[4] -> table_card[0] -> table col[0] -> header row
+        let root_col = &node.children()[2].children()[0];
+        let traffic_col = root_col.children().last().expect("traffic page");
+        let table_card = &traffic_col.children()[4];
+        let header_row = &table_card.children()[0].children()[0];
+        assert_eq!(header_row.children().len(), 7, "expected 7 traffic table columns");
+        let proc_w = header_row.children()[1].bounds().width;
+        let dest_w = header_row.children()[2].bounds().width;
+        let route_w = header_row.children()[3].bounds().width;
+        assert!(proc_w >= 60.0, "process column too narrow ({proc_w:.1}) at {w}x{h}");
+        assert!(dest_w >= 120.0, "destination column too narrow ({dest_w:.1}) at {w}x{h}");
+        assert!(route_w >= 90.0, "route column too narrow ({route_w:.1}) at {w}x{h}");
+        let last = header_row.children()[6].bounds();
+        assert!(
+            last.x + last.width <= header_row.bounds().width + 0.5,
+            "columns overflowed table header at {w}x{h}"
+        );
+    }
 }

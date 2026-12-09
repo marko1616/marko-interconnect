@@ -71,6 +71,10 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		}
 		dest = dest.Unmap()
 		target := netip.AddrPortFrom(dest, id.LocalPort)
+		var source netip.AddrPort
+		if srcAddr, srcOK := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); srcOK {
+			source = netip.AddrPortFrom(srcAddr.Unmap(), id.RemotePort)
+		}
 		flow := nextFlow.Add(1)
 		started := time.Now()
 		note(2, flow, "tcp_intercept", target, started, "", 0)
@@ -92,8 +96,18 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		client := gonet.NewTCPConn(&wait, endpoint)
 		go func() {
 			defer client.Close()
+			flowDialer := cd
+			if auth != nil && source.IsValid() {
+				if proc := lookupProcessName("tcp", source); proc != "" {
+					if pd, err := proxy.SOCKS5("tcp", ingress.String(), authForProcess(auth, proc), &net.Dialer{Timeout: 3 * time.Second}); err == nil {
+						if pcd, ok := pd.(proxy.ContextDialer); ok {
+							flowDialer = pcd
+						}
+					}
+				}
+			}
 			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			uplink, err := cd.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dest, id.LocalPort).String())
+			uplink, err := flowDialer.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dest, id.LocalPort).String())
 			cancel()
 			if err != nil {
 				outcome := "socks_dial_failed"

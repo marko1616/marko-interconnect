@@ -293,11 +293,38 @@ static TRAFFIC_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Validated process basename attached exclusively on the authenticated
+/// loopback TUN ingress. Private constructor prevents unvalidated strings or
+/// non-TUN clients from forging process attribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProcessName(String);
+
+impl ProcessName {
+    pub(super) fn parse_tun_tag(raw: &[u8]) -> Option<Self> {
+        if raw.is_empty() || raw.len() > 64 {
+            return None;
+        }
+        let s = std::str::from_utf8(raw).ok()?.trim();
+        if s.is_empty()
+            || s.chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\' || c == '\0')
+        {
+            return None;
+        }
+        Some(Self(s.to_owned()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 struct ConnEntry {
     id: u64,
     dest: String,
     route: String,
     inbound: &'static str,
+    process: Option<String>,
     started_ms: u64,
     started: Instant,
     up: Arc<AtomicU64>,
@@ -320,7 +347,12 @@ pub(super) struct TrafficConn {
 }
 
 impl TrafficConn {
-    pub(super) fn start(dest: String, route: String, inbound: &'static str) -> Self {
+    pub(super) fn start(
+        dest: String,
+        route: String,
+        inbound: &'static str,
+        process: Option<&ProcessName>,
+    ) -> Self {
         let id = TRAFFIC_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         TRAFFIC_ACTIVE.fetch_add(1, Ordering::Relaxed);
         TRAFFIC_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -344,6 +376,7 @@ impl TrafficConn {
                 dest: dest.chars().take(128).collect(),
                 route: route.chars().take(96).collect(),
                 inbound,
+                process: process.map(|p| p.as_str().to_owned()),
                 started_ms,
                 started,
                 up: Arc::clone(&up),
@@ -408,6 +441,7 @@ pub(super) fn traffic_snapshot() -> serde_json::Value {
                         "dest": c.dest,
                         "route": c.route,
                         "inbound": c.inbound,
+                        "process": c.process,
                         "started_ms": c.started_ms,
                         "elapsed_ms": elapsed,
                         "up": c.up.load(Ordering::Relaxed),
@@ -432,7 +466,7 @@ pub(super) fn traffic_snapshot() -> serde_json::Value {
 fn traffic_conn_tracks_bytes_and_closes_cleanly() {
     let before_total = TRAFFIC_TOTAL.load(Ordering::Relaxed);
     {
-        let conn = TrafficConn::start("example.com:443".into(), "node-hk".into(), "socks5");
+        let conn = TrafficConn::start("example.com:443".into(), "node-hk".into(), "socks5", None);
         conn.up_counter().fetch_add(512, Ordering::Relaxed);
         conn.down_counter().fetch_add(2048, Ordering::Relaxed);
         record_up(512);
@@ -443,7 +477,31 @@ fn traffic_conn_tracks_bytes_and_closes_cleanly() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["dest"] == "example.com:443" && c["state"] == "active"));
+            .any(|c| c["dest"] == "example.com:443"
+                && c["state"] == "active"
+                && c["process"].is_null()));
+    }
+    let proc_name = ProcessName::parse_tun_tag(b"chrome.exe").expect("valid process tag");
+    assert!(ProcessName::parse_tun_tag(b"").is_none());
+    assert!(ProcessName::parse_tun_tag(b"dir/chrome.exe").is_none());
+    assert!(ProcessName::parse_tun_tag(b"dir\\chrome.exe").is_none());
+    assert!(ProcessName::parse_tun_tag(b"bad\nname").is_none());
+    assert!(ProcessName::parse_tun_tag(&[b'a'; 65]).is_none());
+    {
+        let _tun = TrafficConn::start(
+            "1.1.1.1:443".into(),
+            "node-hk".into(),
+            "tun/udp",
+            Some(&proc_name),
+        );
+        let live = traffic_snapshot();
+        assert!(live["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["dest"] == "1.1.1.1:443"
+                && c["inbound"] == "tun/udp"
+                && c["process"] == "chrome.exe"));
     }
     let after = traffic_snapshot();
     assert!(after["total_connections"].as_u64().unwrap() > before_total);
@@ -453,6 +511,7 @@ fn traffic_conn_tracks_bytes_and_closes_cleanly() {
         .iter()
         .any(|c| c["dest"] == "example.com:443"
             && c["state"] == "closed"
+            && c["process"].is_null()
             && c["up"] == 512
             && c["down"] == 2048));
 }

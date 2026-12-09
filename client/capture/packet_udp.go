@@ -30,6 +30,10 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 			return true
 		}
 		dest = dest.Unmap()
+		var source netip.AddrPort
+		if srcAddr, srcOK := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); srcOK {
+			source = netip.AddrPortFrom(srcAddr.Unmap(), id.RemotePort)
+		}
 		for _, p := range excluded {
 			if p.Contains(dest) {
 				return true
@@ -67,8 +71,12 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 				relayManagedDNS(ctx, client, ingress)
 				return
 			}
+			flowAuth := auth
+			if auth != nil && source.IsValid() {
+				flowAuth = authForProcess(auth, lookupProcessName("udp", source))
+			}
 			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			uplink, err := udpAssociation(dialCtx, ingress, auth, netip.AddrPortFrom(dest, id.LocalPort))
+			uplink, err := udpAssociation(dialCtx, ingress, flowAuth, netip.AddrPortFrom(dest, id.LocalPort))
 			cancel()
 			if err != nil {
 				return

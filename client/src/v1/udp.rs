@@ -1,7 +1,8 @@
 //! SOCKS UDP ownership: TCP control lifetime; associations never cross node or destination.
 mod contract;
 use super::{
-    forward::{outbound_auth, Host, Target},
+    diagnostics::{ProcessName, TrafficConn},
+    forward::{format_route, format_target, outbound_auth, Host, IngressSource, Target},
     Dial, Route,
 };
 use contract::{Entry, Flow, Transport};
@@ -209,6 +210,8 @@ pub(super) fn exchange(
 pub(super) fn associate(
     mut control: TcpStream,
     requested: Target,
+    source: IngressSource,
+    process: Option<ProcessName>,
     dial: &Dial,
     core: SocketAddr,
     choose: impl Fn(Target) -> io::Result<(Route, Target)>,
@@ -271,19 +274,36 @@ pub(super) fn associate(
                     if let Some(entry) = entry {
                         entry.used = Instant::now();
                         if entry.flow.send(data).is_ok() {
-                            super::diagnostics::record_up(data.len() as u64);
+                            let len = data.len() as u64;
+                            entry
+                                .traffic
+                                .up_counter()
+                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                            super::diagnostics::record_up(len);
                         } else {
+                            entry.traffic.mark_error();
                             entry.used = Instant::now() - Duration::from_secs(61);
                         }
                     } else if flows.len() < 32 {
                         if let Ok(flow) = Flow::open(&route, target, dial, core) {
                             if flow.send(data).is_ok() {
-                                super::diagnostics::record_up(data.len() as u64);
+                                let len = data.len() as u64;
+                                let traffic = TrafficConn::start(
+                                    format_target(&dest),
+                                    format_route(&route),
+                                    source.socks5_udp_label(),
+                                    process.as_ref(),
+                                );
+                                traffic
+                                    .up_counter()
+                                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                                super::diagnostics::record_up(len);
                                 flows.push(Entry {
                                     route,
                                     original: dest,
                                     flow,
                                     used: Instant::now(),
+                                    traffic,
                                 });
                             }
                         }
@@ -310,9 +330,15 @@ pub(super) fn associate(
                     last = Instant::now();
                     if let (Some(peer), Ok(packet)) = (endpoint, packet(&entry.original, &data)) {
                         if socket.send_to(&packet, peer).is_ok() {
-                            super::diagnostics::record_down(data.len() as u64);
+                            let len = data.len() as u64;
+                            entry
+                                .traffic
+                                .down_counter()
+                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                            super::diagnostics::record_down(len);
                             true
                         } else {
+                            entry.traffic.mark_error();
                             false
                         }
                     } else {
@@ -320,7 +346,10 @@ pub(super) fn associate(
                     }
                 }
                 Ok(None) => true,
-                Err(_) => false,
+                Err(_) => {
+                    entry.traffic.mark_error();
+                    false
+                }
             }
         });
     }

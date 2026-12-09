@@ -211,6 +211,7 @@ pub struct ConnItem {
     pub dest: String,
     pub route: String,
     pub inbound: String,
+    pub process: Option<String>,
     pub up: u64,
     pub down: u64,
     pub elapsed_ms: u64,
@@ -239,6 +240,10 @@ impl TrafficSnapshot {
                         dest: c["dest"].as_str().unwrap_or("").to_owned(),
                         route: c["route"].as_str().unwrap_or("").to_owned(),
                         inbound: c["inbound"].as_str().unwrap_or("proxy").to_owned(),
+                        process: c["process"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
                         up: c["up"].as_u64().unwrap_or(0),
                         down: c["down"].as_u64().unwrap_or(0),
                         elapsed_ms: c["elapsed_ms"].as_u64().unwrap_or(0),
@@ -601,4 +606,26 @@ pub fn parse_candidates(topology: &Value) -> Vec<UplinkCandidate> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn traffic_snapshot_parses_process_or_null() {
+    let raw = serde_json::json!({
+        "upload_bytes": 100,
+        "download_bytes": 200,
+        "active_connections": 2,
+        "total_connections": 3,
+        "connections": [
+            {"id": 1, "dest": "1.1.1.1:443", "route": "direct", "inbound": "tun", "process": "chrome.exe", "up": 10, "down": 20, "elapsed_ms": 500, "state": "active"},
+            {"id": 2, "dest": "example.com:443", "route": "hk", "inbound": "socks5", "process": null, "up": 30, "down": 40, "elapsed_ms": 800, "state": "closed"},
+            {"id": 3, "dest": "8.8.8.8:443", "route": "direct", "inbound": "tun/udp", "up": 5, "down": 5, "elapsed_ms": 100, "state": "active"}
+        ]
+    });
+    let snap = TrafficSnapshot::parse(&raw).expect("valid snapshot");
+    assert_eq!(snap.connections.len(), 3);
+    assert_eq!(snap.connections[0].process.as_deref(), Some("chrome.exe"));
+    assert_eq!(snap.connections[1].process, None);
+    assert_eq!(snap.connections[2].process, None);
+    assert_eq!(snap.connections[2].inbound, "tun/udp");
 }

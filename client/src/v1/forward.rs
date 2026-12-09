@@ -351,14 +351,14 @@ fn relay_cancellable(
     }
     result
 }
-fn format_target(t: &Target) -> String {
+pub(super) fn format_target(t: &Target) -> String {
     match &t.host {
         Host::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{}", t.port),
         Host::Ip(IpAddr::V4(ip)) => format!("{ip}:{}", t.port),
         Host::Domain(d) => format!("{d}:{}", t.port),
     }
 }
-fn format_route(r: &Route) -> String {
+pub(super) fn format_route(r: &Route) -> String {
     match r {
         Route::Direct => "direct".into(),
         Route::Reject => "reject".into(),
@@ -431,6 +431,22 @@ impl IngressAuth {
     }
     fn verify_pair(&self, user: &[u8], pass: &[u8]) -> bool {
         Self::ct_eq(&self.username, user) && Self::ct_eq(&self.password, pass)
+    }
+    /// Private loopback TUN ingress auth: accepts `"<user>"` or `"<user>\0<process>"`.
+    /// Never called on the general mixed proxy listener so clients cannot spoof process names.
+    fn verify_tun_pair(
+        &self,
+        user: &[u8],
+        pass: &[u8],
+    ) -> Option<Option<super::diagnostics::ProcessName>> {
+        let (base_user, tag) = match user.iter().position(|b| *b == 0) {
+            Some(pos) => (&user[..pos], Some(&user[pos + 1..])),
+            None => (user, None),
+        };
+        if !self.verify_pair(base_user, pass) {
+            return None;
+        }
+        Some(tag.and_then(super::diagnostics::ProcessName::parse_tun_tag))
     }
     fn verify_basic(&self, bytes: &[u8]) -> bool {
         let Some(pos) = bytes.iter().position(|b| *b == b':') else {
@@ -546,7 +562,7 @@ fn http_connect_cancel<G>(
     };
     let _session = promote()?;
     stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    let traffic = super::diagnostics::TrafficConn::start(dest_label, route_label, "http");
+    let traffic = super::diagnostics::TrafficConn::start(dest_label, route_label, "http", None);
     relay_cancellable(stream, egress, stop, Some(traffic))
 }
 
@@ -573,6 +589,12 @@ impl IngressSource {
         match self {
             Self::Mixed => "socks5",
             Self::Tun => "tun",
+        }
+    }
+    pub(super) fn socks5_udp_label(self) -> &'static str {
+        match self {
+            Self::Mixed => "socks/u",
+            Self::Tun => "tun/udp",
         }
     }
 }
@@ -641,6 +663,7 @@ pub(super) fn handle_with_dns_cancel<G>(
         return Err(invalid());
     }
     stream.write_all(&[5, method])?;
+    let mut tun_process: Option<super::diagnostics::ProcessName> = None;
     if let Some(auth) = auth {
         let [version, n] = read_n(&mut stream)?;
         let mut user = vec![0; n as usize];
@@ -648,7 +671,20 @@ pub(super) fn handle_with_dns_cancel<G>(
         let [n] = read_n(&mut stream)?;
         let mut password = vec![0; n as usize];
         stream.read_exact(&mut password)?;
-        let accepted = version == 1 && auth.verify_pair(&user, &password);
+        let accepted = if version != 1 {
+            false
+        } else {
+            match source {
+                IngressSource::Tun => match auth.verify_tun_pair(&user, &password) {
+                    Some(proc_name) => {
+                        tun_process = proc_name;
+                        true
+                    }
+                    None => false,
+                },
+                IngressSource::Mixed => auth.verify_pair(&user, &password),
+            }
+        };
         stream.write_all(&[1, u8::from(!accepted)])?;
         if !accepted {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -661,7 +697,17 @@ pub(super) fn handle_with_dns_cancel<G>(
     let dest = target(&mut stream, kind)?;
     if command == 3 {
         let _session = promote()?;
-        return super::udp::associate(stream, dest, dial, core, choose, answer, stop);
+        return super::udp::associate(
+            stream,
+            dest,
+            source,
+            tun_process,
+            dial,
+            core,
+            choose,
+            answer,
+            stop,
+        );
     }
     if dest.port == 0 {
         return Err(invalid());
@@ -703,7 +749,12 @@ pub(super) fn handle_with_dns_cancel<G>(
     };
     let _session = promote()?;
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    let traffic = TrafficConn::start(dest_label, route_label, source.socks5_label());
+    let traffic = TrafficConn::start(
+        dest_label,
+        route_label,
+        source.socks5_label(),
+        tun_process.as_ref(),
+    );
     relay_cancellable(stream, egress, stop, Some(traffic))
 }
 
@@ -1736,5 +1787,119 @@ mod tests {
     fn ingress_source_distinguishes_tun_from_mixed_socks5() {
         assert_eq!(IngressSource::Tun.socks5_label(), "tun");
         assert_eq!(IngressSource::Mixed.socks5_label(), "socks5");
+        assert_eq!(IngressSource::Tun.socks5_udp_label(), "tun/udp");
+        assert_eq!(IngressSource::Mixed.socks5_udp_label(), "socks/u");
+    }
+
+    #[test]
+    fn tun_auth_parses_process_tag_while_mixed_rejects_spoofing() {
+        let auth = IngressAuth::parse(b"0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+        let pass = b"0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // TUN ingress accepts plain user or user\0process.
+        assert_eq!(auth.verify_tun_pair(b"marko", pass), Some(None));
+        let proc_name = auth
+            .verify_tun_pair(b"marko\0chrome.exe", pass)
+            .expect("auth ok")
+            .expect("process parsed");
+        assert_eq!(proc_name.as_str(), "chrome.exe");
+
+        // Invalid process tag degrades to None rather than failing valid TUN auth.
+        assert_eq!(auth.verify_tun_pair(b"marko\0bad/path", pass), Some(None));
+
+        // Wrong password or wrong base user must always fail.
+        assert!(auth.verify_tun_pair(b"marko\0chrome.exe", b"wrong").is_none());
+        assert!(auth.verify_tun_pair(b"other\0chrome.exe", pass).is_none());
+
+        // General mixed proxy auth never splits on NUL, preventing spoofing.
+        assert!(!auth.verify_pair(b"marko\0chrome.exe", pass));
+    }
+
+    #[test]
+    fn tun_udp_flow_records_process_and_bytes_in_traffic_snapshot() {
+        let auth = IngressAuth::parse(b"0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+        let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        echo.set_read_timeout(Some(WAIT)).unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+
+        let (pair, _) = fixture(None);
+        let dial = pair
+            .prepare_dial(NonZeroU16::new(1).unwrap())
+            .unwrap();
+        let client_side = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inbound = client_side.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buf = [0u8; 64];
+                let (n, from) = echo.recv_from(&mut buf).unwrap();
+                echo.send_to(&buf[..n], from).unwrap();
+            });
+            scope.spawn(|| {
+                let (stream, _) = client_side.accept().unwrap();
+                let _ = handle_with_dns_cancel(
+                    stream,
+                    IngressSource::Tun,
+                    &dial,
+                    SocketAddr::from(([127, 0, 0, 1], 1)),
+                    Some(&auth),
+                    |dest| Ok((Route::Direct, dest)),
+                    |_| Err(io::ErrorKind::PermissionDenied.into()),
+                    || Ok(()),
+                    &stop,
+                );
+            });
+
+            let mut ctl = TcpStream::connect(inbound).unwrap();
+            ctl.set_read_timeout(Some(WAIT)).unwrap();
+            ctl.write_all(&[5, 1, 2]).unwrap();
+            assert_eq!(read_n::<2>(&mut ctl).unwrap(), [5, 2]);
+            let user = b"marko\0WeChat.exe";
+            let pass = b"0123456789abcdef0123456789abcdef0123456789abcdef";
+            let mut creds = vec![1, user.len() as u8];
+            creds.extend_from_slice(user);
+            creds.push(pass.len() as u8);
+            creds.extend_from_slice(pass);
+            ctl.write_all(&creds).unwrap();
+            assert_eq!(read_n::<2>(&mut ctl).unwrap(), [1, 0]);
+
+            // UDP ASSOCIATE 0.0.0.0:0
+            ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let rep = read_n::<10>(&mut ctl).unwrap();
+            assert_eq!(rep[1], 0);
+            let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+            let relay = SocketAddr::from(([127, 0, 0, 1], relay_port));
+
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(WAIT)).unwrap();
+            let pkt = super::super::udp::packet(
+                &Target {
+                    host: Host::Ip(echo_addr.ip()),
+                    port: echo_addr.port(),
+                },
+                b"hello-udp",
+            )
+            .unwrap();
+            udp.send_to(&pkt, relay).unwrap();
+            let mut recv = [0u8; 256];
+            let (n, _) = udp.recv_from(&mut recv).unwrap();
+            let (_, payload) = super::super::udp::unpack(&recv[..n]).unwrap();
+            assert_eq!(payload, b"hello-udp");
+
+            let live = super::super::diagnostics::traffic_snapshot();
+            let expected_dest = echo_addr.to_string();
+            assert!(
+                live["connections"].as_array().unwrap().iter().any(|c| {
+                    c["dest"] == expected_dest
+                        && c["inbound"] == "tun/udp"
+                        && c["process"] == "WeChat.exe"
+                        && c["up"] == 9
+                        && c["down"] == 9
+                }),
+                "expected tun/udp flow with WeChat.exe in snapshot: {live}"
+            );
+            drop(ctl);
+        });
     }
 }

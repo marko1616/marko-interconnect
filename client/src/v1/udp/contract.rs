@@ -20,4 +20,5 @@ pub(super) struct Entry {
     pub(super) original: Target,
     pub(super) flow: Flow,
     pub(super) used: Instant,
+    pub(super) traffic: super::super::diagnostics::TrafficConn,
 }
