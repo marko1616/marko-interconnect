@@ -108,7 +108,7 @@ enum Message {
     CopyDetails,
     RestartCapture,
     SetCaptureRetries(u8),
-    ViewportChanged(bool, f32, f32),
+    ViewportChanged(ListKind, f32, f32),
     // Async backend results & lifecycle
     TaskFinished {
         kind: String,
@@ -124,19 +124,48 @@ const LOG_ROW: f32 = 26.0;
 /// Dashboard and Traffic share one chart height so the same samples look the same.
 const CHART_HEIGHT: f32 = 120.0;
 const CONNECTION_ROW: f32 = 28.0;
+const PROXY_CARD_HEIGHT: f32 = 72.0;
+const PROXY_ROW_GAP: f32 = 10.0;
+const PROXY_ROW: f32 = PROXY_CARD_HEIGHT + PROXY_ROW_GAP;
+/// Quantize virtualized list windows to fixed chunks so scrolling within a chunk
+/// reuses cached rows without invalidating layout or text shaping every pixel.
+const LIST_CHUNK: usize = 16;
 const RETRY_OPTIONS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const TRAFFIC_LIST: &str = "traffic-virtual-list";
 const LOG_LIST: &str = "log-virtual-list";
+const PROXY_LIST: &str = "proxy-virtual-list";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Logs,
+    Traffic,
+    Proxies,
+}
 
 #[derive(Clone, Copy, Default)]
 struct ListViewport { y: f32, height: f32 }
 impl ListViewport {
     fn range(self, count: usize, row: f32) -> std::ops::Range<usize> {
+        if count == 0 {
+            return 0..0;
+        }
         let height = if self.height > 0.0 { self.height } else { 640.0 };
         let y = self.y.max(0.0).min((count as f32 * row - height).max(0.0));
         let first = (y / row).floor() as usize;
         let end = ((y + height) / row).ceil() as usize;
-        first.saturating_sub(3)..end.saturating_add(3).min(count)
+        let start_chunk = (first / LIST_CHUNK).saturating_sub(1);
+        let end_chunk = (end / LIST_CHUNK) + 2;
+        (start_chunk * LIST_CHUNK).min(count)..(end_chunk * LIST_CHUNK).min(count)
+    }
+}
+
+fn truncate_display(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -241,6 +270,7 @@ struct InterconnApp {
     log_rows: Vec<usize>,
     traffic_rows: Vec<(usize, String)>,
     traffic_viewport: ListViewport,
+    proxy_viewport: ListViewport,
     status_samples: u64,
     list_update_us: u128,
 }
@@ -347,6 +377,7 @@ impl InterconnApp {
             log_rows: Vec::new(),
             traffic_rows: Vec::new(),
             traffic_viewport: ListViewport::default(),
+            proxy_viewport: ListViewport::default(),
             status_samples: 0,
             list_update_us: 0,
         };
@@ -453,6 +484,31 @@ impl InterconnApp {
                 }
             },
         )
+    }
+
+    fn start_recover(&mut self) -> Task<Message> {
+        let slot = Arc::clone(&self.broker);
+        self.busy_label = Some("Running crash & leftover recovery...".into());
+        self.last_action = Some(("recover".into(), json!({}), "recover".into()));
+        if self.service_mode {
+            self.spawn_oneshot("recover", json!({}), "recover")
+        } else {
+            let exe = self.exe.clone();
+            slot.suspend(true);
+            Task::perform(
+                run_blocking(move || {
+                    let result = backend::shutdown_shared_broker(slot.clone())
+                        .and_then(|_| backend::run_oneshot(&exe, "recover", &json!({}), false));
+                    slot.suspend(false);
+                    result
+                }),
+                |res| Message::TaskFinished {
+                    kind: "recover".into(),
+                    action: "recover".into(),
+                    result: res.map_err(|e| e.to_string()).and_then(|r| r),
+                },
+            )
+        }
     }
 
     fn spawn_elevated_probe(&mut self) -> Task<Message> {
@@ -706,25 +762,7 @@ impl InterconnApp {
                         self.busy_label = Some("Stopping Forward and WireGuard...".into());
                         self.spawn_portable_or_service("control", json!({"op": "stop_wg"}), "changed", false)
                     }
-                    ConfirmAction::Recover => {
-                        let slot = Arc::clone(&self.broker);
-                        self.busy_label = Some("Running crash & leftover recovery...".into());
-                        if self.service_mode {
-                            self.spawn_oneshot("recover", json!({}), "recover")
-                        } else {
-                            let exe = self.exe.clone();
-                            slot.suspend(true);
-                            Task::perform(run_blocking(move || {
-                                let result = backend::shutdown_shared_broker(slot.clone())
-                                    .and_then(|_| backend::run_oneshot(&exe, "recover", &json!({}), false));
-                                slot.suspend(false);
-                                result
-                            }), |res| Message::TaskFinished {
-                                kind: "recover".into(), action: "recover".into(),
-                                result: res.map_err(|e| e.to_string()).and_then(|r| r),
-                            })
-                        }
-                    }
+                    ConfirmAction::Recover => self.start_recover(),
                     ConfirmAction::ClearCredentials => {
                         self.busy_label = Some(if self.service_mode {
                             "Removing Windows services and credentials...".into()
@@ -864,12 +902,14 @@ impl InterconnApp {
             }
             Message::SelectProxyGroup(g) => {
                 self.selected_group = g;
-                Task::none()
+                self.proxy_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(PROXY_LIST), scrollable::RelativeOffset::START)
             }
             Message::OpenProxyGroup(g) => {
                 self.selected_group = g;
                 self.page = NavPage::Proxies;
-                Task::none()
+                self.proxy_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(PROXY_LIST), scrollable::RelativeOffset::START)
             }
             Message::SelectProxyMember(group, member) => {
                 if self.busy_label.is_some() {
@@ -885,7 +925,8 @@ impl InterconnApp {
             }
             Message::ProxySearchChanged(s) => {
                 self.proxy_search = s;
-                Task::none()
+                self.proxy_viewport.y = 0.0;
+                scrollable::snap_to(scrollable::Id::new(PROXY_LIST), scrollable::RelativeOffset::START)
             }
             Message::TrafficSearchChanged(s) => {
                 self.traffic_search = s;
@@ -981,8 +1022,11 @@ impl InterconnApp {
                     }
                     let op = payload["op"].as_str().unwrap_or("");
                     let elev = self.needs_elevation_for(&action, op, self.tun_capture);
+                    if action == "recover" {
+                        return self.start_recover();
+                    }
                     self.busy_label = Some(format!("Retrying `{action}`..."));
-                    if matches!(action.as_str(), "preflight" | "connect" | "recover") {
+                    if matches!(action.as_str(), "preflight" | "connect") {
                         self.spawn_oneshot(&action, payload, &kind)
                     } else {
                         self.spawn_portable_or_service(&action, payload, &kind, elev)
@@ -1081,8 +1125,12 @@ impl InterconnApp {
             }
             Message::ToggleDetails => { self.details_open = !self.details_open; Task::none() }
             Message::CopyDetails => iced::clipboard::write(self.details_text().to_owned()),
-            Message::ViewportChanged(logs, y, height) => {
-                let target = if logs { &mut self.log_viewport } else { &mut self.traffic_viewport };
+            Message::ViewportChanged(kind, y, height) => {
+                let target = match kind {
+                    ListKind::Logs => &mut self.log_viewport,
+                    ListKind::Traffic => &mut self.traffic_viewport,
+                    ListKind::Proxies => &mut self.proxy_viewport,
+                };
                 *target = ListViewport { y, height };
                 Task::none()
             }
@@ -2758,15 +2806,21 @@ impl InterconnApp {
                 })
                 .collect();
 
-            let mut grid = Column::new().spacing(10);
-            for chunk in filtered.chunks(2) {
-                let mut r = Row::new().spacing(10);
+            let row_count = filtered.len().div_ceil(2);
+            let range = self.proxy_viewport.range(row_count, PROXY_ROW);
+            let mut grid = Column::new().spacing(PROXY_ROW_GAP).width(Length::Fill);
+            for row_idx in range.clone() {
+                let start = row_idx * 2;
+                let end = (start + 2).min(filtered.len());
+                let chunk = &filtered[start..end];
+                let mut r = Row::new().spacing(10).width(Length::Fill);
                 for &m in chunk {
                     let is_selected = *m == group.selected;
                     let (title, sub) = nodes.leaf_title(m);
                     let mut card_inner = column![row![
-                        text(title)
+                        text(truncate_display(&title, 34))
                             .size(13)
+                            .wrapping(iced::widget::text::Wrapping::None)
                             .font(font_ui(if is_selected {
                                 Weight::Semibold
                             } else {
@@ -2775,15 +2829,22 @@ impl InterconnApp {
                             .width(Length::Fill),
                         text(if is_selected { "Active" } else { "" })
                             .size(11)
+                            .wrapping(iced::widget::text::Wrapping::None)
                             .color(p.primary),
                     ]
                     .align_y(Alignment::Center)]
                     .spacing(4);
                     if let Some(s) = sub {
-                        card_inner = card_inner.push(text(s).size(11).color(p.text_muted));
+                        card_inner = card_inner.push(
+                            text(truncate_display(&s, 42))
+                                .size(11)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .color(p.text_muted),
+                        );
                     }
                     let btn = button(card_inner)
                         .width(Length::Fill)
+                        .height(Length::Fixed(PROXY_CARD_HEIGHT))
                         .padding(14)
                         .style(theme::node_card_btn(p, is_selected))
                         .on_press(Message::SelectProxyMember(
@@ -2798,7 +2859,23 @@ impl InterconnApp {
                 grid = grid.push(r);
             }
 
-            body = body.push(scrollable(grid).height(Length::Fill));
+            let content = virtual_list(
+                range.start as f32 * PROXY_ROW,
+                grid.into(),
+                (row_count - range.end) as f32 * PROXY_ROW,
+            );
+            body = body.push(
+                scrollable(content)
+                    .height(Length::Fill)
+                    .id(scrollable::Id::new(PROXY_LIST))
+                    .on_scroll(|v| {
+                        Message::ViewportChanged(
+                            ListKind::Proxies,
+                            v.absolute_offset().y,
+                            v.bounds().height,
+                        )
+                    }),
+            );
         }
 
         body.height(Length::Fill).into()
@@ -2906,50 +2983,12 @@ impl InterconnApp {
         );
 
         let filtered = &self.traffic_rows;
-        let mut rows = Column::new();
         let range = self.traffic_viewport.range(filtered.len(), CONNECTION_ROW);
-        rows = rows.push(Space::with_height(range.start as f32 * CONNECTION_ROW));
-        for (index, route_label) in &filtered[range.clone()] {
-            let c = &self.traffic.connections[*index];
-            let st_color = match c.state.as_str() {
-                "active" => p.success,
-                "error" => p.danger,
-                _ => p.text_muted,
-            };
-            rows = rows.push(container(
-                row![
-                    text(&c.state).size(11).color(st_color).width(Length::Fixed(58.0)),
-                    text(&c.dest)
-                        .size(12)
-                        .font(self.mono_font.font())
-                        .width(Length::FillPortion(4)),
-                    text(route_label.clone())
-                        .size(12)
-                        .color(p.primary)
-                        .width(Length::FillPortion(3)),
-                    text(&c.inbound)
-                        .size(11)
-                        .color(p.text_secondary)
-                        .width(Length::Fixed(52.0)),
-                    text(format!("{} / {}", format_bytes(c.down), format_bytes(c.up)))
-                        .size(11)
-                        .font(self.mono_font.font())
-                        .width(Length::Fixed(128.0)),
-                    text(format_duration_ms(c.elapsed_ms))
-                        .size(11)
-                        .font(self.mono_font.font())
-                        .color(p.text_secondary)
-                        .width(Length::Fixed(58.0)),
-                ]
-                .padding(Padding::from([5, 8]))
-                .align_y(Alignment::Center)
-                ).height(Length::Fixed(CONNECTION_ROW)).width(Length::Fill).clip(true),
-            );
-        }
-
-        rows = rows.push(Space::with_height((filtered.len() - range.end) as f32 * CONNECTION_ROW));
+        let mono = self.mono_font;
+        let dark = self.dark_mode;
+        let mut chunks_col = Column::new().width(Length::Fill);
         if filtered.is_empty() {
-            rows = rows.push(
+            chunks_col = chunks_col.push(
                 container(
                     text("No connections recorded yet. Traffic through HTTP/SOCKS5 or TUN appears here live.")
                         .size(12)
@@ -2957,11 +2996,90 @@ impl InterconnApp {
                 )
                 .padding(16),
             );
+        } else {
+            for chunk_start in (range.start..range.end).step_by(LIST_CHUNK) {
+                let chunk_end = (chunk_start + LIST_CHUNK).min(range.end);
+                let items: Vec<_> = filtered[chunk_start..chunk_end]
+                    .iter()
+                    .map(|(index, route_label)| (&self.traffic.connections[*index], route_label.as_str()))
+                    .collect();
+                let chunk_view = lazy(
+                    (chunk_start, items, mono.key(), dark),
+                    move |(_, entries, _, _)| -> Element<'static, Message> {
+                        let font = mono.font();
+                        let mut col = Column::new().width(Length::Fill);
+                        for (c, route_label) in entries {
+                            let st_color = match c.state.as_str() {
+                                "active" => p.success,
+                                "error" => p.danger,
+                                _ => p.text_muted,
+                            };
+                            let in_color = if c.inbound == "tun" {
+                                p.info_log
+                            } else {
+                                p.text_secondary
+                            };
+                            col = col.push(
+                                container(
+                                    row![
+                                        text(c.state.clone())
+                                            .size(11)
+                                            .wrapping(iced::widget::text::Wrapping::None)
+                                            .color(st_color)
+                                            .width(Length::Fixed(58.0)),
+                                        text(truncate_display(&c.dest, 44))
+                                            .size(12)
+                                            .wrapping(iced::widget::text::Wrapping::None)
+                                            .font(font)
+                                            .width(Length::FillPortion(4)),
+                                        text(truncate_display(route_label, 28))
+                                            .size(12)
+                                            .wrapping(iced::widget::text::Wrapping::None)
+                                            .color(p.primary)
+                                            .width(Length::FillPortion(3)),
+                                        text(c.inbound.clone())
+                                            .size(11)
+                                            .wrapping(iced::widget::text::Wrapping::None)
+                                            .color(in_color)
+                                            .width(Length::Fixed(52.0)),
+                                        text(format!(
+                                            "{} / {}",
+                                            format_bytes(c.down),
+                                            format_bytes(c.up)
+                                        ))
+                                        .size(11)
+                                        .wrapping(iced::widget::text::Wrapping::None)
+                                        .font(font)
+                                        .width(Length::Fixed(128.0)),
+                                        text(format_duration_ms(c.elapsed_ms))
+                                            .size(11)
+                                            .wrapping(iced::widget::text::Wrapping::None)
+                                            .font(font)
+                                            .color(p.text_secondary)
+                                            .width(Length::Fixed(58.0)),
+                                    ]
+                                    .padding(Padding::from([5, 8]))
+                                    .align_y(Alignment::Center),
+                                )
+                                .height(Length::Fixed(CONNECTION_ROW))
+                                .width(Length::Fill),
+                            );
+                        }
+                        col.into()
+                    },
+                );
+                chunks_col = chunks_col.push(chunk_view);
+            }
         }
+        let rows = virtual_list(
+            range.start as f32 * CONNECTION_ROW,
+            chunks_col.into(),
+            (filtered.len() - range.end) as f32 * CONNECTION_ROW,
+        );
 
         let table_card = container(table.push(scrollable(rows).height(Length::Fill)
             .id(scrollable::Id::new(TRAFFIC_LIST))
-            .on_scroll(|v| Message::ViewportChanged(false, v.absolute_offset().y, v.bounds().height))))
+            .on_scroll(|v| Message::ViewportChanged(ListKind::Traffic, v.absolute_offset().y, v.bounds().height))))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(10)
@@ -3023,50 +3141,87 @@ impl InterconnApp {
 
         let filtered = &self.log_rows;
         let range = self.log_viewport.range(filtered.len(), LOG_ROW);
-        let visible: Vec<_> = filtered[range.clone()].iter().map(|&index| &self.logs[index]).collect();
         let mono = self.mono_font;
-        let lines = lazy(
-            (visible, mono.key(), self.dark_mode),
-            move |(entries, _, _)| -> Element<'static, Message> {
-                let mut column = Column::new();
-                if entries.is_empty() {
-                    return column.push(container(
-                        text("No log entries match the current level and search filter. (Click any log line to copy it.)")
-                            .size(12).color(p.text_muted),
-                    ).padding(16)).into();
-                }
-                for entry in entries {
-                    let lvl_color = match entry.level {
-                        LogLevel::Error => p.danger,
-                        LogLevel::Warn => p.warning,
-                        LogLevel::Info => p.info_log,
-                        LogLevel::Debug => p.primary,
-                        LogLevel::Trace | LogLevel::Off => p.text_muted,
-                    };
-                    let font = mono.font();
-                    let row_view = row![
-                        text(entry.time_hms.clone()).size(11.5).font(font).color(p.text_muted),
-                        text(entry.level_text.clone()).size(11.5).font(font).color(lvl_color),
-                        text(entry.component_text.clone()).size(11.5).font(font).color(p.text_secondary),
-                        text(entry.body_text.clone()).size(12).font(font).color(p.text_primary).width(Length::Fill),
-                    ].spacing(8).align_y(Alignment::Start);
-                    column = column.push(button(row_view).width(Length::Fill)
-                        .padding(Padding::from([3, 8])).style(theme::log_row_btn(p)).clip(true)
-                        .height(Length::Fixed(LOG_ROW))
-                        .on_press(Message::CopySingleLog(entry.formatted_line())));
-                }
-                column.into()
-            },
-        );
+        let dark = self.dark_mode;
+        let mut chunks_col = Column::new().width(Length::Fill);
+        if filtered.is_empty() {
+            chunks_col = chunks_col.push(
+                container(
+                    text("No log entries match the current level and search filter. (Click any log line to copy it.)")
+                        .size(12)
+                        .color(p.text_muted),
+                )
+                .padding(16),
+            );
+        } else {
+            for chunk_start in (range.start..range.end).step_by(LIST_CHUNK) {
+                let chunk_end = (chunk_start + LIST_CHUNK).min(range.end);
+                let visible: Vec<_> = filtered[chunk_start..chunk_end]
+                    .iter()
+                    .map(|&index| &self.logs[index])
+                    .collect();
+                let chunk_view = lazy(
+                    (chunk_start, visible, mono.key(), dark),
+                    move |(_, entries, _, _)| -> Element<'static, Message> {
+                        let font = mono.font();
+                        let mut column = Column::new().width(Length::Fill);
+                        for entry in entries {
+                            let lvl_color = match entry.level {
+                                LogLevel::Error => p.danger,
+                                LogLevel::Warn => p.warning,
+                                LogLevel::Info => p.info_log,
+                                LogLevel::Debug => p.primary,
+                                LogLevel::Trace | LogLevel::Off => p.text_muted,
+                            };
+                            let row_view = row![
+                                text(entry.time_hms.clone())
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .color(p.text_muted),
+                                text(entry.level_text.clone())
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .color(lvl_color),
+                                text(entry.component_text.clone())
+                                    .size(11.5)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .color(p.text_secondary),
+                                text(truncate_display(&entry.body_text, 160))
+                                    .size(12)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .font(font)
+                                    .color(p.text_primary)
+                                    .width(Length::Fill),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Start);
+                            column = column.push(
+                                button(row_view)
+                                    .width(Length::Fill)
+                                    .padding(Padding::from([3, 8]))
+                                    .style(theme::log_row_btn(p))
+                                    .height(Length::Fixed(LOG_ROW))
+                                    .on_press(Message::CopySingleLog(entry.formatted_line())),
+                            );
+                        }
+                        column.into()
+                    },
+                );
+                chunks_col = chunks_col.push(chunk_view);
+            }
+        }
 
         let content = virtual_list(
             range.start as f32 * LOG_ROW,
-            lines.into(),
+            chunks_col.into(),
             (filtered.len() - range.end) as f32 * LOG_ROW,
         );
         let log_card = container(scrollable(content).height(Length::Fill)
             .id(scrollable::Id::new(LOG_LIST))
-            .on_scroll(|v| Message::ViewportChanged(true, v.absolute_offset().y, v.bounds().height)))
+            .on_scroll(|v| Message::ViewportChanged(ListKind::Logs, v.absolute_offset().y, v.bounds().height)))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(10)
@@ -3377,7 +3532,11 @@ fn virtual_list<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
 #[test]
 fn viewport_bounds_materialized_rows_and_handles_filtered_tail() {
     let viewport = ListViewport { y: 2600.0, height: 520.0 };
-    assert_eq!(viewport.range(500, 26.0), 97..123);
+    // Row 100..120 falls in chunks 6..7 -> materialized chunks 5..9 (80..144).
+    assert_eq!(viewport.range(500, 26.0), 80..144);
+    // Small scrolls inside the same chunk keep the exact same materialized window.
+    let nudged = ListViewport { y: 2652.0, height: 520.0 };
+    assert_eq!(nudged.range(500, 26.0), 80..144);
     assert_eq!(viewport.range(5, 26.0), 0..5);
     assert_eq!(viewport.range(0, 26.0), 0..0);
     assert_eq!(summarize("exit_code=2\nlong trace"), "exit_code=2");
@@ -3455,4 +3614,68 @@ fn lazy_log_rows_receive_list_width() {
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget().layout(&mut tree, &(), &Limits::new(Size::ZERO, Size::new(800.0, 600.0)));
     assert_eq!(node.children()[1].size().width, 800.0);
+}
+
+#[cfg(test)]
+#[test]
+fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
+    use iced::advanced::layout::{Layout, Limits};
+    use iced::advanced::renderer::Style;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{mouse, Renderer as _};
+    use iced::Rectangle;
+
+    let dir = std::env::temp_dir().join("interconn-list-layer-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
+    app.installed = true;
+    app.forward_running = true;
+    app.log_level = LogLevel::Trace;
+    for i in 0..500u64 {
+        app.logs.push_back(LogEntry::new(
+            1_700_000_000_000 + i * 1000,
+            LogLevel::Info,
+            "forward".into(),
+            "conn.open".into(),
+            format!("flow={i} dest=192.168.1.{}:443 route=香港-家宽-002", i % 255),
+        ));
+    }
+    app.refresh_log_rows();
+    for i in 0..200u64 {
+        app.traffic.connections.push(model::ConnItem {
+            id: i,
+            dest: format!("[fd00:198:18::{}]:443", i % 250),
+            route: "香港-家宽-002".into(),
+            inbound: if i % 2 == 0 { "tun".into() } else { "socks5".into() },
+            state: if i % 3 == 0 { "active".into() } else { "closed".into() },
+            up: i * 1024,
+            down: i * 4096,
+            elapsed_ms: i * 310,
+        });
+    }
+    app.refresh_traffic_rows();
+
+    let size = Size::new(1020.0, 680.0);
+    let full = Rectangle::with_size(size);
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into());
+    for (label, page) in [("Logs(500)", NavPage::Logs), ("Traffic(200)", NavPage::Traffic)] {
+        app.page = page;
+        let t0 = Instant::now();
+        let el = app.view();
+        let mut tree = Tree::new(el.as_widget());
+        let node = el.as_widget().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        renderer.clear();
+        el.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &app.theme(),
+            &Style { text_color: Color::BLACK },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &full,
+        );
+        let layers = renderer.layers().len();
+        eprintln!("{label}: layers={layers} layout+record={:.2}ms", t0.elapsed().as_secs_f64() * 1e3);
+        assert!(layers <= 4, "{label} created {layers} layers (per-row .clip(true) regression)");
+    }
 }

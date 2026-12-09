@@ -9,6 +9,7 @@ use crate::Primitive;
 #[derive(Debug)]
 pub struct Engine {
     text_pipeline: text::Pipeline,
+    last_clip_mask: Option<(usize, usize, usize, usize, usize, usize, usize)>,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -20,11 +21,55 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             text_pipeline: text::Pipeline::new(),
+            last_clip_mask: None,
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
             vector_pipeline: crate::vector::Pipeline::new(),
         }
+    }
+
+    /// Updates `clip_mask` to an axis-aligned rectangle while clearing only
+    /// the previously filled region instead of memsetting the entire window
+    /// buffer on every layer transition.
+    pub fn adjust_clip_mask(
+        &mut self,
+        clip_mask: &mut tiny_skia::Mask,
+        bounds: Rectangle,
+    ) {
+        let mw = clip_mask.width() as usize;
+        let mh = clip_mask.height() as usize;
+        let x0 = (bounds.x.round() as isize).clamp(0, mw as isize) as usize;
+        let y0 = (bounds.y.round() as isize).clamp(0, mh as isize) as usize;
+        let x1 = ((bounds.x + bounds.width).round() as isize)
+            .clamp(x0 as isize, mw as isize) as usize;
+        let y1 = ((bounds.y + bounds.height).round() as isize)
+            .clamp(y0 as isize, mh as isize) as usize;
+
+        let data = clip_mask.data_mut();
+        let ptr = data.as_ptr() as usize;
+
+        match self.last_clip_mask {
+            Some((p, pw, ph, px0, py0, px1, py1))
+                if p == ptr && pw == mw && ph == mh =>
+            {
+                if (px0, py0, px1, py1) == (x0, y0, x1, y1) {
+                    return;
+                }
+                for y in py0..py1 {
+                    data[y * mw + px0..y * mw + px1].fill(0);
+                }
+            }
+            _ => {
+                data.fill(0);
+            }
+        }
+
+        for y in y0..y1 {
+            data[y * mw + x0..y * mw + x1].fill(255);
+        }
+
+        self.last_clip_mask = Some((ptr, mw, mh, x0, y0, x1, y1));
     }
 
     pub fn draw_quad(

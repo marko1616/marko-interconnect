@@ -65,10 +65,17 @@ pub const fn font_ui(weight: Weight) -> Font {
     }
 }
 
-/// Always uses `Shaping::Advanced` so CJK (Microsoft YaHei UI / Noto Sans CJK / PingFang)
-/// and Emoji (Segoe UI Emoji) fall back cleanly without tofu boxes.
+/// Uses `Shaping::Basic` for pure ASCII (fast path for timestamps, IPs, byte counters)
+/// and `Shaping::Advanced` when non-ASCII characters are present so CJK and Emoji
+/// fall back cleanly without tofu boxes.
 pub fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(content).shaping(text::Shaping::Advanced)
+    let fragment = content.into_fragment();
+    let shaping = if fragment.is_ascii() {
+        text::Shaping::Basic
+    } else {
+        text::Shaping::Advanced
+    };
+    text(fragment).shaping(shaping)
 }
 
 #[derive(Debug, Clone, Copy)]

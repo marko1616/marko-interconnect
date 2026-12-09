@@ -205,7 +205,7 @@ impl SelectorNodes {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Hash)]
 pub struct ConnItem {
     pub id: u64,
     pub dest: String,

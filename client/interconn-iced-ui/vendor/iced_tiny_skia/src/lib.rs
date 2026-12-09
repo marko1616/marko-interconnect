@@ -141,7 +141,7 @@ impl Renderer {
                     continue;
                 };
 
-                engine::adjust_clip_mask(clip_mask, clip_bounds);
+                self.engine.adjust_clip_mask(clip_mask, clip_bounds);
 
                 for (quad, background) in &layer.quads {
                     self.engine.draw_quad(
@@ -172,7 +172,7 @@ impl Renderer {
                         bounds
                     };
 
-                    engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                    self.engine.adjust_clip_mask(clip_mask, new_clip_bounds);
 
                     for primitive in group.as_slice() {
                         self.engine.draw_primitive(
@@ -184,7 +184,7 @@ impl Renderer {
                         );
                     }
 
-                    engine::adjust_clip_mask(clip_mask, clip_bounds);
+                    self.engine.adjust_clip_mask(clip_mask, clip_bounds);
                 }
 
                 for image in &layer.images {
@@ -216,7 +216,7 @@ impl Renderer {
                     };
 
                     if new_clip_bounds != clip_bounds {
-                        engine::adjust_clip_mask(clip_mask, new_clip_bounds);
+                        self.engine.adjust_clip_mask(clip_mask, new_clip_bounds);
                     }
 
                     for text in group.as_slice() {
@@ -230,7 +230,7 @@ impl Renderer {
                     }
 
                     if new_clip_bounds != clip_bounds {
-                        engine::adjust_clip_mask(clip_mask, clip_bounds);
+                        self.engine.adjust_clip_mask(clip_mask, clip_bounds);
                     }
                 }
             }
