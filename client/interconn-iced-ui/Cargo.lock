@@ -1233,9 +1233,11 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "iced",
+ "iced_tiny_skia",
  "marko-windows-selector-pipe",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tokio",
 ]
 

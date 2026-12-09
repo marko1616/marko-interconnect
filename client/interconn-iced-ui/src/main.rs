@@ -121,6 +121,8 @@ enum Message {
 }
 
 const LOG_ROW: f32 = 26.0;
+/// Dashboard and Traffic share one chart height so the same samples look the same.
+const CHART_HEIGHT: f32 = 120.0;
 const CONNECTION_ROW: f32 = 28.0;
 const RETRY_OPTIONS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const TRAFFIC_LIST: &str = "traffic-virtual-list";
@@ -1749,6 +1751,21 @@ impl InterconnApp {
         if self.down_history.is_empty() || !self.forward_running { "—".into() } else { format_rate(rate) }
     }
 
+    /// One legend for both pages: solid = download, dashed = upload, with live values
+    /// so an overlapping curve never hides the number.
+    fn throughput_legend(&self, p: Palette) -> Element<'_, Message> {
+        row![
+            container(Space::new(14, 3)).style(theme::status_dot(p.primary)),
+            text(format!("Down {}", self.displayed_rate(self.current_down_rate))).size(11).color(p.text_secondary),
+            Space::with_width(8),
+            text("- -").size(11).font(font_ui(Weight::Bold)).color(p.success),
+            text(format!("Up {}", self.displayed_rate(self.current_up_rate))).size(11).color(p.text_secondary),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
     fn throughput_plot(&self, p: Palette, height: f32) -> Element<'_, Message> {
         let running = self.forward_running;
         let plot = canvas(ThroughputChart {
@@ -2579,11 +2596,7 @@ impl InterconnApp {
                     text("Live Throughput").size(13).font(font_ui(Weight::Semibold)),
                     horizontal_space(),
                     row![
-                        container(Space::new(7, 7)).style(theme::status_dot(p.primary)),
-                        text("Down").size(11).color(p.text_secondary),
-                        Space::with_width(8),
-                        container(Space::new(7, 7)).style(theme::status_dot(p.success)),
-                        text("Up").size(11).color(p.text_secondary),
+                        self.throughput_legend(p),
                         Space::with_width(10),
                         button(text("View Connections ->").size(12))
                             .padding(Padding::from([4, 10]))
@@ -2594,7 +2607,7 @@ impl InterconnApp {
                     .align_y(Alignment::Center),
                 ]
                 .align_y(Alignment::Center),
-                self.throughput_plot(p, 88.0),
+                self.throughput_plot(p, CHART_HEIGHT),
             ]
             .spacing(6),
         )
@@ -2847,18 +2860,10 @@ impl InterconnApp {
                 row![
                     text("Throughput (60s window)").size(13).font(font_ui(Weight::Semibold)),
                     horizontal_space(),
-                    row![
-                        container(Space::new(8, 8)).style(theme::status_dot(p.primary)),
-                        text("Download").size(11).color(p.text_secondary),
-                        Space::with_width(8),
-                        container(Space::new(8, 8)).style(theme::status_dot(p.success)),
-                        text("Upload").size(11).color(p.text_secondary),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
+                    self.throughput_legend(p),
                 ]
                 .align_y(Alignment::Center),
-                self.throughput_plot(p, 148.0),
+                self.throughput_plot(p, CHART_HEIGHT),
             ]
             .spacing(8),
         )
@@ -3054,11 +3059,11 @@ impl InterconnApp {
             },
         );
 
-        let content = column![
-            Space::with_height(range.start as f32 * LOG_ROW),
-            lines,
-            Space::with_height((filtered.len() - range.end) as f32 * LOG_ROW),
-        ];
+        let content = virtual_list(
+            range.start as f32 * LOG_ROW,
+            lines.into(),
+            (filtered.len() - range.end) as f32 * LOG_ROW,
+        );
         let log_card = container(scrollable(content).height(Length::Fill)
             .id(scrollable::Id::new(LOG_LIST))
             .on_scroll(|v| Message::ViewportChanged(true, v.absolute_offset().y, v.bounds().height)))
@@ -3354,6 +3359,20 @@ fn summarize(body: &str) -> String {
     text
 }
 
+/// Spacer-padded virtual list. `Lazy` reports a `Shrink` width hint, so the
+/// column must claim the full width itself or `Fill` rows inside collapse to 0.
+fn virtual_list<'a, M: 'a, T: 'a, R: iced::advanced::Renderer + 'a>(
+    above: f32,
+    body: Element<'a, M, T, R>,
+    below: f32,
+) -> iced::widget::Column<'a, M, T, R> {
+    iced::widget::Column::new()
+        .width(Length::Fill)
+        .push(Space::with_height(above))
+        .push(body)
+        .push(Space::with_height(below))
+}
+
 #[cfg(test)]
 #[test]
 fn viewport_bounds_materialized_rows_and_handles_filtered_tail() {
@@ -3416,4 +3435,24 @@ fn main() -> iced::Result {
         .font(theme::FONT_JETBRAINS_MONO)
         .default_font(font_ui(Weight::Normal))
         .run_with(move || InterconnApp::boot(exe))
+}
+
+#[cfg(test)]
+#[test]
+fn lazy_log_rows_receive_list_width() {
+    use iced::advanced::layout::Limits;
+    use iced::advanced::widget::Tree;
+    type E = Element<'static, (), Theme, ()>;
+    let row = || -> E { button(Space::with_height(1.0)).width(Length::Fill).into() };
+    for body in [lazy(1u8, move |_| row()).into(), lazy(2u8, |_| -> E { container(Space::with_height(12.0)).width(Length::Fill).into() }).into()] {
+        let element: E = virtual_list::<(), Theme, ()>(0.0, body, 0.0).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget().layout(&mut tree, &(), &Limits::new(Size::ZERO, Size::new(800.0, 600.0)));
+        assert_eq!(node.size().width, 800.0);
+        assert!(node.children()[1].size().width > 0.0, "lazy body collapsed to width 0");
+    }
+    let element: E = virtual_list::<(), Theme, ()>(0.0, lazy(1u8, move |_| row()).into(), 0.0).into();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget().layout(&mut tree, &(), &Limits::new(Size::ZERO, Size::new(800.0, 600.0)));
+    assert_eq!(node.children()[1].size().width, 800.0);
 }
