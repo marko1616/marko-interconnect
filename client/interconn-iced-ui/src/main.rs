@@ -3657,7 +3657,7 @@ fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
 
     let size = Size::new(1020.0, 680.0);
     let full = Rectangle::with_size(size);
-    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into());
+    let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
     for (label, page) in [("Logs(500)", NavPage::Logs), ("Traffic(200)", NavPage::Traffic)] {
         app.page = page;
         let t0 = Instant::now();
@@ -3674,7 +3674,8 @@ fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
             mouse::Cursor::Unavailable,
             &full,
         );
-        let layers = renderer.layers().len();
+        let iced::Renderer::Secondary(skia) = &mut renderer else { unreachable!() };
+        let layers = skia.layers().len();
         eprintln!("{label}: layers={layers} layout+record={:.2}ms", t0.elapsed().as_secs_f64() * 1e3);
         assert!(layers <= 4, "{label} created {layers} layers (per-row .clip(true) regression)");
     }

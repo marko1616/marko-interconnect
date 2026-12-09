@@ -3,7 +3,7 @@ use crate::theme::{font_ui, Palette};
 use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Point, Rectangle, Size, Theme};
 use std::time::Instant;
 
 /// Clean human-friendly Y-axis ceilings (bytes/sec):
@@ -72,17 +72,20 @@ pub struct ThroughputChart {
     pub palette: Palette,
 }
 
-impl<Message> canvas::Program<Message> for ThroughputChart {
+impl<Message, R> canvas::Program<Message, Theme, R> for ThroughputChart
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
     type State = ();
 
     fn draw(
         &self,
         _state: &Self::State,
-        renderer: &Renderer,
+        renderer: &R,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
+    ) -> Vec<Geometry<R>> {
         let mut frame = Frame::new(renderer, bounds.size());
         let pad_left = 4.0_f32;
         let pad_right = 72.0_f32;
@@ -152,7 +155,7 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
                 }
             }
         };
-        let fill_series = |frame: &mut Frame, points: &[Point], color: Color, alpha: f32| {
+        let fill_series = |frame: &mut Frame<R>, points: &[Point], color: Color, alpha: f32| {
             if points.len() < 2 {
                 return;
             }
@@ -164,7 +167,7 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
             });
             frame.fill(&area, Color { a: alpha, ..color });
         };
-        let stroke_series = |frame: &mut Frame, points: &[Point], color: Color, dashed: bool| {
+        let stroke_series = |frame: &mut Frame<R>, points: &[Point], color: Color, dashed: bool| {
             if points.len() >= 2 {
                 let line = Path::new(|b| {
                     curve(b, points);
@@ -257,7 +260,7 @@ mod render_probe {
         let w = 600u32;
         let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into());
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(w as f32, height as f32));
-        for g in <ThroughputChart as Program<()>>::draw(&chart, &(), &renderer, &Theme::Light, bounds, mouse::Cursor::Unavailable) {
+        for g in <ThroughputChart as Program<(), Theme, iced_tiny_skia::Renderer>>::draw(&chart, &(), &renderer, &Theme::Light, bounds, mouse::Cursor::Unavailable) {
             renderer.draw_geometry(g);
         }
         let mut pixmap = tiny_skia::Pixmap::new(w, height).unwrap();
@@ -331,7 +334,7 @@ mod render_probe {
             renderer.clear();
             renderer.with_layer(layer_clip, |renderer| {
                 renderer.with_translation(iced::Vector::new(canvas_bounds.x, canvas_bounds.y), |renderer| {
-                    for g in <ThroughputChart as Program<()>>::draw(
+                    for g in <ThroughputChart as Program<(), Theme, iced_tiny_skia::Renderer>>::draw(
                         &chart,
                         &(),
                         renderer,
