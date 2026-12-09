@@ -53,3 +53,68 @@ mod tests {
         );
     }
 }
+
+/// Keep the pipe alive when all optional status sections peak together.
+/// The receiver detects a missing mirror prefix via sequence numbers.
+#[cfg(any(windows, test))]
+pub(super) fn portable_reply(mut reply: Value, is_status: bool) -> Vec<u8> {
+    const MAX: usize = 65_536;
+    loop {
+        if let Ok(bytes) = serde_json::to_vec(&reply) {
+            if bytes.len() <= MAX {
+                return bytes;
+            }
+        }
+        if !is_status {
+            break;
+        }
+        let status = &mut reply["value"];
+        if let Some(events) = status.get_mut("log_events").and_then(Value::as_array_mut) {
+            if events.len() > 1 {
+                // Trim an older prefix in batches rather than repeatedly encoding
+                // every record, while retaining a sequence for gap reporting.
+                let remove = (events.len() / 2).max(1);
+                events.drain(..remove);
+                continue;
+            }
+        }
+        if let Some(items) = status
+            .get_mut("traffic")
+            .and_then(|v| v.get_mut("connections"))
+            .and_then(Value::as_array_mut)
+        {
+            if !items.is_empty() {
+                items.truncate(items.len() / 2);
+                continue;
+            }
+        }
+        if let Some(obj) = status.as_object_mut() {
+            let mut removed = false;
+            for key in ["capture_diagnostic", "forward_error", "path_probe"] {
+                removed |= obj.remove(key).is_some();
+            }
+            if removed {
+                obj.insert("diagnostic_truncated".into(), Value::Bool(true));
+                continue;
+            }
+        }
+        break;
+    }
+    br#"{"ok":false,"error":"Portable response exceeded the size limit; see data/logs for diagnostics."}"#.to_vec()
+}
+
+#[test]
+fn oversized_status_preserves_runtime_and_mirror_sequence() {
+    let events = (1..=64)
+        .map(|seq| serde_json::json!({"seq":seq,"message":"\t".repeat(512)}))
+        .collect::<Vec<_>>();
+    let reply = serde_json::json!({"ok":true,"value":{"forward":"Running","log_events":events,
+        "forward_error":"\t".repeat(16_000), "traffic":{"connections":[{}]}}});
+    let raw = portable_reply(reply, true);
+    assert!(raw.len() <= 65_536);
+    let v = object(&raw, "portable IPC").unwrap();
+    assert_eq!(v["value"]["forward"], "Running");
+    let events = v["value"]["log_events"].as_array().unwrap();
+    assert!(events[0]["seq"].as_u64().unwrap() > 1);
+    assert_eq!(events.last().unwrap()["seq"], 64);
+}

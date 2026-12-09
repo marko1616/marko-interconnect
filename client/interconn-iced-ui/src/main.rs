@@ -1579,7 +1579,7 @@ impl InterconnApp {
         if self.capture_phase == "stopped" && previous_capture_phase != "stopped" && !self.capture_detail.is_empty()
             && self.banner.as_ref().is_none_or(|(_, t, _)| t == "TUN Capture Stopped")
         {
-            let detail = v["capture_diagnostic"].as_str().unwrap_or("");
+            let detail = v["capture_diagnostic"].as_str().unwrap_or("See data/logs/proc for capture stderr.");
             self.banner = Some((BannerKind::Warning, "TUN Capture Stopped".into(),
                 format!("{}\n{detail}", self.capture_detail)));
 

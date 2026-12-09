@@ -890,7 +890,7 @@ impl Broker {
                     "path_probe": crate::v1::diagnostics::path_snapshot(),
                     "forward_reason": self.forward.as_ref()
                         .and_then(|worker| worker.failure.lock().ok()?.clone()),
-                    "capture_diagnostic": if tun_enabled && !tun_running { diagnostics::capture_snapshot() } else { String::new() },
+                    "capture_diagnostic": if f_running && tun_enabled && !tun_running { diagnostics::capture_snapshot() } else { String::new() },
                     "forward_error": if self.forward.as_ref().is_some_and(|x| !x.running()) {
                         crate::v1::diagnostics::snapshot()
                     } else {
@@ -1174,11 +1174,10 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
             if is_status {
                 diagnostics::event("INFO", "broker", "status.query", format!("elapsed_ms={} ok={}", started.elapsed().as_millis(), result.is_ok()));
             }
-            serde_json::to_vec(&match result {
+            super::super::json_boundary::portable_reply(match result {
                 Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
                 Err(e) => json!({"ok":false,"error":e,"storage":storage}),
-            })
-            .unwrap_or_default()
+            }, is_status)
         })
         .map_err(|e| Stage::PipePoll.format_error(e))?;
         thread::sleep(Duration::from_millis(20));

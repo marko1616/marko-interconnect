@@ -245,3 +245,44 @@ func TestManagedDNSPacketUsesLoopbackResolver(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestManagedDNSReleasesAfterOneReply(t *testing.T) {
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	_ = upstream.SetDeadline(time.Now().Add(2 * time.Second))
+	go func() {
+		var buf [64]byte
+		n, peer, err := upstream.ReadFromUDP(buf[:])
+		if err == nil {
+			_, _ = upstream.WriteToUDP(buf[:n], peer)
+		}
+	}()
+
+	lifetime, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxy, client := net.Pipe()
+	defer proxy.Close()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	done := make(chan struct{})
+	go func() {
+		relayManagedDNS(lifetime, proxy, upstream.LocalAddr().(*net.UDPAddr).AddrPort())
+		close(done)
+	}()
+	if _, err := client.Write([]byte("synthetic query")); err != nil {
+		t.Fatal(err)
+	}
+	var reply [64]byte
+	n, err := client.Read(reply[:])
+	if err != nil || string(reply[:n]) != "synthetic query" {
+		t.Fatalf("reply = %q, err = %v", reply[:n], err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("DNS relay held its slot after sending the response")
+	}
+}
