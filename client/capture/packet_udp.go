@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
@@ -20,7 +21,9 @@ import (
 )
 
 func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, auth *proxy.Auth, excluded []netip.Prefix) {
-	slots := make(chan struct{}, 64)
+	udpSlots := make(chan struct{}, 64)
+	dnsSlots := make(chan struct{}, 64)
+	var udpDropped, dnsDropped atomic.Uint64
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		dest, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
 		if !ok {
@@ -32,9 +35,19 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 				return true
 			}
 		}
+		managedDNS := id.LocalPort == 53 && (dest == netip.MustParseAddr("172.31.255.2") || dest == netip.MustParseAddr("fd7a:6d61:726b:ffff::2"))
+		slots, dropped, event := udpSlots, &udpDropped, "udp_slots_full"
+		if managedDNS {
+			slots, dropped, event = dnsSlots, &dnsDropped, "dns_slots_full"
+		}
 		select {
 		case slots <- struct{}{}:
 		default:
+			// Log at powers of two to expose saturation without logging each drop.
+			n := dropped.Add(1)
+			if n&(n-1) == 0 {
+				note(1, 0, event, netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprintf("dropped_%d", n), 0)
+			}
 			return true
 		}
 		var wait waiter.Queue
@@ -50,7 +63,7 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 		go func() {
 			defer func() { <-slots }()
 			defer client.Close()
-			if id.LocalPort == 53 && (dest == netip.MustParseAddr("172.31.255.2") || dest == netip.MustParseAddr("fd7a:6d61:726b:ffff::2")) {
+			if managedDNS {
 				relayManagedDNS(ctx, client, ingress)
 				return
 			}
@@ -149,22 +162,19 @@ func relayManagedDNS(ctx context.Context, client net.Conn, ingress netip.AddrPor
 	stop := context.AfterFunc(ctx, func() { client.Close(); upstream.Close() })
 	defer stop()
 	b := make([]byte, 4096)
-	for {
-		client.SetReadDeadline(time.Now().Add(30 * time.Second))
-		n, e := client.Read(b)
-		if e != nil {
-			return
-		}
-		upstream.SetDeadline(time.Now().Add(5 * time.Second))
-		if _, e = upstream.Write(b[:n]); e != nil {
-			return
-		}
-		n, e = upstream.Read(b)
-		if e != nil {
-			return
-		}
-		if _, e = client.Write(b[:n]); e != nil {
-			return
-		}
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := client.Read(b)
+	if err != nil {
+		return
 	}
+	upstream.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err = upstream.Write(b[:n]); err != nil {
+		return
+	}
+	n, err = upstream.Read(b)
+	if err != nil {
+		return
+	}
+	client.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, _ = client.Write(b[:n])
 }
