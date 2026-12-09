@@ -38,7 +38,11 @@ def build_iced_ui(root):
     version = '1.85.1'
     env.update(RUSTUP_TOOLCHAIN=version)
     env.setdefault('RUSTUP_HOME', str(target_dir / 'rustup'))
-    env.setdefault('CARGO_HOME', str(target_dir / 'cargo-home-iced'))
+    iced_cargo_home = target_dir / 'cargo-home-iced'
+    if iced_cargo_home.is_dir():
+        env['CARGO_HOME'] = str(iced_cargo_home)
+    else:
+        env.setdefault('CARGO_HOME', str(iced_cargo_home))
     wrapper_dir = target_dir / 'linkers'
     wrapper = wrapper_dir / target
     ar = wrapper_dir / 'zig-ar'
@@ -121,6 +125,8 @@ def build_windows_release(root, source_revision=None):
         shutil.copy2(binaries / GUI, stage / GUI)
         (stage / 'bin/MANIFEST.json').write_text(manifest_json + '\n')
         shutil.copy2(root / 'docs/licenses/NLog.txt', stage / 'licenses/NLog.txt')
+        shutil.copy2(root / 'docs/licenses/Inter-OFL.txt', stage / 'licenses/Inter-OFL.txt')
+        shutil.copy2(root / 'docs/licenses/JetBrainsMono-OFL.txt', stage / 'licenses/JetBrainsMono-OFL.txt')
         shutil.copy2(root / 'docs/windows-desktop.md', stage / 'START-HERE.md')
         revision = source_revision or subprocess.run(['git','rev-parse','HEAD'],cwd=root,capture_output=True,text=True,check=False).stdout.strip()
         if source_revision and (len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision)):

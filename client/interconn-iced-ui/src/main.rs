@@ -7,14 +7,13 @@ mod model;
 mod theme;
 
 use backend::{BackendReply, SharedBroker};
-use chart::ThroughputChart;
+use chart::{update_chart_scale, ThroughputChart};
+use iced::font::Weight;
 use iced::widget::{
     button, canvas, checkbox, column, container, horizontal_space, pick_list, row, scrollable,
-    text, text_input, Column, Row, Space,
+    text_input, Column, Row, Space,
 };
-use iced::{
-    Alignment, Color, Element, Font, Length, Padding, Size, Subscription, Task, Theme,
-};
+use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
     format_bytes, format_duration_ms, format_rate, format_utc_hms_from_ms, now_epoch_ms,
     parse_candidates, validate_mixed_inputs, DraftMixed, DraftSettings, LogEntry, LogLevel,
@@ -25,7 +24,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use theme::{BannerKind, Palette};
+use theme::{font_ui, ui_text as text, BannerKind, MonoFontChoice, Palette};
 
 const MAX_HISTORY_SAMPLES: usize = 60;
 const MAX_LOGS_RETAINED: usize = 500;
@@ -50,6 +49,7 @@ enum ConfirmAction {
 enum Message {
     Navigate(NavPage),
     ToggleDark,
+    MonoFontSelected(MonoFontChoice),
     // Onboarding & credentials
     ApiChanged(String),
     TokenChanged(String),
@@ -119,6 +119,7 @@ struct InterconnApp {
     exe: PathBuf,
     broker: SharedBroker,
     dark_mode: bool,
+    mono_font: MonoFontChoice,
     page: NavPage,
 
     // Connection & installation state
@@ -177,6 +178,7 @@ struct InterconnApp {
     traffic: TrafficSnapshot,
     down_history: VecDeque<f64>,
     up_history: VecDeque<f64>,
+    chart_y_scale: f64,
     last_traffic_sample: Option<(Instant, u64, u64)>,
     current_down_rate: f64,
     current_up_rate: f64,
@@ -216,6 +218,7 @@ impl InterconnApp {
             exe: exe.clone(),
             broker: Arc::new(Mutex::new(None)),
             dark_mode: false,
+            mono_font: MonoFontChoice::from_key(&draft.mono_font),
             page: NavPage::Dashboard,
 
             service_mode: false,
@@ -272,6 +275,7 @@ impl InterconnApp {
             traffic: TrafficSnapshot::default(),
             down_history,
             up_history,
+            chart_y_scale: 4096.0,
             last_traffic_sample: None,
             current_down_rate: 0.0,
             current_up_rate: 0.0,
@@ -334,6 +338,7 @@ impl InterconnApp {
             profile: self.selected_profile.clone(),
             mode: if self.tun_capture { "capture" } else { "proxy" }.into(),
             tun_capture: self.tun_capture,
+            mono_font: self.mono_font.key().to_owned(),
             mixed: DraftMixed {
                 listen_addr: self.listen_addr.clone(),
                 port,
@@ -479,7 +484,12 @@ impl InterconnApp {
     fn subscription(&self) -> Subscription<Message> {
         let close = iced::window::close_requests().map(Message::CloseRequested);
         if self.installed && !self.editing_credentials && !self.closing {
-            let poll = iced::time::every(Duration::from_secs(2)).map(|_| Message::PollTick);
+            let interval = if self.forward_running {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(2)
+            };
+            let poll = iced::time::every(interval).map(|_| Message::PollTick);
             Subscription::batch([close, poll])
         } else {
             close
@@ -497,6 +507,11 @@ impl InterconnApp {
             }
             Message::ToggleDark => {
                 self.dark_mode = !self.dark_mode;
+                Task::none()
+            }
+            Message::MonoFontSelected(choice) => {
+                self.mono_font = choice;
+                self.persist_draft();
                 Task::none()
             }
             Message::ApiChanged(v) => {
@@ -1456,6 +1471,13 @@ impl InterconnApp {
                 }
                 self.down_history.push_back(dd);
                 self.up_history.push_back(du);
+                let peak = self
+                    .down_history
+                    .iter()
+                    .chain(self.up_history.iter())
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
             }
             self.last_traffic_sample = Some((now, snap.upload_bytes, snap.download_bytes));
             self.traffic = snap;
@@ -1470,6 +1492,13 @@ impl InterconnApp {
             }
             self.down_history.push_back(0.0);
             self.up_history.push_back(0.0);
+            let peak = self
+                .down_history
+                .iter()
+                .chain(self.up_history.iter())
+                .copied()
+                .fold(0.0_f64, f64::max);
+            self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
         }
 
         // Ingest structured backend log events
@@ -1605,10 +1634,7 @@ impl InterconnApp {
                 text("Interconn")
                     .size(20)
                     .color(p.text_primary)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    }),
+                    .font(font_ui(Weight::Bold)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1724,10 +1750,7 @@ impl InterconnApp {
                 container(
                     row![
                         column![
-                            text(title).size(14).font(Font {
-                                weight: iced::font::Weight::Semibold,
-                                ..Font::DEFAULT
-                            }),
+                            text(title).size(14).font(font_ui(Weight::Semibold)),
                             text(desc).size(12).color(p.text_secondary),
                         ]
                         .spacing(4)
@@ -1783,10 +1806,7 @@ impl InterconnApp {
                 container(
                     row![
                         column![
-                            text(title).size(13).font(Font {
-                                weight: iced::font::Weight::Semibold,
-                                ..Font::DEFAULT
-                            }),
+                            text(title).size(13).font(font_ui(Weight::Semibold)),
                             text(body).size(12).color(p.text_secondary),
                         ]
                         .spacing(3)
@@ -1847,10 +1867,7 @@ impl InterconnApp {
                 "Connect to Your Server"
             })
             .size(22)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }),
+            .font(font_ui(Weight::Bold)),
             text(if self.connected_preview {
                 "Review detected topology and defaults, then launch with one click."
             } else {
@@ -1933,6 +1950,7 @@ impl InterconnApp {
                             Message::UplinkSelected,
                         )
                         .placeholder("Select uplink adapter...")
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
                         .width(Length::Fill)
                         .padding(9)
                         .style(theme::pick_style(p)),
@@ -1979,10 +1997,7 @@ impl InterconnApp {
             let summary_card = column![
                 row![
                     text("Device").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
-                    text(&self.device_name).size(13).font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    }),
+                    text(&self.device_name).size(13).font(font_ui(Weight::Semibold)),
                 ]
                 .align_y(Alignment::Center),
                 row![
@@ -2002,6 +2017,7 @@ impl InterconnApp {
                         Some(self.selected_profile.clone()),
                         Message::ProfileSelected,
                     )
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
                     .width(Length::Fill)
                     .padding(8)
                     .style(theme::pick_style(p)),
@@ -2015,6 +2031,7 @@ impl InterconnApp {
                         Message::UplinkSelected,
                     )
                     .placeholder("Select uplink...")
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
                     .width(Length::Fill)
                     .padding(8)
                     .style(theme::pick_style(p)),
@@ -2150,10 +2167,7 @@ impl InterconnApp {
                 column![
                     row![
                         container(Space::new(10, 10)).style(theme::status_dot(state_color)),
-                        text(state_label).size(17).font(Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Font::DEFAULT
-                        }),
+                        text(state_label).size(16).font(font_ui(Weight::Bold)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -2178,6 +2192,7 @@ impl InterconnApp {
                         Some(self.selected_profile.clone()),
                         Message::ProfileSelected,
                     )
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
                     .padding(Padding::from([6, 10]))
                     .text_size(13)
                     .style(theme::pick_style(p)),
@@ -2195,7 +2210,7 @@ impl InterconnApp {
                     self.active_listen_addr, self.active_port
                 ))
                 .size(12)
-                .font(Font::MONOSPACE)
+                .font(self.mono_font.font())
                 .color(p.text_secondary),
                 button(text("Copy URL").size(12))
                     .padding(Padding::from([5, 10]))
@@ -2236,10 +2251,7 @@ impl InterconnApp {
                 .push(
                     row![
                         container(Space::new(8, 8)).style(theme::status_dot(wg_dot)),
-                        text("WireGuard Intranet").size(13).font(Font {
-                            weight: iced::font::Weight::Medium,
-                            ..Font::DEFAULT
-                        }),
+                        text("WireGuard Intranet").size(13).font(font_ui(Weight::Medium)),
                         text(if self.wg_running {
                             "Running · stays up when stopping Forward"
                         } else {
@@ -2257,10 +2269,10 @@ impl InterconnApp {
 
         let hero_card = container(hero_col)
             .width(Length::Fill)
-            .padding(18)
+            .padding(14)
             .style(theme::card_container(p));
 
-        // 3 Real-Time Metric Cards
+        // 3 Real-Time Metric Cards (Inter SemiBold: clean tabular digits, zero dot gap!)
         let metric_card = |label: &'static str, big: String, sub: String, accent: Color| {
             container(
                 column![
@@ -2272,14 +2284,14 @@ impl InterconnApp {
                     .align_y(Alignment::Center),
                     text(big)
                         .size(20)
-                        .font(Font::MONOSPACE)
+                        .font(font_ui(Weight::Semibold))
                         .color(p.text_primary),
                     text(sub).size(11).color(p.text_muted),
                 ]
-                .spacing(4),
+                .spacing(3),
             )
             .width(Length::Fill)
-            .padding(14)
+            .padding(12)
             .style(theme::card_container(p))
         };
 
@@ -2309,38 +2321,43 @@ impl InterconnApp {
         let chart_card = container(
             column![
                 row![
-                    text("Live Throughput").size(13).font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    }),
+                    text("Live Throughput").size(13).font(font_ui(Weight::Semibold)),
                     horizontal_space(),
-                    button(text("View Connections ->").size(12))
-                        .padding(Padding::from([4, 10]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::Navigate(NavPage::Traffic)),
+                    row![
+                        container(Space::new(7, 7)).style(theme::status_dot(p.primary)),
+                        text("Down").size(11).color(p.text_secondary),
+                        Space::with_width(8),
+                        container(Space::new(7, 7)).style(theme::status_dot(p.success)),
+                        text("Up").size(11).color(p.text_secondary),
+                        Space::with_width(10),
+                        button(text("View Connections ->").size(12))
+                            .padding(Padding::from([4, 10]))
+                            .style(theme::secondary_btn(p))
+                            .on_press(Message::Navigate(NavPage::Traffic)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 ]
                 .align_y(Alignment::Center),
                 canvas(ThroughputChart {
                     down_history: self.down_history.iter().copied().collect(),
                     up_history: self.up_history.iter().copied().collect(),
+                    y_scale: self.chart_y_scale,
                     palette: p,
                 })
                 .width(Length::Fill)
-                .height(Length::Fixed(108.0)),
+                .height(Length::Fixed(88.0)),
             ]
-            .spacing(8),
+            .spacing(6),
         )
         .width(Length::Fill)
-        .padding(16)
+        .padding(14)
         .style(theme::card_container(p));
 
         // Quick Selector Overview
         let mut quick_nodes = column![
             row![
-                text("Active Selectors").size(13).font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                }),
+                text("Active Selectors").size(13).font(font_ui(Weight::Semibold)),
                 horizontal_space(),
                 button(text("All Proxies ->").size(12))
                     .padding(Padding::from([4, 10]))
@@ -2349,7 +2366,7 @@ impl InterconnApp {
             ]
             .align_y(Alignment::Center),
         ]
-        .spacing(10);
+        .spacing(8);
 
         if let Some(ref nodes) = self.nodes {
             for (gname, group) in nodes.groups.iter().take(4) {
@@ -2358,17 +2375,14 @@ impl InterconnApp {
                 quick_nodes = quick_nodes.push(
                     button(
                         row![
-                            text(gname).size(13).font(Font {
-                                weight: iced::font::Weight::Medium,
-                                ..Font::DEFAULT
-                            }),
+                            text(gname).size(13).font(font_ui(Weight::Medium)),
                             horizontal_space(),
                             text(resolved).size(13).color(p.primary),
                         ]
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding(Padding::from([8, 12]))
+                    .padding(Padding::from([7, 12]))
                     .style(theme::node_card_btn(p, false))
                     .on_press(Message::OpenProxyGroup(gclone)),
                 );
@@ -2387,12 +2401,17 @@ impl InterconnApp {
 
         let quick_card = container(quick_nodes)
             .width(Length::Fill)
-            .padding(16)
+            .padding(14)
             .style(theme::card_container(p));
 
-        scrollable(column![hero_card, kpi_row, chart_card, quick_card].spacing(14))
-            .height(Length::Fill)
-            .into()
+        // Pin Hero Card at top so Running status & primary Start/Stop buttons NEVER scroll out of sight.
+        column![
+            hero_card,
+            scrollable(column![kpi_row, chart_card, quick_card].spacing(10)).height(Length::Fill),
+        ]
+        .spacing(12)
+        .height(Length::Fill)
+        .into()
     }
 
     // -------------------------------------------------------------------------
@@ -2400,10 +2419,7 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_proxies(&self, p: Palette) -> Element<'_, Message> {
         let header = row![
-            text("Proxies").size(20).font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }),
+            text("Proxies").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
             text_input("Search nodes...", &self.proxy_search)
                 .on_input(Message::ProxySearchChanged)
@@ -2457,10 +2473,7 @@ impl InterconnApp {
                         text(format!("{} -> {}", self.selected_group, current_path))
                             .size(13)
                             .color(p.primary)
-                            .font(Font {
-                                weight: iced::font::Weight::Semibold,
-                                ..Font::DEFAULT
-                            }),
+                            .font(font_ui(Weight::Semibold)),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -2493,14 +2506,11 @@ impl InterconnApp {
                     let mut card_inner = column![row![
                         text(title)
                             .size(13)
-                            .font(Font {
-                                weight: if is_selected {
-                                    iced::font::Weight::Semibold
-                                } else {
-                                    iced::font::Weight::Normal
-                                },
-                                ..Font::DEFAULT
-                            })
+                            .font(font_ui(if is_selected {
+                                Weight::Semibold
+                            } else {
+                                Weight::Normal
+                            }))
                             .width(Length::Fill),
                         text(if is_selected { "Active" } else { "" })
                             .size(11)
@@ -2538,10 +2548,7 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_traffic(&self, p: Palette) -> Element<'_, Message> {
         let header = row![
-            text("Traffic & Connections").size(20).font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }),
+            text("Traffic & Connections").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
             text_input("Filter host or route...", &self.traffic_search)
                 .on_input(Message::TrafficSearchChanged)
@@ -2555,7 +2562,7 @@ impl InterconnApp {
             container(
                 column![
                     text(label).size(11).color(p.text_secondary),
-                    text(val).size(17).font(Font::MONOSPACE).color(color),
+                    text(val).size(17).font(font_ui(Weight::Semibold)).color(color),
                 ]
                 .spacing(3),
             )
@@ -2590,10 +2597,7 @@ impl InterconnApp {
         let chart_card = container(
             column![
                 row![
-                    text("Throughput (60 samples)").size(13).font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    }),
+                    text("Throughput (60s window)").size(13).font(font_ui(Weight::Semibold)),
                     horizontal_space(),
                     row![
                         container(Space::new(8, 8)).style(theme::status_dot(p.primary)),
@@ -2609,6 +2613,7 @@ impl InterconnApp {
                 canvas(ThroughputChart {
                     down_history: self.down_history.iter().copied().collect(),
                     up_history: self.up_history.iter().copied().collect(),
+                    y_scale: self.chart_y_scale,
                     palette: p,
                 })
                 .width(Length::Fill)
@@ -2687,7 +2692,7 @@ impl InterconnApp {
                     text(&c.state).size(11).color(st_color).width(Length::Fixed(58.0)),
                     text(&c.dest)
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(self.mono_font.font())
                         .width(Length::FillPortion(4)),
                     text(route_label)
                         .size(12)
@@ -2699,11 +2704,11 @@ impl InterconnApp {
                         .width(Length::Fixed(52.0)),
                     text(format!("{} / {}", format_bytes(c.down), format_bytes(c.up)))
                         .size(11)
-                        .font(Font::MONOSPACE)
+                        .font(self.mono_font.font())
                         .width(Length::Fixed(128.0)),
                     text(format_duration_ms(c.elapsed_ms))
                         .size(11)
-                        .font(Font::MONOSPACE)
+                        .font(self.mono_font.font())
                         .color(p.text_secondary)
                         .width(Length::Fixed(58.0)),
                 ]
@@ -2740,10 +2745,7 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_logs(&self, p: Palette) -> Element<'_, Message> {
         let header = row![
-            text("Logs").size(20).font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }),
+            text("Logs").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
             button(text(if self.log_paused { "Resume" } else { "Pause" }).size(12))
                 .padding(Padding::from([6, 12]))
@@ -2807,22 +2809,23 @@ impl InterconnApp {
                     LogLevel::Trace | LogLevel::Off => p.text_muted,
                 };
                 let full_line = entry.formatted_line();
+                let mono = self.mono_font.font();
                 let row_view = row![
                     text(&entry.time_hms)
                         .size(11.5)
-                        .font(Font::MONOSPACE)
+                        .font(mono)
                         .color(p.text_muted),
                     text(format!("{:<5}", entry.level.label().to_ascii_uppercase()))
                         .size(11.5)
-                        .font(Font::MONOSPACE)
+                        .font(mono)
                         .color(lvl_color),
                     text(format!("[{}]", entry.component))
                         .size(11.5)
-                        .font(Font::MONOSPACE)
+                        .font(mono)
                         .color(p.text_secondary),
                     text(format!("{} {}", entry.event, entry.message))
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(mono)
                         .color(p.text_primary)
                         .width(Length::Fill),
                 ]
@@ -2855,18 +2858,12 @@ impl InterconnApp {
     // PAGE 5: SETTINGS & TOOLS (Clean Grouped Cards, Single Recover, Danger Zone)
     // -------------------------------------------------------------------------
     fn view_settings(&self, p: Palette) -> Element<'_, Message> {
-        let header = text("Settings & Tools").size(20).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        });
+        let header = text("Settings & Tools").size(20).font(font_ui(Weight::Bold));
 
         // Card 1: Routing & Network Uplink
         let routing_card = container(
             column![
-                text("Routing & Network Uplink").size(14).font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                }),
+                text("Routing & Network Uplink").size(14).font(font_ui(Weight::Semibold)),
                 row![
                     column![
                         text("Profile").size(12).color(p.text_secondary),
@@ -2875,6 +2872,7 @@ impl InterconnApp {
                             Some(self.selected_profile.clone()),
                             Message::ProfileSelected,
                         )
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
                         .width(Length::Fill)
                         .padding(8)
                         .style(theme::pick_style(p)),
@@ -2889,6 +2887,7 @@ impl InterconnApp {
                             Message::UplinkSelected,
                         )
                         .placeholder("Select uplink...")
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
                         .width(Length::Fill)
                         .padding(8)
                         .style(theme::pick_style(p)),
@@ -2932,10 +2931,7 @@ impl InterconnApp {
             column![
                 row![
                     column![
-                        text("Local HTTP / SOCKS5 Proxy").size(14).font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        }),
+                        text("Local HTTP / SOCKS5 Proxy").size(14).font(font_ui(Weight::Semibold)),
                         text("Always active while Forward runs. LAN sharing requires authentication.")
                             .size(11)
                             .color(p.text_muted),
@@ -3012,26 +3008,40 @@ impl InterconnApp {
         .padding(18)
         .style(theme::card_container(p));
 
-        // Card 3: Runtime Mode, Credentials & Maintenance Tools
+        // Card 3: Runtime Mode, Appearance, Credentials & Maintenance Tools
         let tools_card = container(
             column![
-                text("Runtime, Credentials & Tools").size(14).font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                }),
+                text("Runtime, Typography & Tools").size(14).font(font_ui(Weight::Semibold)),
                 row![
+                    column![
+                        text("Monospace Font (Logs, IPs, Connections)")
+                            .size(12)
+                            .color(p.text_secondary),
+                        pick_list(
+                            MonoFontChoice::ALL.to_vec(),
+                            Some(self.mono_font),
+                            Message::MonoFontSelected,
+                        )
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
+                        .width(Length::Fixed(300.0))
+                        .padding(8)
+                        .style(theme::pick_style(p)),
+                    ]
+                    .spacing(5),
+                    horizontal_space(),
                     column![
                         checkbox("Windows Service Mode (Opt-In)", self.service_mode)
                             .on_toggle(Message::ToggleServiceMode)
                             .size(16)
                             .text_size(13),
-                        text("Portable mode runs from this extracted folder without installing Windows services.")
+                        text("Portable mode runs from this folder without Windows services.")
                             .size(11)
                             .color(p.text_muted),
                     ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                ],
+                    .spacing(4),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
                 row![
                     button(text("Change Credentials").size(12))
                         .padding(Padding::from([8, 14]))
@@ -3075,10 +3085,7 @@ impl InterconnApp {
                     })
                     .size(13)
                     .color(p.danger)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    }),
+                    .font(font_ui(Weight::Semibold)),
                     text("Stops active runtime and removes stored token credentials for this instance. Preferences remain intact.")
                         .size(11)
                         .color(p.text_secondary),
@@ -3150,15 +3157,15 @@ fn main() -> iced::Result {
         ..Default::default()
     };
 
-    #[cfg(windows)]
-    let default_font = Font::with_name("Segoe UI");
-    #[cfg(not(windows))]
-    let default_font = Font::DEFAULT;
-
     iced::application(InterconnApp::title, InterconnApp::update, InterconnApp::view)
         .subscription(InterconnApp::subscription)
         .theme(InterconnApp::theme)
         .window(window_settings)
-        .default_font(default_font)
+        .font(theme::FONT_INTER_REGULAR)
+        .font(theme::FONT_INTER_MEDIUM)
+        .font(theme::FONT_INTER_SEMIBOLD)
+        .font(theme::FONT_INTER_BOLD)
+        .font(theme::FONT_JETBRAINS_MONO)
+        .default_font(font_ui(Weight::Normal))
         .run_with(move || InterconnApp::boot(exe))
 }

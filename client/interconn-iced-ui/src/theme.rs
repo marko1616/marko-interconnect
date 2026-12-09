@@ -1,5 +1,75 @@
-use iced::widget::{button, container, pick_list, text_input};
-use iced::{Border, Color, Shadow, Theme};
+use iced::font::{Family, Weight};
+use iced::widget::{button, container, pick_list, text, text_input};
+use iced::{Border, Color, Font, Shadow, Theme};
+
+pub const FONT_INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
+pub const FONT_INTER_MEDIUM: &[u8] = include_bytes!("../fonts/Inter-Medium.ttf");
+pub const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
+pub const FONT_INTER_BOLD: &[u8] = include_bytes!("../fonts/Inter-Bold.ttf");
+pub const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonoFontChoice {
+    JetBrainsMono,
+    TerminessNerd,
+    CascadiaMono,
+}
+
+impl MonoFontChoice {
+    pub const ALL: [MonoFontChoice; 3] = [
+        MonoFontChoice::JetBrainsMono,
+        MonoFontChoice::TerminessNerd,
+        MonoFontChoice::CascadiaMono,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::JetBrainsMono => "jetbrains",
+            Self::TerminessNerd => "terminess",
+            Self::CascadiaMono => "cascadia",
+        }
+    }
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "terminess" => Self::TerminessNerd,
+            "cascadia" => Self::CascadiaMono,
+            _ => Self::JetBrainsMono,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::JetBrainsMono => "JetBrains Mono (Built-in)",
+            Self::TerminessNerd => "Terminess Nerd Font Mono (System)",
+            Self::CascadiaMono => "Cascadia Mono (System)",
+        }
+    }
+    pub fn font(self) -> Font {
+        match self {
+            Self::JetBrainsMono => Font::with_name("JetBrains Mono NL"),
+            Self::TerminessNerd => Font::with_name("Terminess Nerd Font Mono"),
+            Self::CascadiaMono => Font::with_name("Cascadia Mono"),
+        }
+    }
+}
+
+impl std::fmt::Display for MonoFontChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+pub const fn font_ui(weight: Weight) -> Font {
+    Font {
+        family: Family::Name("Inter"),
+        weight,
+        ..Font::DEFAULT
+    }
+}
+
+/// Always uses `Shaping::Advanced` so CJK (Microsoft YaHei UI / Noto Sans CJK / PingFang)
+/// and Emoji (Segoe UI Emoji) fall back cleanly without tofu boxes.
+pub fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(content).shaping(text::Shaping::Advanced)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -33,50 +103,50 @@ impl Palette {
     pub const fn light() -> Self {
         Self {
             dark: false,
-            sidebar_bg: rgb(243, 244, 246),     // #F3F4F6 (sing-box style neutral rail)
-            canvas_bg: rgb(248, 249, 251),      // #F8F9FB
-            card_bg: rgb(255, 255, 255),        // #FFFFFF
-            card_alt_bg: rgb(249, 250, 251),    // #F9FAFB
-            border: rgb(229, 231, 235),         // #E5E7EB
-            border_strong: rgb(209, 213, 219),  // #D1D5DB
-            text_primary: rgb(17, 24, 39),      // #111827
-            text_secondary: rgb(75, 85, 99),    // #4B5563
-            text_muted: rgb(148, 163, 184),     // #94A3B8
-            primary: rgb(37, 99, 235),          // #2563EB
-            primary_hover: rgb(29, 78, 216),    // #1D4ED8
-            primary_soft: rgb(239, 246, 255),   // #EFF6FF
-            success: rgb(16, 185, 129),         // #10B981
-            success_soft: rgb(236, 253, 245),   // #ECFDF5
-            warning: rgb(217, 119, 6),          // #D97706
-            warning_soft: rgb(255, 251, 235),   // #FFFBEB
-            danger: rgb(220, 38, 38),           // #DC2626
-            danger_soft: rgb(254, 242, 242),    // #FEF2F2
-            info_log: rgb(14, 116, 144),        // #0E7490
+            sidebar_bg: rgb(243, 244, 246),
+            canvas_bg: rgb(248, 249, 251),
+            card_bg: rgb(255, 255, 255),
+            card_alt_bg: rgb(246, 248, 250),
+            border: rgb(229, 231, 235),
+            border_strong: rgb(203, 213, 225),
+            text_primary: rgb(17, 24, 39),
+            text_secondary: rgb(75, 85, 99),
+            text_muted: rgb(148, 163, 184),
+            primary: rgb(37, 99, 235),
+            primary_hover: rgb(29, 78, 216),
+            primary_soft: rgb(239, 246, 255),
+            success: rgb(16, 185, 129),
+            success_soft: rgb(236, 253, 245),
+            warning: rgb(217, 119, 6),
+            warning_soft: rgb(255, 251, 235),
+            danger: rgb(220, 38, 38),
+            danger_soft: rgb(254, 242, 242),
+            info_log: rgb(14, 116, 144),
         }
     }
 
     pub const fn dark() -> Self {
         Self {
             dark: true,
-            sidebar_bg: rgb(17, 24, 39),        // #111827
-            canvas_bg: rgb(15, 23, 42),         // #0F172A
-            card_bg: rgb(30, 41, 59),           // #1E293B
-            card_alt_bg: rgb(23, 33, 49),       // #172131
-            border: rgb(51, 65, 85),            // #334155
-            border_strong: rgb(71, 85, 105),    // #475569
-            text_primary: rgb(248, 250, 252),   // #F8FAFC
-            text_secondary: rgb(148, 163, 184), // #94A3B8
-            text_muted: rgb(100, 116, 139),     // #64748B
-            primary: rgb(59, 130, 246),         // #3B82F6
-            primary_hover: rgb(96, 165, 250),   // #60A5FA
-            primary_soft: rgb(30, 58, 138),     // #1E3A8A
-            success: rgb(52, 211, 153),         // #34D399
-            success_soft: rgb(6, 78, 59),       // #064E3B
-            warning: rgb(251, 191, 36),         // #FBBF24
-            warning_soft: rgb(120, 53, 15),     // #78350F
-            danger: rgb(248, 113, 113),         // #F87171
-            danger_soft: rgb(127, 29, 29),      // #7F1D1D
-            info_log: rgb(56, 189, 248),        // #38BDF8
+            sidebar_bg: rgb(17, 24, 39),
+            canvas_bg: rgb(15, 23, 42),
+            card_bg: rgb(30, 41, 59),
+            card_alt_bg: rgb(22, 31, 46),
+            border: rgb(51, 65, 85),
+            border_strong: rgb(71, 85, 105),
+            text_primary: rgb(248, 250, 252),
+            text_secondary: rgb(148, 163, 184),
+            text_muted: rgb(100, 116, 139),
+            primary: rgb(59, 130, 246),
+            primary_hover: rgb(96, 165, 250),
+            primary_soft: rgb(30, 58, 138),
+            success: rgb(52, 211, 153),
+            success_soft: rgb(6, 78, 59),
+            warning: rgb(251, 191, 36),
+            warning_soft: rgb(120, 53, 15),
+            danger: rgb(248, 113, 113),
+            danger_soft: rgb(127, 29, 29),
+            info_log: rgb(56, 189, 248),
         }
     }
 
@@ -435,7 +505,6 @@ pub fn app_icon() -> Option<iced::window::Icon> {
         for x in 0..size {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            // Rounded square SDF (radius 7)
             let dx = (fx - 16.0).abs() - 9.0;
             let dy = (fy - 16.0).abs() - 9.0;
             let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
@@ -445,11 +514,9 @@ pub fn app_icon() -> Option<iced::window::Icon> {
             if dist <= 0.5 {
                 let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
                 let t = (fx + fy) / 64.0;
-                // Sleek cobalt -> indigo gradient
                 let mut r = (37.0 + t * 42.0) as u8;
                 let mut g = (99.0 - t * 25.0) as u8;
                 let mut b = (235.0 + t * 10.0).min(255.0) as u8;
-                // Minimalist crisp white geometric "I" / interconnect nodes inside
                 let in_stem = (fx - 16.0).abs() <= 2.3 && (fy - 16.0).abs() <= 7.5;
                 let in_top_cap = (fx - 16.0).abs() <= 6.2 && (fy - 9.2).abs() <= 1.8;
                 let in_bot_cap = (fx - 16.0).abs() <= 6.2 && (fy - 22.8).abs() <= 1.8;

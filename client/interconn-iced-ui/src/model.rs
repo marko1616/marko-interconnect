@@ -304,6 +304,8 @@ pub struct DraftSettings {
     #[serde(default)]
     pub tun_capture: bool,
     #[serde(default)]
+    pub mono_font: String,
+    #[serde(default)]
     pub mixed: DraftMixed,
 }
 
@@ -350,6 +352,7 @@ impl Default for DraftSettings {
             profile: "blacklist-full".into(),
             mode: "proxy".into(),
             tun_capture: false,
+            mono_font: "jetbrains".into(),
             mixed: DraftMixed::default(),
         }
     }
@@ -431,6 +434,29 @@ pub fn format_rate(bytes_per_sec: f64) -> String {
         return "0 B/s".into();
     }
     format!("{}/s", format_bytes(bytes_per_sec as u64))
+}
+
+/// Clean axis label without noisy trailing `.0` (e.g. `500 KB/s`, `2.5 MB/s`, `25 KB/s`).
+pub fn format_rate_axis(bytes_per_sec: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let fmt_clean = |v: f64, unit: &str| {
+        if (v - v.round()).abs() < 0.05 {
+            format!("{} {unit}", v.round() as u64)
+        } else {
+            format!("{v:.1} {unit}")
+        }
+    };
+    if bytes_per_sec >= GB {
+        fmt_clean(bytes_per_sec / GB, "GB/s")
+    } else if bytes_per_sec >= MB {
+        fmt_clean(bytes_per_sec / MB, "MB/s")
+    } else if bytes_per_sec >= KB {
+        fmt_clean(bytes_per_sec / KB, "KB/s")
+    } else {
+        format!("{} B/s", bytes_per_sec.round() as u64)
+    }
 }
 
 pub fn format_duration_ms(ms: u64) -> String {

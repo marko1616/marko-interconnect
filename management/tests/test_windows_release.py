@@ -36,6 +36,8 @@ class ReleaseTests(unittest.TestCase):
             (root / 'docs/licenses').mkdir(parents=True)
             (root / 'docs/windows-desktop.md').write_text('test')
             (root / 'docs/licenses/NLog.txt').write_text('nlog')
+            (root / 'docs/licenses/Inter-OFL.txt').write_text('inter')
+            (root / 'docs/licenses/JetBrainsMono-OFL.txt').write_text('jbm')
             upstream = root / 'upstream.zip'
             with ZipFile(upstream, 'w') as z:
                 for _, _, members in w.ASSETS:
@@ -54,7 +56,8 @@ class ReleaseTests(unittest.TestCase):
                 with ZipFile(package) as z:
                     self.assertEqual(set(z.namelist()), {w.GUI, 'bin/'+w.CLIENT, 'bin/marko-capture.exe',
                         'bin/'+w.NATIVE_UI, 'bin/'+w.ICED_UI, 'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll',
-                        'licenses/sing-box.txt', 'licenses/wintun.txt', 'licenses/NLog.txt', 'bin/MANIFEST.json',
+                        'licenses/sing-box.txt', 'licenses/wintun.txt', 'licenses/NLog.txt',
+                        'licenses/Inter-OFL.txt', 'licenses/JetBrainsMono-OFL.txt', 'bin/MANIFEST.json',
                         'START-HERE.md','SOURCE.txt','SHA256SUMS'})
                     self.assertNotIn('not-for-release.key', z.namelist())
                     for line in z.read('SHA256SUMS').decode().splitlines():
