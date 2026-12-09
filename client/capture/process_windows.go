@@ -3,7 +3,9 @@
 package capture
 
 import (
+	"fmt"
 	"net/netip"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -32,7 +34,11 @@ var (
 
 func ensureProcessTable() bool {
 	processTableOnce.Do(func() {
-		processTableReady = winiphlpapi.LoadExtendedTable() == nil
+		if err := winiphlpapi.LoadExtendedTable(); err != nil {
+			fmt.Fprintf(os.Stderr, "tun_event utc=%s flow=0 event=process_table_unavailable err=%v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+			return
+		}
+		processTableReady = true
 	})
 	return processTableReady
 }

@@ -379,6 +379,18 @@ impl IngressAuth {
                 == 0
     }
     #[cfg(any(windows, test))]
+    pub(super) fn ephemeral() -> Result<Self, &'static str> {
+        let mut raw = [0u8; 24];
+        getrandom::getrandom(&mut raw).map_err(|_| "ingress randomness unavailable")?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = Vec::with_capacity(48);
+        for b in raw {
+            hex.push(HEX[(b >> 4) as usize]);
+            hex.push(HEX[(b & 0x0f) as usize]);
+        }
+        Self::parse(&hex)
+    }
+    #[cfg(any(windows, test))]
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let token = bytes
             .strip_suffix(b"\r\n")
@@ -1012,13 +1024,18 @@ pub(super) fn supervise_bound_with_options(
     let binding = binding.map(Arc::new);
     let retry_pair = (capture_exe.is_some() && capture_control.is_some()).then(|| pair.clone());
     let retry_binding = binding.clone();
+    let capture_auth: Option<Arc<IngressAuth>> = if capture_exe.is_some() {
+        Some(Arc::new(IngressAuth::ephemeral()?))
+    } else {
+        None
+    };
     let start_capture = |exe: &Path, pair: &Pair, dial: &Dial, addr, auth: Option<&IngressAuth>| {
         launch_capture(exe, pair, dial, addr, auth, capture_port,
             binding.as_ref().map(|b| b.name()).unwrap_or(""))
     };
     let mut capture_error = None;
     let mut capture = if let Some(exe) = capture_exe {
-        match start_capture(exe, &pair, &dial, addr, auth.as_ref()) {
+        match start_capture(exe, &pair, &dial, addr, capture_auth.as_deref()) {
             Ok(c) => {
                 if let Some(control) = &capture_control { control.phase("running", String::new()); }
                 Some(c)
@@ -1185,12 +1202,12 @@ pub(super) fn supervise_bound_with_options(
                 let pair = pair.clone();
                 let binding = retry_binding.clone();
                 let state = state.clone();
-                let auth = auth.clone();
+                let capture_auth = capture_auth.clone();
                 let on_runtime = on_runtime.clone();
                 let core_pid = core.0.id();
                 let job = std::thread::Builder::new().name("capture-restart".into()).spawn(move || {
                     if let Some(b) = &binding { b.check(&pair.policy().private_prefixes())?; }
-                    let c = launch_capture(&helper, &pair, &state.1, addr, auth.as_ref().as_ref(),
+                    let c = launch_capture(&helper, &pair, &state.1, addr, capture_auth.as_deref(),
                         capture_port, binding.as_ref().map(|b| b.name()).unwrap_or(""))?;
                     publish_capture(&on_runtime, core_pid, Some(&c));
                     Ok(c)
@@ -1257,18 +1274,23 @@ pub(super) fn supervise_bound_with_options(
                     accepted_any = true;
                     let state = Arc::clone(&state);
                     let established = established.clone();
-                    let auth = Arc::clone(&auth);
+                    let mixed_auth = Arc::clone(&auth);
+                    let tun_auth = capture_auth.clone();
                     let dns = Arc::clone(&dns);
                     let stop = Arc::clone(&stop);
                     let handshake = Permit::take(&count,64).map_err(error)?;
                     if std::thread::Builder::new()
                         .spawn(move || {
+                            let effective_auth = match source {
+                                IngressSource::Mixed => mixed_auth.as_ref().as_ref(),
+                                IngressSource::Tun => tun_auth.as_deref(),
+                            };
                             let result = handle_with_dns_cancel(
                                 stream,
                                 source,
                                 &state.1,
                                 addr,
-                                auth.as_ref().as_ref(),
+                                effective_auth,
                                 |dest| {
                                     plan_resolved(
                                         &state.0.inspect(Clone::clone)?,
@@ -1813,6 +1835,18 @@ mod tests {
 
         // General mixed proxy auth never splits on NUL, preventing spoofing.
         assert!(!auth.verify_pair(b"marko\0chrome.exe", pass));
+
+        // Ephemeral TUN bridge auth always works even when mixed proxy has auth=None.
+        let eph = IngressAuth::ephemeral().unwrap();
+        assert_eq!(eph.username_str().unwrap(), "marko");
+        let eph_pass = eph.password_str().unwrap().as_bytes();
+        assert_eq!(eph_pass.len(), 48);
+        let p = eph
+            .verify_tun_pair(b"marko\0msedge.exe", eph_pass)
+            .expect("ephemeral tun auth ok")
+            .expect("process parsed");
+        assert_eq!(p.as_str(), "msedge.exe");
+        assert!(eph.verify_tun_pair(b"marko\0msedge.exe", pass).is_none());
     }
 
     #[test]
