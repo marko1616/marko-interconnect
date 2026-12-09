@@ -43,6 +43,9 @@ pub use setup::setup;
 pub mod desktop;
 
 #[cfg(any(windows, test))]
+mod status_log;
+
+#[cfg(any(windows, test))]
 mod diagnostics;
 #[cfg(any(windows, test))]
 mod diagnostic_disk;

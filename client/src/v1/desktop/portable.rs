@@ -1142,6 +1142,7 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     };
     b.receipts.write(&LiveReceipts::default())?;
     let mut shutdown = false;
+    let mut status_log = super::super::status_log::StatusLog::default();
     while watch.alive() && !shutdown {
         pipe.poll_detailed(|raw| {
             let started = Instant::now();
@@ -1172,7 +1173,11 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
             })();
             let storage = b.storage.take();
             if is_status {
-                diagnostics::event("INFO", "broker", "status.query", format!("elapsed_ms={} ok={}", started.elapsed().as_millis(), result.is_ok()));
+                if let Some((level, name, message)) =
+                    status_log.observe(Instant::now(), started.elapsed(), result.is_ok())
+                {
+                    diagnostics::event(level, "broker", name, message);
+                }
             }
             super::super::json_boundary::portable_reply(match result {
                 Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
