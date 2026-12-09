@@ -1,12 +1,18 @@
+use crate::overlay_scrollable as scrollable;
 use iced::font::{Family, Weight};
-use iced::widget::{button, container, pick_list, scrollable, text, text_input};
+use iced::widget::{button, container, pick_list, text, text_input};
 use iced::{Border, Color, Font, Shadow, Theme};
 
-pub const FONT_INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
-pub const FONT_INTER_MEDIUM: &[u8] = include_bytes!("../fonts/Inter-Medium.ttf");
-pub const FONT_INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
-pub const FONT_INTER_BOLD: &[u8] = include_bytes!("../fonts/Inter-Bold.ttf");
-pub const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+pub const FONT_INTER_REGULAR: &[u8] =
+    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-Regular.ttf"));
+pub const FONT_INTER_MEDIUM: &[u8] =
+    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-Medium.ttf"));
+pub const FONT_INTER_SEMIBOLD: &[u8] =
+    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-SemiBold.ttf"));
+pub const FONT_INTER_BOLD: &[u8] =
+    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-Bold.ttf"));
+pub const FONT_JETBRAINS_MONO: &[u8] =
+    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/JetBrainsMono-Regular.ttf"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonoFontChoice {

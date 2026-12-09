@@ -6,10 +6,11 @@ import subprocess
 import shutil
 import tempfile
 from pathlib import Path
-from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from server.contracts import Invalid
+from . import assets as _assets
+from .assets import ensure_iced_fonts, verified_asset as _verified_asset
 from .client_build import TARGETS, build_capture, build_clients
 
 CORE = 'sing-box-1.14.2-windows-amd64'
@@ -31,10 +32,11 @@ RELEASE_ZIP = 'interconn-client-windows-x64.zip'
 
 def build_iced_ui(root):
     root = Path(root).resolve()
+    fonts_dir = ensure_iced_fonts(root)
     manifest = root / 'client/interconn-iced-ui/Cargo.toml'
     target = TARGETS['windows']
     target_dir = root / 'client/target'
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), INTERCONN_FONTS_DIR=str(fonts_dir))
     version = '1.85.1'
     env.update(RUSTUP_TOOLCHAIN=version)
     env.setdefault('RUSTUP_HOME', str(target_dir / 'rustup'))
@@ -59,27 +61,12 @@ def build_iced_ui(root):
     return target_dir / target / 'release' / ICED_UI
 
 
+urlopen = _assets.urlopen
+
+
 def verified_asset(cache, url, digest):
-    cache.mkdir(parents=True, exist_ok=True)
-    path = cache / url.rsplit('/', 1)[1]
-
-    def matches(candidate):
-        with candidate.open('rb') as src:
-            return hashlib.file_digest(src, 'sha256').hexdigest() == digest
-
-    if path.is_file() and matches(path):
-        return path
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
-        candidate = Path(tmp) / 'download'
-        try:
-            with urlopen(url, timeout=120) as src, candidate.open('wb') as dst:
-                shutil.copyfileobj(src, dst)
-        except OSError as exc:
-            raise Invalid(f'Download failed: {url} ({exc.reason if hasattr(exc, "reason") else exc}); check HTTPS_PROXY and retry') from exc
-        if not matches(candidate):
-            raise Invalid('SHA-256 mismatch for ' + path.name + '; no release published')
-        candidate.replace(path)
-    return path
+    _assets.urlopen = urlopen
+    return _verified_asset(cache, url, digest)
 
 
 def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):

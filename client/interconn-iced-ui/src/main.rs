@@ -4,15 +4,17 @@
 mod backend;
 mod chart;
 mod model;
+mod overlay_scrollable;
 mod theme;
 
 use backend::{BackendReply, SharedBroker};
 use chart::{update_chart_scale, ThroughputChart};
 use iced::font::Weight;
 use iced::widget::{
-    button, canvas, checkbox, column, container, horizontal_space, pick_list, row, scrollable,
-    lazy, stack, text_input, Column, Row, Space,
+    button, canvas, checkbox, column, container, horizontal_space, lazy, pick_list, row, stack,
+    text_input, Column, Row, Space,
 };
+use overlay_scrollable::{self as scrollable, scrollable};
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
     format_bytes, format_duration_ms, format_rate, now_epoch_ms,
@@ -3715,10 +3717,41 @@ struct GuiLogger {
     configured: &'static str,
 }
 
+fn parse_wgpu_adapter_info(msg: &str) -> Option<(String, String)> {
+    if !msg.contains("AdapterInfo") {
+        return None;
+    }
+    let name_start = msg.find("name: \"")? + "name: \"".len();
+    let rest = &msg[name_start..];
+    let mut name = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            name.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            name.push(ch);
+        }
+    }
+    let backend_start = msg.find("backend: ")? + "backend: ".len();
+    let backend: String = msg[backend_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if name.is_empty() || backend.is_empty() {
+        return None;
+    }
+    Some((backend, name))
+}
+
 impl log::Log for GuiLogger {
     fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
         let t = meta.target();
-        t == "interconn_renderer"
+        (meta.level() == log::Level::Info && t == "iced_wgpu::window::compositor")
             || (meta.level() <= log::Level::Warn
                 && (t.starts_with("iced_wgpu")
                     || t.starts_with("iced_renderer")
@@ -3732,19 +3765,24 @@ impl log::Log for GuiLogger {
             return;
         }
         let msg = record.args().to_string();
-        if record.target() == "interconn_renderer" {
-            let (backend, adapter) = msg.split_once('|').unwrap_or((msg.as_str(), "unknown"));
-            let _ = ACTIVE_RENDERER.set((backend.to_owned(), adapter.to_owned()));
-            backend::append_jsonl_log(
-                &self.exe,
-                "Info",
-                "gui",
-                "renderer.active",
-                &format!(
-                    "backend={backend} adapter={adapter} configured={}",
-                    self.configured
-                ),
-            );
+        if record.target() == "iced_wgpu::window::compositor" {
+            if let Some((backend, adapter)) = parse_wgpu_adapter_info(&msg) {
+                if ACTIVE_RENDERER
+                    .set((backend.clone(), adapter.clone()))
+                    .is_ok()
+                {
+                    backend::append_jsonl_log(
+                        &self.exe,
+                        "Info",
+                        "gui",
+                        "renderer.active",
+                        &format!(
+                            "backend={backend} adapter={adapter} configured={}",
+                            self.configured
+                        ),
+                    );
+                }
+            }
             return;
         }
         let level = match record.level() {
@@ -3787,6 +3825,25 @@ fn main() -> iced::Result {
     });
     let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Info);
+    if configured_renderer == RendererChoice::Software
+        || std::env::var("ICED_BACKEND").as_deref() == Ok("tiny-skia")
+    {
+        if ACTIVE_RENDERER
+            .set(("tiny-skia".into(), "CPU software".into()))
+            .is_ok()
+        {
+            backend::append_jsonl_log(
+                &exe,
+                "Info",
+                "gui",
+                "renderer.active",
+                &format!(
+                    "backend=tiny-skia adapter=CPU software configured={}",
+                    configured_renderer.key()
+                ),
+            );
+        }
+    }
     let diagnostic = exe.clone();
     let prior = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -4188,4 +4245,23 @@ fn traffic_process_column_filters_and_fits_min_window() {
             "columns overflowed table header at {w}x{h}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parses_iced_wgpu_adapter_info_log() {
+    let sample = r#"Selected: AdapterInfo {
+    name: "NVIDIA GeForce RTX 3060 Ti",
+    vendor: 4318,
+    device: 9353,
+    device_type: DiscreteGpu,
+    driver: "NVIDIA",
+    driver_info: "566.36",
+    backend: Vulkan,
+}"#;
+    assert_eq!(
+        parse_wgpu_adapter_info(sample),
+        Some(("Vulkan".into(), "NVIDIA GeForce RTX 3060 Ti".into()))
+    );
+    assert_eq!(parse_wgpu_adapter_info("unrelated log"), None);
 }

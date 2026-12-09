@@ -1,7 +1,7 @@
 //! Scrollables let users navigate an endless amount of content with a scrollbar.
 //!
 //! # Example
-//! ```no_run
+//! ```text
 //! # mod iced { pub mod widget { pub use iced_widget::*; } }
 //! # pub type State = ();
 //! # pub type Element<'a, Message> = iced_widget::core::Element<'a, Message, iced_widget::Theme, iced_widget::Renderer>;
@@ -19,26 +19,36 @@
 //!     ]).into()
 //! }
 //! ```
-use crate::container;
-use crate::core::border::{self, Border};
-use crate::core::event::{self, Event};
-use crate::core::keyboard;
-use crate::core::layout;
-use crate::core::mouse;
-use crate::core::overlay;
-use crate::core::renderer;
-use crate::core::time::{Duration, Instant};
-use crate::core::touch;
-use crate::core::widget;
-use crate::core::widget::operation::{self, Operation};
-use crate::core::widget::tree::{self, Tree};
-use crate::core::window;
-use crate::core::{
-    self, Background, Clipboard, Color, Element, Layout, Length, Padding,
-    Pixels, Point, Rectangle, Shell, Size, Theme, Vector, Widget,
+#![allow(dead_code)]
+use iced::advanced::layout;
+use iced::advanced::overlay;
+use iced::advanced::renderer;
+use iced::advanced::widget::operation::{self, Operation};
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::widget::{self, Widget};
+use iced::advanced::{self as core, Clipboard, Layout, Shell};
+use iced::border::{self, Border};
+use iced::event::{self, Event};
+use iced::keyboard;
+use iced::mouse;
+use iced::touch;
+use iced::widget::container;
+use iced::window;
+use iced::{
+    Background, Color, Element, Length, Padding, Pixels, Point, Rectangle,
+    Size, Theme, Vector,
 };
-use crate::runtime::task::{self, Task};
-use crate::runtime::Action;
+use std::time::{Duration, Instant};
+
+pub fn scrollable<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Scrollable<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    Scrollable::new(content)
+}
 
 pub use operation::scrollable::{AbsoluteOffset, RelativeOffset};
 
@@ -46,7 +56,7 @@ pub use operation::scrollable::{AbsoluteOffset, RelativeOffset};
 /// scrollbar.
 ///
 /// # Example
-/// ```no_run
+/// ```text
 /// # mod iced { pub mod widget { pub use iced_widget::*; } }
 /// # pub type State = ();
 /// # pub type Element<'a, Message> = iced_widget::core::Element<'a, Message, iced_widget::Theme, iced_widget::Renderer>;
@@ -68,13 +78,13 @@ pub use operation::scrollable::{AbsoluteOffset, RelativeOffset};
 pub struct Scrollable<
     'a,
     Message,
-    Theme = crate::Theme,
-    Renderer = crate::Renderer,
+    Theme = iced::Theme,
+    Renderer = iced::Renderer,
 > where
     Theme: Catalog,
     Renderer: core::Renderer,
 {
-    id: Option<Id>,
+    id: Option<widget::Id>,
     width: Length,
     height: Length,
     direction: Direction,
@@ -143,8 +153,8 @@ where
     }
 
     /// Sets the [`Id`] of the [`Scrollable`].
-    pub fn id(mut self, id: Id) -> Self {
-        self.id = Some(id);
+    pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -242,7 +252,6 @@ where
     }
 
     /// Sets the style class of the [`Scrollable`].
-    #[cfg(feature = "advanced")]
     #[must_use]
     pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
         self.class = class.into();
@@ -487,14 +496,14 @@ where
 
         operation.scrollable(
             state,
-            self.id.as_ref().map(|id| &id.0),
+            self.id.as_ref(),
             bounds,
             content_bounds,
             translation,
         );
 
         operation.container(
-            self.id.as_ref().map(|id| &id.0),
+            self.id.as_ref(),
             bounds,
             &mut |operation| {
                 self.content.as_widget().operate(
@@ -1066,7 +1075,16 @@ where
 
         let style = theme.style(&self.class, status);
 
-        container::draw_background(renderer, &style.container, layout.bounds());
+        if style.container.background.is_some() || style.container.border.width > 0.0 {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: style.container.border,
+                    shadow: style.container.shadow,
+                },
+                style.container.background.unwrap_or(Background::Color(Color::TRANSPARENT)),
+            );
+        }
 
         // Draw inner content
         if scrollbars.active() {
@@ -1322,51 +1340,7 @@ where
     }
 }
 
-/// The identifier of a [`Scrollable`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Id(widget::Id);
-
-impl Id {
-    /// Creates a custom [`Id`].
-    pub fn new(id: impl Into<std::borrow::Cow<'static, str>>) -> Self {
-        Self(widget::Id::new(id))
-    }
-
-    /// Creates a unique [`Id`].
-    ///
-    /// This function produces a different [`Id`] every time it is called.
-    pub fn unique() -> Self {
-        Self(widget::Id::unique())
-    }
-}
-
-impl From<Id> for widget::Id {
-    fn from(id: Id) -> Self {
-        id.0
-    }
-}
-
-/// Produces a [`Task`] that snaps the [`Scrollable`] with the given [`Id`]
-/// to the provided [`RelativeOffset`].
-pub fn snap_to<T>(id: Id, offset: RelativeOffset) -> Task<T> {
-    task::effect(Action::widget(operation::scrollable::snap_to(id.0, offset)))
-}
-
-/// Produces a [`Task`] that scrolls the [`Scrollable`] with the given [`Id`]
-/// to the provided [`AbsoluteOffset`].
-pub fn scroll_to<T>(id: Id, offset: AbsoluteOffset) -> Task<T> {
-    task::effect(Action::widget(operation::scrollable::scroll_to(
-        id.0, offset,
-    )))
-}
-
-/// Produces a [`Task`] that scrolls the [`Scrollable`] with the given [`Id`]
-/// by the provided [`AbsoluteOffset`].
-pub fn scroll_by<T>(id: Id, offset: AbsoluteOffset) -> Task<T> {
-    task::effect(Action::widget(operation::scrollable::scroll_by(
-        id.0, offset,
-    )))
-}
+pub use iced::widget::scrollable::{snap_to, Id};
 
 fn notify_scroll<Message>(
     state: &mut State,
@@ -1999,7 +1973,7 @@ impl Scrollbars {
 }
 
 pub(super) mod internals {
-    use crate::core::{Point, Rectangle};
+    use iced::{Point, Rectangle};
 
     use super::Anchor;
 

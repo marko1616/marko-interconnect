@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from server.contracts import Invalid
+from .assets import ensure_geoip_foreign, ensure_iced_fonts, find_sing_box
 from .client_build import build_capture, build_clients
 from .windows_release import build_windows_release
 from .paths import ROOT
@@ -40,6 +41,8 @@ MENU = [
         "diagnose",
         "Print the container's recorded tool-failure detail? It can contain node names and endpoints.",
     ),
+    ("Download verified build assets (fonts & GeoIP)", "fetch-assets",
+     "Download checksum-pinned UI fonts and GeoIP database locally?"),
     ("Build complete Windows x64 package (ZIP)", "windows-release",
      "Build all clients and download checksum-pinned runtime dependencies? No services or drivers are installed."),
     (
@@ -78,6 +81,18 @@ def menu():
                 migration_wizard(console, questionary)
             elif action in ("init", "render"):
                 console.print(str(initialize() if action == "init" else render()))
+            elif action == "fetch-assets":
+                fonts = ensure_iced_fonts(ROOT)
+                console.print(f"UI fonts ready: {fonts}", markup=False)
+                if find_sing_box():
+                    geoip = ensure_geoip_foreign(ROOT)
+                    console.print(f"GeoIP rule-set ready: {geoip}", markup=False)
+                else:
+                    console.print(
+                        "Local sing-box not found; skipped server/data/geoip-foreign.srs "
+                        "(built automatically inside Docker during `cli.py build`).",
+                        markup=False,
+                    )
             elif action == "windows-release":
                 console.print(build_windows_release(ROOT), markup=False)
             elif action == "build-capture":
@@ -213,6 +228,28 @@ def main():
             Console(stderr=True).print(
                 "Migration stopped: filesystem or encoding error. Retain any backup/secret recovery files; inspect settings before retrying."
             )
+            raise typer.Exit(1)
+
+    @app.command("fetch-assets")
+    def fetch_assets(
+        geoip: bool = typer.Option(True, "--geoip/--no-geoip"),
+    ):
+        """Download checksum-pinned UI fonts and (when sing-box is available) build geoip-foreign.srs."""
+        try:
+            fonts = ensure_iced_fonts(ROOT)
+            Console().print(f"UI fonts ready: {fonts}", markup=False)
+            if geoip:
+                if find_sing_box():
+                    srs = ensure_geoip_foreign(ROOT)
+                    Console().print(f"GeoIP rule-set ready: {srs}", markup=False)
+                else:
+                    Console().print(
+                        "Local sing-box not found; skipped server/data/geoip-foreign.srs "
+                        "(built automatically inside Docker during `cli.py build`).",
+                        markup=False,
+                    )
+        except (Invalid, OSError, subprocess.CalledProcessError) as exc:
+            Console(stderr=True).print(f"Asset fetch failed: {exc}", markup=False)
             raise typer.Exit(1)
 
     @app.command("windows-release")

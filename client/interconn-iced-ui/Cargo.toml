@@ -24,8 +24,6 @@ opt-level = 3
 [patch.crates-io]
 iced_graphics = { path = "vendor/iced_graphics" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
-iced_widget = { path = "vendor/iced_widget" }
-iced_winit = { path = "vendor/iced_winit" }
 winit = { path = "vendor/winit" }
 
 [dev-dependencies]

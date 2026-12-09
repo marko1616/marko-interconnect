@@ -67,3 +67,23 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     w.build_windows_release(root)
                 self.assertEqual(package.read_bytes(), original)
+
+    def test_ensure_iced_fonts_extracts_all_verified_ttfs(self):
+        from management import assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'fonts.zip'
+            with ZipFile(archive, 'w') as z:
+                for _, _, members in assets.FONT_ASSETS:
+                    for src_member, dst_name in members.items():
+                        z.writestr(src_member, f'font:{dst_name}'.encode())
+            with patch.object(assets, 'verified_asset', return_value=archive) as fetch:
+                fonts_dir = assets.ensure_iced_fonts(root)
+                self.assertEqual(fetch.call_count, len(assets.FONT_ASSETS))
+                for _, _, members in assets.FONT_ASSETS:
+                    for dst_name in members.values():
+                        self.assertEqual((fonts_dir / dst_name).read_bytes(), f'font:{dst_name}'.encode())
+                # Second call reuses extracted files without re-fetching.
+                assets.ensure_iced_fonts(root)
+                self.assertEqual(fetch.call_count, len(assets.FONT_ASSETS))

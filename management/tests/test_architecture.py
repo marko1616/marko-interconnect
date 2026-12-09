@@ -54,7 +54,9 @@ class ArchitectureTests(unittest.TestCase):
     def test_assets_and_launchers_follow_component_layout(self):
         self.assertFalse((ROOT / 'service.py').exists())
         self.assertFalse((ROOT / 'application_policy.py').exists())
-        self.assertTrue((ROOT / 'server/data/geoip-foreign.srs').is_file())
+        self.assertTrue((ROOT / 'server/geoip_build.py').is_file())
         self.assertTrue((ROOT / 'server/templates/private-config/settings.json').is_file())
-        self.assertIn('COPY server/ /app/server/', (ROOT / 'Dockerfile').read_text())
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        self.assertIn('COPY server/ /app/server/', dockerfile)
+        self.assertIn('server.geoip_build', dockerfile)
         self.assertIn('[CMD, python3, -m, server, health]', (ROOT / 'compose.yml').read_text())

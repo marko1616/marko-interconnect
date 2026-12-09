@@ -6,7 +6,8 @@
 __pycache__/
 *.pyc
 
-# Reproducible client build output / private client state
+# Reproducible build outputs / downloaded assets / private client state
+/server/data/geoip-foreign.srs
 client/target/
 dist/
 client-state/
