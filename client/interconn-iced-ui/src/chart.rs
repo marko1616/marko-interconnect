@@ -43,22 +43,11 @@ pub fn nice_scale_ceil(peak_bps: f64) -> f64 {
     target
 }
 
-/// Smooth Y-axis scaling with instant rise on peaks and gentle decay when spikes roll off.
-pub fn update_chart_scale(current: f64, window_peak: f64) -> f64 {
-    let desired = nice_scale_ceil(window_peak);
-    if current <= 0.0 || desired > current {
-        desired
-    } else if desired < current {
-        // Decay smoothly toward the lower nice step (never snaps jarringly on a single quiet tick).
-        let blended = current * 0.72 + desired * 0.28;
-        if (blended - desired) <= desired * 0.12 {
-            desired
-        } else {
-            blended
-        }
-    } else {
-        current
-    }
+/// Y-axis ceiling for the 60 s window: always one of the clean steps.
+/// It changes only when the window peak crosses into another step, never
+/// by per-sample interpolation, so old samples are not re-stretched.
+pub fn update_chart_scale(_current: f64, window_peak: f64) -> f64 {
+    nice_scale_ceil(window_peak)
 }
 
 pub fn sample_rates(
@@ -139,98 +128,78 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
             });
         }
 
-        let draw_series = |frame: &mut Frame, data: &[f64], color: Color, fill_alpha: f32| {
-            let base_y = pad_top + h;
-            match data {
-                [] => return,
-                [sample] => {
-                    let norm = (sample / max_val).clamp(0.0, 1.0) as f32;
-                    let point = Point::new(pad_left + w - 2.0, base_y - 2.0 - norm * (h - 4.0));
-                    frame.fill(&Path::circle(point, 2.0), color);
-                    return;
-                }
-                _ => {}
-            }
-            let n = data.len();
-            let step_x = w / (crate::MAX_HISTORY_SAMPLES - 1) as f32;
-            let start_x = pad_left + w - (n - 1) as f32 * step_x;
-
-            let points: Vec<Point> = data
-                .iter()
+        let base_y = pad_top + h;
+        let step_x = w / (crate::MAX_HISTORY_SAMPLES - 1) as f32;
+        let points_of = |data: &[f64]| -> Vec<Point> {
+            let start_x = pad_left + w - data.len().saturating_sub(1) as f32 * step_x;
+            data.iter()
                 .enumerate()
                 .map(|(i, &val)| {
-                    let x = start_x + i as f32 * step_x;
                     let norm = (val / max_val).clamp(0.0, 1.0) as f32;
-                    // Keep active baseline slightly above base_y so fill polygon always has height >= 1.5px.
-                    let y = (base_y - norm * (h - 3.0)).min(base_y - 1.2);
-                    Point::new(x, y)
+                    // Inset by the stroke width so a zero or full-scale line stays visible.
+                    Point::new(start_x + i as f32 * step_x, base_y - 1.5 - norm * (h - 3.0))
                 })
-                .collect();
-
-            let has_activity = data.iter().any(|&v| v > 0.5);
-
-            // Smooth area fill under curve (guaranteed non-zero height >= 1.2px)
-            let area_path = Path::new(|b| {
-                b.move_to(Point::new(start_x, base_y));
-                for (i, pt) in points.iter().enumerate() {
-                    if i == 0 {
-                        b.line_to(*pt);
-                    } else {
-                        let prev = points[i - 1];
-                        let mid_x = (prev.x + pt.x) * 0.5;
-                        b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, pt.y), *pt);
-                    }
-                }
-                b.line_to(Point::new(pad_left + w, base_y));
-                b.close();
-            });
-            frame.fill(
-                &area_path,
-                Color {
-                    a: if has_activity { fill_alpha } else { 0.05 },
-                    ..color
-                },
-            );
-
-            // Smooth curve stroke; ensure path bounding box height >= 1.0px so tiny_skia never drops flat lines.
-            let line_path = Path::new(|b| {
-                for (i, pt) in points.iter().enumerate() {
-                    let mut p = *pt;
-                    if !has_activity && i == 0 {
-                        p.y -= 1.0;
-                    }
-                    if i == 0 {
-                        b.move_to(p);
-                    } else {
-                        let prev = points[i - 1];
-                        let mid_x = (prev.x + p.x) * 0.5;
-                        b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, p.y), p);
-                    }
-                }
-            });
-            frame.stroke(
-                &line_path,
-                Stroke::default()
-                    .with_color(Color {
-                        a: if has_activity { 0.95 } else { 0.35 },
-                        ..color
-                    })
-                    .with_width(2.0),
-            );
-
-            // Live rightmost indicator dot
-            if let Some(&last) = points.last() {
-                if has_activity {
-                    let halo = Path::circle(last, 4.5);
-                    frame.fill(&halo, Color { a: 0.22, ..color });
-                    let dot = Path::circle(last, 2.5);
-                    frame.fill(&dot, color);
+                .collect()
+        };
+        let curve = |b: &mut canvas::path::Builder, points: &[Point]| {
+            for (i, pt) in points.iter().enumerate() {
+                if i == 0 {
+                    b.move_to(*pt);
+                } else {
+                    let prev = points[i - 1];
+                    let mid_x = (prev.x + pt.x) * 0.5;
+                    b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, pt.y), *pt);
                 }
             }
         };
+        let fill_series = |frame: &mut Frame, points: &[Point], color: Color, alpha: f32| {
+            if points.len() < 2 {
+                return;
+            }
+            let area = Path::new(|b| {
+                curve(b, points);
+                b.line_to(Point::new(points[points.len() - 1].x, base_y));
+                b.line_to(Point::new(points[0].x, base_y));
+                b.close();
+            });
+            frame.fill(&area, Color { a: alpha, ..color });
+        };
+        let stroke_series = |frame: &mut Frame, points: &[Point], color: Color, dashed: bool| {
+            if points.len() >= 2 {
+                let line = Path::new(|b| {
+                    curve(b, points);
+                    // iced_tiny_skia culls strokes by the centre-line bounds without
+                    // the stroke width; a flat line has zero-height bounds and is
+                    // silently dropped. A zero-length segment spanning the plot
+                    // height gives every series real bounds and draws nothing.
+                    let anchor = points[points.len() - 1].x;
+                    b.move_to(Point::new(anchor, pad_top));
+                    b.line_to(Point::new(anchor, pad_top));
+                    b.move_to(Point::new(anchor, base_y));
+                    b.line_to(Point::new(anchor, base_y));
+                });
+                let segments: &[f32] = if dashed { &[6.0, 4.0] } else { &[] };
+                frame.stroke(
+                    &line,
+                    Stroke {
+                        line_dash: canvas::LineDash { segments, offset: 0 },
+                        ..Stroke::default().with_color(color).with_width(2.0)
+                    },
+                );
+            }
+            if let Some(&last) = points.last() {
+                frame.fill(&Path::circle(last, 4.5), Color { a: 0.22, ..color });
+                frame.fill(&Path::circle(last, 2.5), color);
+            }
+        };
 
-        draw_series(&mut frame, &self.down_history, self.palette.primary, 0.16);
-        draw_series(&mut frame, &self.up_history, self.palette.success, 0.14);
+        let down = points_of(&self.down_history);
+        let up = points_of(&self.up_history);
+        // Fills first, then lines, so neither series' fill can cover the other line.
+        fill_series(&mut frame, &down, self.palette.primary, 0.14);
+        fill_series(&mut frame, &up, self.palette.success, 0.10);
+        stroke_series(&mut frame, &down, self.palette.primary, false);
+        stroke_series(&mut frame, &up, self.palette.success, true);
 
         vec![frame.into_geometry()]
     }
@@ -265,15 +234,71 @@ mod tests {
     }
 
     #[test]
-    fn scale_rises_immediately_and_decays_smoothly() {
-        let up = update_chart_scale(50.0 * KB, 400.0 * KB);
-        assert_eq!(up, 500.0 * KB);
-        let decay1 = update_chart_scale(up, 20.0 * KB);
-        assert!(decay1 < up && decay1 > 25.0 * KB);
-        let mut s = decay1;
-        for _ in 0..20 {
-            s = update_chart_scale(s, 20.0 * KB);
+    fn scale_changes_only_between_clean_steps() {
+        assert_eq!(update_chart_scale(50.0 * KB, 400.0 * KB), 500.0 * KB);
+        assert_eq!(update_chart_scale(500.0 * KB, 20.0 * KB), 25.0 * KB);
+        assert_eq!(update_chart_scale(25.0 * KB, 21.0 * KB), 25.0 * KB);
+    }
+}
+
+#[cfg(test)]
+mod render_probe {
+    use super::*;
+    use iced::advanced::graphics::geometry::Renderer as _;
+    use iced::advanced::graphics::Viewport;
+    use iced::widget::canvas::Program;
+
+    /// Rasterizes the chart through the same iced_tiny_skia path the Windows
+    /// build uses and counts opaque pixels of each series colour.
+    fn render(down: Vec<f64>, up: Vec<f64>, height: u32) -> (usize, usize) {
+        let palette = crate::theme::Palette::light();
+        let peak = down.iter().chain(&up).copied().fold(0.0, f64::max);
+        let chart = ThroughputChart { down_history: down, up_history: up, y_scale: update_chart_scale(0.0, peak), palette };
+        let w = 600u32;
+        let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(w as f32, height as f32));
+        for g in <ThroughputChart as Program<()>>::draw(&chart, &(), &renderer, &Theme::Light, bounds, mouse::Cursor::Unavailable) {
+            renderer.draw_geometry(g);
         }
-        assert_eq!(s, 25.0 * KB);
+        let mut pixmap = tiny_skia::Pixmap::new(w, height).unwrap();
+        let mut mask = tiny_skia::Mask::new(w, height).unwrap();
+        let viewport = Viewport::with_physical_size(Size::new(w, height), 1.0);
+        renderer.draw::<&str>(&mut pixmap.as_mut(), &mut mask, &viewport, &[bounds], Color::WHITE, &[]);
+        // The surface may be RGBA or BGRA; accept either channel order.
+        let near = |c: &tiny_skia::PremultipliedColorU8, (r, g, b): (u8, u8, u8)| {
+            let d = |x: u8, y: u8| (x as i32 - y as i32).abs() < 24;
+            d(c.green(), g) && ((d(c.red(), r) && d(c.blue(), b)) || (d(c.red(), b) && d(c.blue(), r)))
+        };
+        if let Ok(dir) = std::env::var("CHART_PROBE_DIR") {
+            let _ = pixmap.save_png(format!("{dir}/chart-{}.png", chart.down_history.len() * 1000 + (peak as usize % 997)));
+        }
+        let px = pixmap.pixels();
+        (px.iter().filter(|c| near(c, (37, 99, 235))).count(), px.iter().filter(|c| near(c, (16, 185, 129))).count())
+    }
+
+    #[test]
+    fn both_series_lines_are_rasterized_including_flat_and_idle() {
+        let ramp: Vec<f64> = (0..20).map(|i| 1000.0 + i as f64 * 400.0).collect();
+        let half: Vec<f64> = ramp.iter().map(|v| v * 0.5).collect();
+        let flat_hi = vec![20_000.0; 20];
+        let flat_lo = vec![300.0; 20];
+        let zero = vec![0.0; 20];
+        for (name, down, up) in [
+            ("ramp/half", ramp.clone(), half),
+            ("flat_hi/flat_lo", flat_hi.clone(), flat_lo),
+            ("flat_hi/flat_hi", flat_hi.clone(), flat_hi.clone()),
+            ("flat_hi/zero", flat_hi, zero.clone()),
+            ("zero/zero", zero.clone(), zero.clone()),
+            ("ramp/zero", ramp, zero),
+        ] {
+            let (blue, green) = render(down, up, crate::CHART_HEIGHT as u32);
+            eprintln!("{name:16} down(blue)={blue:5} up(green)={green:5}");
+            // A 2 px line across 19 sample gaps is ~380 px; dashed is ~60% of that.
+            // Identical series: the dashed upload line sits on the solid download
+            // line, so download shows through the dash gaps only.
+            let min_blue = if matches!(name, "flat_hi/flat_hi" | "zero/zero") { 30 } else { 150 };
+            assert!(blue > min_blue, "{name}: download line missing ({blue} px)");
+            assert!(green > 100, "{name}: upload line missing ({green} px)");
+        }
     }
 }
