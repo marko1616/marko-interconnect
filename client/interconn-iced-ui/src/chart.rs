@@ -4,6 +4,7 @@ use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use std::time::Instant;
 
 /// Clean human-friendly Y-axis ceilings (bytes/sec):
 /// 4 KB/s, 10 KB/s, 25 KB/s, 50 KB/s, 100 KB/s, 250 KB/s, 500 KB/s,
@@ -58,6 +59,20 @@ pub fn update_chart_scale(current: f64, window_peak: f64) -> f64 {
     } else {
         current
     }
+}
+
+pub fn sample_rates(
+    (previous_time, previous_up, previous_down): (Instant, u64, u64),
+    (time, up, down): (Instant, u64, u64),
+) -> Option<(f64, f64)> {
+    let seconds = time.checked_duration_since(previous_time)?.as_secs_f64();
+    if seconds == 0.0 {
+        return None;
+    }
+    Some((
+        up.checked_sub(previous_up)? as f64 / seconds,
+        down.checked_sub(previous_down)? as f64 / seconds,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -125,18 +140,26 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
         }
 
         let draw_series = |frame: &mut Frame, data: &[f64], color: Color, fill_alpha: f32| {
-            if data.len() < 2 {
-                return;
+            let base_y = pad_top + h;
+            match data {
+                [] => return,
+                [sample] => {
+                    let norm = (sample / max_val).clamp(0.0, 1.0) as f32;
+                    let point = Point::new(pad_left + w - 2.0, base_y - 2.0 - norm * (h - 4.0));
+                    frame.fill(&Path::circle(point, 2.0), color);
+                    return;
+                }
+                _ => {}
             }
             let n = data.len();
-            let step_x = w / (n - 1) as f32;
-            let base_y = pad_top + h;
+            let step_x = w / (crate::MAX_HISTORY_SAMPLES - 1) as f32;
+            let start_x = pad_left + w - (n - 1) as f32 * step_x;
 
             let points: Vec<Point> = data
                 .iter()
                 .enumerate()
                 .map(|(i, &val)| {
-                    let x = pad_left + i as f32 * step_x;
+                    let x = start_x + i as f32 * step_x;
                     let norm = (val / max_val).clamp(0.0, 1.0) as f32;
                     // Keep active baseline slightly above base_y so fill polygon always has height >= 1.5px.
                     let y = (base_y - norm * (h - 3.0)).min(base_y - 1.2);
@@ -148,18 +171,14 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
 
             // Smooth area fill under curve (guaranteed non-zero height >= 1.2px)
             let area_path = Path::new(|b| {
-                b.move_to(Point::new(pad_left, base_y));
+                b.move_to(Point::new(start_x, base_y));
                 for (i, pt) in points.iter().enumerate() {
                     if i == 0 {
                         b.line_to(*pt);
                     } else {
                         let prev = points[i - 1];
                         let mid_x = (prev.x + pt.x) * 0.5;
-                        b.bezier_curve_to(
-                            Point::new(mid_x, prev.y),
-                            Point::new(mid_x, pt.y),
-                            *pt,
-                        );
+                        b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, pt.y), *pt);
                     }
                 }
                 b.line_to(Point::new(pad_left + w, base_y));
@@ -185,11 +204,7 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
                     } else {
                         let prev = points[i - 1];
                         let mid_x = (prev.x + p.x) * 0.5;
-                        b.bezier_curve_to(
-                            Point::new(mid_x, prev.y),
-                            Point::new(mid_x, p.y),
-                            p,
-                        );
+                        b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, p.y), p);
                     }
                 }
             });
@@ -224,6 +239,22 @@ impl<Message> canvas::Program<Message> for ThroughputChart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_requires_elapsed_time_and_monotonic_counters() {
+        let start = Instant::now();
+        let later = start + std::time::Duration::from_secs(2);
+        assert_eq!(
+            sample_rates((start, 10, 20), (later, 10, 20)),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            sample_rates((start, 10, 20), (later, 30, 60)),
+            Some((10.0, 20.0))
+        );
+        assert_eq!(sample_rates((start, 10, 20), (later, 0, 40)), None);
+        assert_eq!(sample_rates((start, 10, 20), (start, 10, 20)), None);
+    }
 
     #[test]
     fn nice_scale_snaps_to_clean_human_steps() {

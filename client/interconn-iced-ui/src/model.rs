@@ -12,7 +12,7 @@ pub enum NavPage {
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Trace = 0,
     Debug = 1,
@@ -228,9 +228,8 @@ pub struct TrafficSnapshot {
 
 impl TrafficSnapshot {
     pub fn parse(v: &Value) -> Option<Self> {
-        if !v.is_object() {
-            return None;
-        }
+        let upload_bytes = v["upload_bytes"].as_u64()?;
+        let download_bytes = v["download_bytes"].as_u64()?;
         let connections = v["connections"]
             .as_array()
             .map(|arr| {
@@ -249,8 +248,8 @@ impl TrafficSnapshot {
             })
             .unwrap_or_default();
         Some(Self {
-            upload_bytes: v["upload_bytes"].as_u64().unwrap_or(0),
-            download_bytes: v["download_bytes"].as_u64().unwrap_or(0),
+            upload_bytes,
+            download_bytes,
             active_connections: v["active_connections"].as_u64().unwrap_or(0),
             total_connections: v["total_connections"].as_u64().unwrap_or(0),
             connections,
@@ -258,17 +257,29 @@ impl TrafficSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Hash)]
 pub struct LogEntry {
-    pub seq: u64,
     pub time_hms: String,
     pub level: LogLevel,
     pub component: String,
     pub event: String,
     pub message: String,
+    pub level_text: String,
+    pub component_text: String,
+    pub body_text: String,
 }
 
 impl LogEntry {
+    pub fn new(ms: u64, level: LogLevel, component: String, event: String, message: String) -> Self {
+        let level_text = format!("{:<5}", level.label().to_ascii_uppercase());
+        let component_text = format!("[{component}]");
+        let body_text = format!("{event} {message}");
+        Self {
+            time_hms: format_utc_hms_from_ms(ms), level, component, event, message,
+            level_text, component_text, body_text,
+        }
+    }
+
     pub fn clean_message(raw: &str) -> String {
         // Strip redundant duplicate `tun_event utc=...` prefix from capture lines so logs read cleanly.
         if let Some(rest) = raw.strip_prefix("tun_event ") {
@@ -282,14 +293,7 @@ impl LogEntry {
     }
 
     pub fn formatted_line(&self) -> String {
-        format!(
-            "{} {:<5} [{}] {} {}",
-            self.time_hms,
-            self.level.label().to_ascii_uppercase(),
-            self.component,
-            self.event,
-            self.message
-        )
+        format!("{} {} {} {}", self.time_hms, self.level_text, self.component_text, self.body_text)
     }
 }
 

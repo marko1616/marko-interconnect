@@ -11,11 +11,11 @@ use chart::{update_chart_scale, ThroughputChart};
 use iced::font::Weight;
 use iced::widget::{
     button, canvas, checkbox, column, container, horizontal_space, pick_list, row, scrollable,
-    text_input, Column, Row, Space,
+    lazy, stack, text_input, Column, Row, Space,
 };
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
-    format_bytes, format_duration_ms, format_rate, format_utc_hms_from_ms, now_epoch_ms,
+    format_bytes, format_duration_ms, format_rate, now_epoch_ms,
     parse_candidates, validate_mixed_inputs, DraftMixed, DraftSettings, LogEntry, LogLevel,
     NavPage, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
 };
@@ -226,6 +226,7 @@ struct InterconnApp {
     closing: bool,
     switching_mode: bool,
     status_started: Option<Instant>,
+    status_failure: Option<(Instant, String)>,
     lock_notice: Option<String>,
     next_poll: Option<Instant>,
     lock_failures: u32,
@@ -246,12 +247,6 @@ impl InterconnApp {
     fn boot(exe: PathBuf) -> (Self, Task<Message>) {
         let draft = backend::load_draft(&exe);
         let saved_level = LogLevel::parse(&backend::load_view_log_level(&exe));
-        let mut down_history = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
-        let mut up_history = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
-        for _ in 0..MAX_HISTORY_SAMPLES {
-            down_history.push_back(0.0);
-            up_history.push_back(0.0);
-        }
 
         let mut app = Self {
             exe: exe.clone(),
@@ -312,8 +307,8 @@ impl InterconnApp {
             proxy_search: String::new(),
 
             traffic: TrafficSnapshot::default(),
-            down_history,
-            up_history,
+            down_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
+            up_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             chart_y_scale: 4096.0,
             last_traffic_sample: None,
             current_down_rate: 0.0,
@@ -337,6 +332,7 @@ impl InterconnApp {
             closing: false,
             switching_mode: false,
             status_started: None,
+            status_failure: None,
             lock_notice: None,
             next_poll: None,
             lock_failures: 0,
@@ -376,14 +372,7 @@ impl InterconnApp {
         if self.logs.len() >= MAX_LOGS_RETAINED {
             self.logs.pop_front();
         }
-        self.logs.push_back(LogEntry {
-            seq: 0,
-            time_hms: format_utc_hms_from_ms(ms),
-            level,
-            component: component.to_owned(),
-            event: event.to_owned(),
-            message,
-        });
+        self.logs.push_back(LogEntry::new(ms, level, component.into(), event.into(), message));
         self.refresh_log_rows();
     }
 
@@ -1157,6 +1146,18 @@ impl InterconnApp {
         })
     }
 
+    fn report_status_failure(&mut self, error: &str) {
+        self.clear_throughput();
+        let now = Instant::now();
+        if self.status_failure.as_ref().is_some_and(|(time, previous)|
+            previous == error && now.duration_since(*time) < Duration::from_secs(60)
+        ) {
+            return;
+        }
+        self.status_failure = Some((now, error.to_owned()));
+        self.push_local_log(LogLevel::Warn, "gui", "status.failed", error);
+    }
+
     fn handle_task_finished(
         &mut self,
         kind: String,
@@ -1173,6 +1174,7 @@ impl InterconnApp {
                 self.connected_preview = false;
                 self.editing_credentials = false;
                 self.forward_running = false;
+                self.clear_throughput();
                 self.wg_running = false;
                 self.lock_notice = None;
                 self.next_poll = None;
@@ -1212,7 +1214,11 @@ impl InterconnApp {
         let reply = match result {
             Ok(r) => r,
             Err(e) => {
-                self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.error"), e.clone());
+                if kind == "status" {
+                    self.report_status_failure(&e);
+                } else {
+                    self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.error"), e.clone());
+                }
                 if !is_bg {
                     self.banner = Some((
                         BannerKind::Danger,
@@ -1230,7 +1236,11 @@ impl InterconnApp {
             } else {
                 reply.error.clone()
             };
-            self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.failed"), err.clone());
+            if kind == "status" {
+                self.report_status_failure(&err);
+            } else {
+                self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.failed"), err.clone());
+            }
             if err.to_ascii_lowercase().contains("recover") {
                 self.recovery_needed = true;
             }
@@ -1385,6 +1395,7 @@ impl InterconnApp {
                 );
             }
             "install" => {
+                self.clear_throughput();
                 self.installed = true;
                 self.connected_preview = false;
                 self.editing_credentials = false;
@@ -1435,6 +1446,7 @@ impl InterconnApp {
                 self.connected_preview = false;
                 self.editing_credentials = false;
                 self.forward_running = false;
+                self.clear_throughput();
                 self.wg_running = false;
                 self.nodes = None;
                 self.token_input.clear();
@@ -1447,6 +1459,9 @@ impl InterconnApp {
                 return self.update(Message::RescanUplinks);
             }
             "status" => {
+                if self.status_failure.take().is_some() {
+                    self.push_local_log(LogLevel::Info, "gui", "status.recovered", "Status queries are responding again");
+                }
                 let was_running = self.forward_running;
                 let start = Instant::now();
                 self.apply_status(&v);
@@ -1639,53 +1654,33 @@ impl InterconnApp {
             }
         }
 
-        // Update real-time traffic snapshot & throughput chart
-        if let Some(snap) = TrafficSnapshot::parse(&v["traffic"]) {
+        // The first valid snapshot is a baseline, not a zero-rate measurement.
+        let snap = TrafficSnapshot::parse(&v["traffic"]);
+        if let Some(sample) = snap.as_ref().filter(|_| self.forward_running) {
             let now = Instant::now();
-            if let Some((prev_t, prev_up, prev_down)) = self.last_traffic_sample {
-                let dt = now.duration_since(prev_t).as_secs_f64().max(0.2);
-                let du = snap.upload_bytes.saturating_sub(prev_up) as f64 / dt;
-                let dd = snap.download_bytes.saturating_sub(prev_down) as f64 / dt;
-                self.current_up_rate = du;
-                self.current_down_rate = dd;
-                if self.down_history.len() >= MAX_HISTORY_SAMPLES {
-                    self.down_history.pop_front();
+            let counters = (now, sample.upload_bytes, sample.download_bytes);
+            if let Some(previous) = self.last_traffic_sample.replace(counters) {
+                if let Some((up, down)) = chart::sample_rates(previous, counters) {
+                    self.current_up_rate = up;
+                    self.current_down_rate = down;
+                    if self.up_history.len() >= MAX_HISTORY_SAMPLES {
+                        self.up_history.pop_front();
+                        self.down_history.pop_front();
+                    }
+                    self.up_history.push_back(up);
+                    self.down_history.push_back(down);
+                    let peak = self.up_history.iter().chain(&self.down_history).copied().fold(0.0, f64::max);
+                    self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
+                } else {
+                    self.clear_throughput();
+                    self.last_traffic_sample = Some(counters);
                 }
-                if self.up_history.len() >= MAX_HISTORY_SAMPLES {
-                    self.up_history.pop_front();
-                }
-                self.down_history.push_back(dd);
-                self.up_history.push_back(du);
-                let peak = self
-                    .down_history
-                    .iter()
-                    .chain(self.up_history.iter())
-                    .copied()
-                    .fold(0.0_f64, f64::max);
-                self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
             }
-            self.last_traffic_sample = Some((now, snap.upload_bytes, snap.download_bytes));
-            self.traffic = snap;
-            self.refresh_traffic_rows();
-        } else if !self.forward_running {
-            self.current_down_rate = 0.0;
-            self.current_up_rate = 0.0;
-            if self.down_history.len() >= MAX_HISTORY_SAMPLES {
-                self.down_history.pop_front();
-            }
-            if self.up_history.len() >= MAX_HISTORY_SAMPLES {
-                self.up_history.pop_front();
-            }
-            self.down_history.push_back(0.0);
-            self.up_history.push_back(0.0);
-            let peak = self
-                .down_history
-                .iter()
-                .chain(self.up_history.iter())
-                .copied()
-                .fold(0.0_f64, f64::max);
-            self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
+        } else {
+            self.clear_throughput();
         }
+        self.traffic = snap.unwrap_or_default();
+        self.refresh_traffic_rows();
 
         // Ingest structured backend log events
         let pid = v["log_pid"].as_u64().unwrap_or(0);
@@ -1698,9 +1693,9 @@ impl InterconnApp {
             if let Some(first) = arr.first().and_then(|x| x["seq"].as_u64()) {
                 let next = self.last_log_seq.saturating_add(1);
                 if first > next && !self.log_paused {
-                    batch.push(LogEntry { seq: next, time_hms: format_utc_hms_from_ms(now_epoch_ms()),
-                        level: LogLevel::Warn, component: "broker".into(), event: "log.mirror_dropped".into(),
-                        message: format!("{} events fell out of the status mirror (seq {}–{}); see broker.jsonl.", first-next, next, first-1) });
+                    batch.push(LogEntry::new(now_epoch_ms(), LogLevel::Warn, "broker".into(),
+                        "log.mirror_dropped".into(),
+                        format!("{} events fell out of the status mirror (seq {}–{}); see broker.jsonl.", first-next, next, first-1)));
                 }
             }
             for item in arr {
@@ -1719,14 +1714,7 @@ impl InterconnApp {
                     self.error_count += 1;
                 }
                 if !self.log_paused {
-                    batch.push(LogEntry {
-                        seq,
-                        time_hms: format_utc_hms_from_ms(ms),
-                        level,
-                        component,
-                        event,
-                        message,
-                    });
+                    batch.push(LogEntry::new(ms, level, component, event, message));
                 }
             }
             if !batch.is_empty() {
@@ -1746,6 +1734,36 @@ impl InterconnApp {
                     format!("{summary}\n{diagnostic}")));
             }
         }
+    }
+
+    fn clear_throughput(&mut self) {
+        self.last_traffic_sample = None;
+        self.up_history.clear();
+        self.down_history.clear();
+        self.current_up_rate = 0.0;
+        self.current_down_rate = 0.0;
+        self.chart_y_scale = 4096.0;
+    }
+
+    fn displayed_rate(&self, rate: f64) -> String {
+        if self.down_history.is_empty() || !self.forward_running { "—".into() } else { format_rate(rate) }
+    }
+
+    fn throughput_plot(&self, p: Palette, height: f32) -> Element<'_, Message> {
+        let running = self.forward_running;
+        let plot = canvas(ThroughputChart {
+            down_history: if running { self.down_history.iter().copied().collect() } else { Vec::new() },
+            up_history: if running { self.up_history.iter().copied().collect() } else { Vec::new() },
+            y_scale: self.chart_y_scale,
+            palette: p,
+        }).width(Length::Fill).height(Length::Fixed(height));
+        let mut layers = stack([plot.into()]);
+        if !running || self.down_history.is_empty() {
+            let label = if running { "Waiting for traffic samples…" } else { "Forward is stopped" };
+            layers = layers.push(container(text(label).size(12).color(p.text_secondary))
+                .center_x(Length::Fill).center_y(Length::Fixed(height)));
+        }
+        layers.into()
     }
 
     fn refresh_log_rows(&mut self) {
@@ -2535,13 +2553,13 @@ impl InterconnApp {
         let kpi_row = row![
             metric_card(
                 "Download",
-                format_rate(self.current_down_rate),
+                self.displayed_rate(self.current_down_rate),
                 format!("Total: {}", format_bytes(self.traffic.download_bytes)),
                 p.primary,
             ),
             metric_card(
                 "Upload",
-                format_rate(self.current_up_rate),
+                self.displayed_rate(self.current_up_rate),
                 format!("Total: {}", format_bytes(self.traffic.upload_bytes)),
                 p.success,
             ),
@@ -2576,14 +2594,7 @@ impl InterconnApp {
                     .align_y(Alignment::Center),
                 ]
                 .align_y(Alignment::Center),
-                canvas(ThroughputChart {
-                    down_history: self.down_history.iter().copied().collect(),
-                    up_history: self.up_history.iter().copied().collect(),
-                    y_scale: self.chart_y_scale,
-                    palette: p,
-                })
-                .width(Length::Fill)
-                .height(Length::Fixed(88.0)),
+                self.throughput_plot(p, 88.0),
             ]
             .spacing(6),
         )
@@ -2809,8 +2820,8 @@ impl InterconnApp {
         };
 
         let kpis = row![
-            stat("Download Speed", format_rate(self.current_down_rate), p.primary),
-            stat("Upload Speed", format_rate(self.current_up_rate), p.success),
+            stat("Download Speed", self.displayed_rate(self.current_down_rate), p.primary),
+            stat("Upload Speed", self.displayed_rate(self.current_up_rate), p.success),
             stat(
                 "Total Transfer",
                 format!(
@@ -2847,14 +2858,7 @@ impl InterconnApp {
                     .align_y(Alignment::Center),
                 ]
                 .align_y(Alignment::Center),
-                canvas(ThroughputChart {
-                    down_history: self.down_history.iter().copied().collect(),
-                    up_history: self.up_history.iter().copied().collect(),
-                    y_scale: self.chart_y_scale,
-                    palette: p,
-                })
-                .width(Length::Fill)
-                .height(Length::Fixed(148.0)),
+                self.throughput_plot(p, 148.0),
             ]
             .spacing(8),
         )
@@ -3013,64 +3017,49 @@ impl InterconnApp {
         .align_y(Alignment::Center);
 
         let filtered = &self.log_rows;
-        let mut lines_col = Column::new();
         let range = self.log_viewport.range(filtered.len(), LOG_ROW);
-        if filtered.is_empty() {
-            lines_col = lines_col.push(
-                container(
-                    text("No log entries match the current level and search filter. (Click any log line to copy it.)")
-                        .size(12)
-                        .color(p.text_muted),
-                )
-                .padding(16),
-            );
-        } else {
-            lines_col = lines_col.push(Space::with_height(range.start as f32 * LOG_ROW));
-            for &index in &filtered[range.clone()] {
-                let entry = &self.logs[index];
-                let lvl_color = match entry.level {
-                    LogLevel::Error => p.danger,
-                    LogLevel::Warn => p.warning,
-                    LogLevel::Info => p.info_log,
-                    LogLevel::Debug => p.primary,
-                    LogLevel::Trace | LogLevel::Off => p.text_muted,
-                };
-                let full_line = entry.formatted_line();
-                let mono = self.mono_font.font();
-                let row_view = row![
-                    text(&entry.time_hms)
-                        .size(11.5)
-                        .font(mono)
-                        .color(p.text_muted),
-                    text(format!("{:<5}", entry.level.label().to_ascii_uppercase()))
-                        .size(11.5)
-                        .font(mono)
-                        .color(lvl_color),
-                    text(format!("[{}]", entry.component))
-                        .size(11.5)
-                        .font(mono)
-                        .color(p.text_secondary),
-                    text(format!("{} {}", entry.event, entry.message))
-                        .size(12)
-                        .font(mono)
-                        .color(p.text_primary)
-                        .width(Length::Fill),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Start);
+        let visible: Vec<_> = filtered[range.clone()].iter().map(|&index| &self.logs[index]).collect();
+        let mono = self.mono_font;
+        let lines = lazy(
+            (visible, mono.key(), self.dark_mode),
+            move |(entries, _, _)| -> Element<'static, Message> {
+                let mut column = Column::new();
+                if entries.is_empty() {
+                    return column.push(container(
+                        text("No log entries match the current level and search filter. (Click any log line to copy it.)")
+                            .size(12).color(p.text_muted),
+                    ).padding(16)).into();
+                }
+                for entry in entries {
+                    let lvl_color = match entry.level {
+                        LogLevel::Error => p.danger,
+                        LogLevel::Warn => p.warning,
+                        LogLevel::Info => p.info_log,
+                        LogLevel::Debug => p.primary,
+                        LogLevel::Trace | LogLevel::Off => p.text_muted,
+                    };
+                    let font = mono.font();
+                    let row_view = row![
+                        text(entry.time_hms.clone()).size(11.5).font(font).color(p.text_muted),
+                        text(entry.level_text.clone()).size(11.5).font(font).color(lvl_color),
+                        text(entry.component_text.clone()).size(11.5).font(font).color(p.text_secondary),
+                        text(entry.body_text.clone()).size(12).font(font).color(p.text_primary).width(Length::Fill),
+                    ].spacing(8).align_y(Alignment::Start);
+                    column = column.push(button(row_view).width(Length::Fill)
+                        .padding(Padding::from([3, 8])).style(theme::log_row_btn(p)).clip(true)
+                        .height(Length::Fixed(LOG_ROW))
+                        .on_press(Message::CopySingleLog(entry.formatted_line())));
+                }
+                column.into()
+            },
+        );
 
-                lines_col = lines_col.push(
-                    button(row_view)
-                        .width(Length::Fill)
-                        .padding(Padding::from([3, 8]))
-                        .style(theme::log_row_btn(p)).clip(true).height(Length::Fixed(LOG_ROW))
-                        .on_press(Message::CopySingleLog(full_line)),
-                );
-            }
-            lines_col = lines_col.push(Space::with_height((filtered.len() - range.end) as f32 * LOG_ROW));
-        }
-
-        let log_card = container(scrollable(lines_col).height(Length::Fill)
+        let content = column![
+            Space::with_height(range.start as f32 * LOG_ROW),
+            lines,
+            Space::with_height((filtered.len() - range.end) as f32 * LOG_ROW),
+        ];
+        let log_card = container(scrollable(content).height(Length::Fill)
             .id(scrollable::Id::new(LOG_LIST))
             .on_scroll(|v| Message::ViewportChanged(true, v.absolute_offset().y, v.bounds().height)))
             .width(Length::Fill)
