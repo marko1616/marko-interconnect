@@ -278,33 +278,20 @@ fn parse_reply(bytes: &[u8], context: &str) -> Result<BackendReply, String> {
     })
 }
 
-pub fn read_current_sid(exe: &Path) -> Result<String, String> {
-    let helper = app_root(exe).join("bin").join("interconn-client-ui.exe");
-    let mut cmd = Command::new(&helper);
-    cmd.arg("--system")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+pub fn read_current_sid(_exe: &Path) -> Result<String, String> {
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to query Windows user SID via native helper: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(br#"{"op":"sid"}"#);
+    {
+        let sid = marko_windows_selector_pipe::system::current_user_sid()
+            .map_err(|e| format!("Failed to read current user SID: {e}"))?;
+        if sid.is_empty() {
+            return Err("Empty user SID returned by Windows".into());
+        }
+        Ok(sid)
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!(
-            "Failed to read current user SID: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    #[cfg(not(windows))]
+    {
+        Err("Windows user SID query is only available on Windows".into())
     }
-    let sid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if sid.is_empty() {
-        return Err("Empty user SID returned by native helper".into());
-    }
-    Ok(sid)
 }
 
 pub fn run_oneshot(

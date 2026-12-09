@@ -61,12 +61,7 @@ fn stage_probe(
         .prefix("probe-")
         .tempdir_in(root()?.join("private"))
         .map_err(error)?;
-    for n in [
-        "marko-capture.exe",
-        "interconn-client-ui.exe",
-        "sing-box.exe",
-        "libcronet.dll",
-    ] {
+    for n in ["marko-capture.exe", "sing-box.exe", "libcronet.dll"] {
         let bytes = std::fs::read(app.join("bin").join(n)).map_err(error)?;
         if files.get(n) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
             return Err(format!("Preflight payload hash mismatch: {n}"));
@@ -110,7 +105,6 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     let required = [
         CLIENT,
         "marko-capture.exe",
-        "interconn-client-ui.exe",
         "interconn-iced-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
@@ -129,7 +123,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
     }
     // Never execute a writable unpacked payload elevated, even after hashing it.
     // Stage the already-read verified bytes into the protected private directory.
-    ps(json!({"op":"prepare"}))?;
+    marko_windows_selector_pipe::system::prepare_protected_root().map_err(error)?;
     let _probe_guard = stage_probe(&files)?;
     let probe_path = _probe_guard.path().join("marko-capture.exe");
     let t = topology(&probe_path)?;
@@ -173,7 +167,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
         return Err("invalid operator".into());
     }
     // All preflight above is read-only. Create the secure directory atomically before writing bytes.
-    ps(json!({"op":"prepare"}))?;
+    marko_windows_selector_pipe::system::prepare_protected_root().map_err(error)?;
     // Detect conflicts before stopping any existing worker.
     for (name, mode) in [
         (FORWARD, "v1-desktop-forward-service"),
@@ -192,10 +186,7 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
             }
         }
     }
-    ps_script(
-        json!({"op":"snapshot"}),
-        include_str!("install-transaction.ps1"),
-    )?;
+    transaction::snapshot()?;
     let applied = (|| {
         for name in [FORWARD, WG, MANAGER] {
             if status(name).is_ok() {
@@ -252,23 +243,21 @@ pub(super) fn install(p: &Value, manifest: &str) -> Result<Value, String> {
         )?;
         register(WG, "v1-desktop-wg-service", p["adopt_legacy"] == true)?;
         register(MANAGER, "v1-manager-service", false)?;
-        ps(json!({"op":"acl","sid":sid}))?;
+        marko_windows_selector_pipe::system::grant_service_operator_acl(
+            sid,
+            &[FORWARD, WG, MANAGER],
+        )
+        .map_err(error)?;
         start_service(MANAGER)?;
         request(Request::Start)
     })();
     match applied {
         Ok(v) => {
-            ps_script(
-                json!({"op":"commit"}),
-                include_str!("install-transaction.ps1"),
-            )?;
+            transaction::commit()?;
             Ok(v)
         }
         Err(e) => {
-            let recovery = ps_script(
-                json!({"op":"restore"}),
-                include_str!("install-transaction.ps1"),
-            );
+            let recovery = transaction::restore();
             Err(format!("Installation failed: {e}; rollback result: {recovery:?}"))
         }
     }

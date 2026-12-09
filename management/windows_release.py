@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from server.contracts import Invalid
 from . import assets as _assets
-from .assets import ensure_iced_fonts, verified_asset as _verified_asset
+from .assets import ensure_iced_fonts, ensure_patched_winit, verified_asset as _verified_asset
 from .client_build import TARGETS, build_capture, build_clients
 
 CORE = 'sing-box-1.14.2-windows-amd64'
@@ -25,7 +25,6 @@ ASSETS = (
 )
 CLIENT = 'marko-interconnect-dispatcher-client.exe'
 GUI = 'interconn-client.exe'
-NATIVE_UI = 'interconn-client-ui.exe'
 ICED_UI = 'interconn-iced-ui.exe'
 RELEASE_ZIP = 'interconn-client-windows-x64.zip'
 
@@ -33,6 +32,7 @@ RELEASE_ZIP = 'interconn-client-windows-x64.zip'
 def build_iced_ui(root):
     root = Path(root).resolve()
     fonts_dir = ensure_iced_fonts(root)
+    ensure_patched_winit(root)
     manifest = root / 'client/interconn-iced-ui/Cargo.toml'
     target = TARGETS['windows']
     target_dir = root / 'client/target'
@@ -79,8 +79,6 @@ def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
     # Build the data plane before embedding its hashes in the desktop installer.
     build_clients(root, 'windows')
     capture = Path(build_capture(root))
-    from .windows_desktop import build_desktop
-    desktop = build_desktop(root)
     iced_ui = build_iced_ui(root)
     binaries = root / 'client/target' / TARGETS['windows'] / 'release'
     dest = dist / output_name
@@ -89,7 +87,6 @@ def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
         (stage / 'bin').mkdir()
         shutil.copy2(binaries / CLIENT, stage / 'bin' / CLIENT)
         shutil.copy2(capture, stage / 'bin/marko-capture.exe')
-        shutil.copy2(desktop, stage / 'bin' / NATIVE_UI)
         shutil.copy2(iced_ui, stage / 'bin' / ICED_UI)
         for archive, members in assets:
             with ZipFile(archive) as src:
@@ -113,7 +110,6 @@ def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
             raise Invalid('service changed while embedding GUI manifest')
         shutil.copy2(binaries / GUI, stage / GUI)
         (stage / 'bin/MANIFEST.json').write_text(manifest_json + '\n')
-        shutil.copy2(root / 'docs/licenses/NLog.txt', stage / 'licenses/NLog.txt')
         shutil.copy2(root / 'docs/licenses/Inter-OFL.txt', stage / 'licenses/Inter-OFL.txt')
         shutil.copy2(root / 'docs/licenses/JetBrainsMono-OFL.txt', stage / 'licenses/JetBrainsMono-OFL.txt')
         shutil.copy2(root / 'docs/windows-desktop.md', stage / 'START-HERE.md')

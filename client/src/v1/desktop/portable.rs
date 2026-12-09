@@ -22,10 +22,11 @@ fn payload(name: &str) -> Result<PathBuf, String> {
     Ok(home()?.join("bin").join(name))
 }
 fn user_crypto(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
-    B64.decode(native_query(
-        json!({"op":if encrypt{"protect-user"}else{"unprotect-user"},"data":B64.encode(bytes)}),
-    )?)
-    .map_err(error)
+    if encrypt {
+        marko_windows_selector_pipe::system::dpapi_protect(bytes, false).map_err(error)
+    } else {
+        marko_windows_selector_pipe::system::dpapi_unprotect(bytes, false).map_err(error)
+    }
 }
 fn source(i: &Installation) -> Result<Source, String> {
     Source::new(
@@ -51,7 +52,8 @@ fn load_local() -> Result<Option<(Installation, String)>, String> {
         "Saved credential is bound to another Windows user or computer; preferences were kept. Re-enter your device token.".to_string()
     })?;
     let v: Value = serde_json::from_slice(&data).map_err(error)?;
-    if v["machine_id"].as_str() != Some(native_query(json!({"op":"machine"}))?.trim()) {
+    let machine_id = marko_windows_selector_pipe::system::machine_guid().map_err(error)?;
+    if v["machine_id"].as_str() != Some(machine_id.as_str()) {
         return Err("This folder came from another computer; preferences were kept. Re-enter the device token and choose an uplink.".into());
     }
     let had_mixed = v["installation"]["preferences"].get("mixed").is_some();
@@ -153,7 +155,6 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     let required = [
         CLIENT,
         "marko-capture.exe",
-        "interconn-client-ui.exe",
         "interconn-iced-ui.exe",
         "sing-box.exe",
         "libcronet.dll",
@@ -519,7 +520,7 @@ impl Broker {
         .map_err(error)
     }
     fn require_admin(&self) -> Result<(), String> {
-        if native_query(json!({"op":"admin"}))?.trim() != "true" {
+        if !marko_windows_selector_pipe::system::is_administrator().map_err(error)? {
             return Err("This operation requires explicit UAC approval; no Windows service or route was modified".into());
         }
         Ok(())
@@ -721,7 +722,7 @@ impl Broker {
             &serde_json::to_vec(&json!({
                 "installation": i,
                 "uplink_guid": self.guid,
-                "machine_id": native_query(json!({"op":"machine"}))?.trim()
+                "machine_id": marko_windows_selector_pipe::system::machine_guid().map_err(error)?
             }))
             .map_err(error)?,
             true,
@@ -1081,7 +1082,7 @@ impl Broker {
 pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
     use super::super::PortableBrokerStage as Stage;
     let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
-    let current_sid = native_query(json!({"op":"sid"}))
+    let current_sid = marko_windows_selector_pipe::system::current_user_sid()
         .map_err(|e| Stage::SidMismatch.format_error(format!("Unable to query current Windows user SID: {e}")))?;
     if current_sid.trim() != sid {
         return Err(Stage::SidMismatch.format_error(

@@ -30,12 +30,11 @@ class ReleaseTests(unittest.TestCase):
             root = Path(tmp)
             release = root / 'client/target' / w.TARGETS['windows'] / 'release'
             release.mkdir(parents=True)
-            for name in (w.CLIENT, w.GUI, 'marko-capture.exe', w.NATIVE_UI, w.ICED_UI, 'not-for-release.key'):
+            for name in (w.CLIENT, w.GUI, 'marko-capture.exe', w.ICED_UI, 'not-for-release.key'):
                 (release / name).write_bytes(name.encode())
             (root / 'dist').mkdir()
             (root / 'docs/licenses').mkdir(parents=True)
             (root / 'docs/windows-desktop.md').write_text('test')
-            (root / 'docs/licenses/NLog.txt').write_text('nlog')
             (root / 'docs/licenses/Inter-OFL.txt').write_text('inter')
             (root / 'docs/licenses/JetBrainsMono-OFL.txt').write_text('jbm')
             upstream = root / 'upstream.zip'
@@ -47,16 +46,15 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(w, 'verified_asset', return_value=upstream), \
                     patch.object(w, 'build_clients') as rust, \
                     patch.object(w, 'build_capture', return_value=release / 'marko-capture.exe'), \
-                    patch.object(w, 'build_iced_ui', return_value=release / w.ICED_UI), \
-                    patch('management.windows_desktop.build_desktop', return_value=release / w.NATIVE_UI):
+                    patch.object(w, 'build_iced_ui', return_value=release / w.ICED_UI):
                 package = Path(w.build_windows_release(root))
                 self.assertEqual(package.name, w.RELEASE_ZIP)
                 self.assertEqual(rust.call_count, 2)
                 original = package.read_bytes()
                 with ZipFile(package) as z:
                     self.assertEqual(set(z.namelist()), {w.GUI, 'bin/'+w.CLIENT, 'bin/marko-capture.exe',
-                        'bin/'+w.NATIVE_UI, 'bin/'+w.ICED_UI, 'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll',
-                        'licenses/sing-box.txt', 'licenses/wintun.txt', 'licenses/NLog.txt',
+                        'bin/'+w.ICED_UI, 'bin/sing-box.exe', 'bin/libcronet.dll', 'bin/wintun.dll',
+                        'licenses/sing-box.txt', 'licenses/wintun.txt',
                         'licenses/Inter-OFL.txt', 'licenses/JetBrainsMono-OFL.txt', 'bin/MANIFEST.json',
                         'START-HERE.md','SOURCE.txt','SHA256SUMS'})
                     self.assertNotIn('not-for-release.key', z.namelist())
@@ -87,3 +85,25 @@ class ReleaseTests(unittest.TestCase):
                 # Second call reuses extracted files without re-fetching.
                 assets.ensure_iced_fonts(root)
                 self.assertEqual(fetch.call_count, len(assets.FONT_ASSETS))
+
+    def test_apply_unified_patch_strict_context(self):
+        from management import assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / 'src/demo.rs'
+            target.parent.mkdir(parents=True)
+            target.write_text('line1\nold_val\nline3\n', encoding='utf-8')
+            patch_text = (
+                '--- a/src/demo.rs\n'
+                '+++ b/src/demo.rs\n'
+                '@@ -1,3 +1,3 @@\n'
+                ' line1\n'
+                '-old_val\n'
+                '+new_val\n'
+                ' line3\n'
+            )
+            assets.apply_unified_patch(base, patch_text)
+            self.assertEqual(target.read_text(encoding='utf-8'), 'line1\nnew_val\nline3\n')
+            with self.assertRaisesRegex(Invalid, 'mismatch'):
+                assets.apply_unified_patch(base, patch_text)

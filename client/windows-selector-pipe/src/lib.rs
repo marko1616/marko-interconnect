@@ -1127,6 +1127,8 @@ fn operator_pipe_acl_includes_read_attributes_without_pipe_instance_creation() {
     );
 }
 
+pub mod system;
+
 #[cfg(windows)]
 mod user_files;
 #[cfg(windows)]

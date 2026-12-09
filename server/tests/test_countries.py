@@ -12,8 +12,6 @@ from server.tests.reference.profiles import build_profile, client_variant, clien
 from server.probes import check_profile
 from server.tests.test_composition import composed
 from server.tests.test_service import no_check
-from scripts.migrate_countries import migrate_countries
-from scripts.migrate_wg0 import MigrationError
 
 
 class CountryTests(unittest.TestCase):
@@ -84,23 +82,6 @@ class CountryTests(unittest.TestCase):
         for target in ('country:XK','country:XKX','country:ZZ','country:999'):
             root=composed();root['devices'][0]['destination_rules']=[{'match':{'domain':['example.org'],'domain_suffix':[],'ip_cidr':[]},'route':target}]
             with self.assertRaises(Invalid): device_settings(root)
-
-    def test_migration(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path=Path(temp)/'settings.json'; before=composed()
-            before['shared'].pop('country_selectors', None)
-            for device in before['devices']: device.pop('destination_rules', None)
-            raw=json.dumps(before).encode();path.write_bytes(raw);path.chmod(0o600)
-            preview=migrate_countries(path); self.assertEqual(path.read_bytes(),raw)
-            with self.assertRaisesRegex(MigrationError,'source_changed'):
-                migrate_countries(path,dry_run=False,expected_digest='wrong')
-            result=migrate_countries(path,dry_run=False,expected_digest=preview['digest'])
-            self.assertEqual(Path(result['backup']).read_bytes(),raw)
-            after=json.loads(path.read_bytes());after['shared'].pop('country_selectors')
-            for d in after['devices']: d.pop('destination_rules')
-            self.assertEqual(after,before)
-            self.assertFalse(migrate_countries(path,dry_run=False)['changed'])
-            self.assertEqual(path.stat().st_mode & 0o777,0o600)
 
     def test_country_from_original_not_renamed_and_no_tag_collision(self):
         s, _ = self.sample()

@@ -720,7 +720,7 @@ class DeployTests(unittest.TestCase):
         for label, action, prompt in cli_ui.MENU:
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", (label or "") + (prompt or "")))
         self.assertEqual({a for _, a, _ in cli_ui.MENU} - {None},
-                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "migrate-v2"})
+                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "build-capture", "fetch-assets", "windows-release", "migrate-v2"})
 
     def test_diagnose_action_argv(self):
         calls = []

@@ -2,6 +2,8 @@
 mod installer;
 #[path = "portable.rs"]
 mod portable;
+#[path = "transaction.rs"]
+mod transaction;
 use super::{contract::Installation, Credentials, Mode, Preferences, Request, VerifiedPreferences};
 use crate::v1::{Source, WireGuard};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -38,114 +40,24 @@ const CLIENT: &str = "marko-interconnect-dispatcher-client.exe";
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn native_binary() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(error)?;
-    let dir = exe.parent().ok_or("no executable directory")?;
-    Ok(
-        if exe
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b"interconn-client.exe"))
-        {
-            dir.join("bin/interconn-client-ui.exe")
-        } else {
-            dir.join("interconn-client-ui.exe")
-        },
-    )
-}
-fn lock_native(manifest: &str) -> Result<std::fs::File, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let files: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(manifest).map_err(error)?;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(native_binary()?)
-        .map_err(|e| format!("GUI startup / open compiled UI component: {e}; preflight not started"))?;
-    let mut b = Vec::new();
-    f.read_to_end(&mut b).map_err(error)?;
-    if files.get("interconn-client-ui.exe") != Some(&format!("{:x}", Sha256::digest(b))) {
-        return Err("Compiled desktop UI component hash mismatch; refused to run".into());
-    }
-    Ok(f)
-}
-fn native_query(input: Value) -> Result<String, String> {
-    let mut child = Command::new(native_binary()?)
-        .arg("--system")
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
-    serde_json::to_writer(child.stdin.take().ok_or("no native stdin")?, &input).map_err(error)?;
-    let out = super::probe::collect(child, Duration::from_secs(15))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .chars()
-            .take(4096)
-            .collect());
-    }
-    String::from_utf8(out.stdout).map_err(error)
-}
-fn ps(input: Value) -> Result<String, String> {
-    if matches!(
-        input["op"].as_str(),
-        Some("root" | "sid" | "protect" | "unprotect")
-    ) {
-        native_query(input)
-    } else {
-        ps_script(input, include_str!("system.ps1"))
-    }
-}
-fn ps_script(input: Value, script: &str) -> Result<String, String> {
-    let mut c = Command::new(
-        marko_windows_selector_pipe::system_directory()
-            .map_err(error)?
-            .join("WindowsPowerShell/v1.0/powershell.exe"),
-    );
-    c.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        script,
-    ])
-    .creation_flags(0x08000000)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut c = c.spawn().map_err(error)?;
-    serde_json::to_writer(c.stdin.take().ok_or("no native stdin")?, &input).map_err(error)?;
-    let out = if matches!(input["op"].as_str(), Some("root" | "sid")) {
-        super::probe::collect(c, Duration::from_secs(15))?
-    } else {
-        c.wait_with_output().map_err(error)?
-    };
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .chars()
-            .take(4096)
-            .collect());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
 fn root() -> Result<PathBuf, String> {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(p) = ROOT.get() {
         return Ok(p.clone());
     }
-    let p = PathBuf::from(ps(json!({"op":"root"}))?);
+    let p = marko_windows_selector_pipe::system::program_data_root().map_err(error)?;
     let _ = ROOT.set(p.clone());
     Ok(p)
 }
 fn crypto(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
-    B64.decode(ps(
-        json!({"op":if encrypt{"protect"}else{"unprotect"},"data":B64.encode(data)}),
-    )?)
-    .map_err(error)
+    if encrypt {
+        marko_windows_selector_pipe::system::dpapi_protect(data, true).map_err(error)
+    } else {
+        marko_windows_selector_pipe::system::dpapi_unprotect(data, true).map_err(error)
+    }
 }
 fn load() -> Result<Installation, String> {
-    ps(json!({"op":"verify"}))?;
+    marko_windows_selector_pipe::system::verify_protected_root().map_err(error)?;
     let i: Installation =
         serde_json::from_slice(&std::fs::read(root()?.join("private/config.json")).map_err(error)?)
             .map_err(error)?;
@@ -606,7 +518,9 @@ fn task(action: &str, p: Value, manifest: &str) -> Result<Value, String> {
                 p["base"] = json!(c.base);
                 p["token"] = json!(c.token);
             }
-            p["operator_sid"] = json!(ps(json!({"op":"sid"}))?);
+            p["operator_sid"] = json!(
+                marko_windows_selector_pipe::system::current_user_sid().map_err(error)?
+            );
             let encrypted = crypto(&serde_json::to_vec(&p).map_err(error)?, true)?;
             let mut nonce = [0u8; 16];
             getrandom::getrandom(&mut nonce).map_err(error)?;
@@ -653,13 +567,6 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         args.get(1).map(String::as_str),
         Some("--portable-broker" | "--portable-probe")
     );
-    let _native_guard = lock_native(manifest).map_err(|e| {
-        if is_portable_broker {
-            super::PortableBrokerStage::NativeLock.format_error(e)
-        } else {
-            e
-        }
-    })?;
     if is_portable_broker {
         let nonce = args.get(2).ok_or("missing portable nonce")?;
         let sid = args.get(3).ok_or("missing operator SID")?;
@@ -687,18 +594,14 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid result nonce".into());
         }
-        ps(json!({"op":"prepare"}))?;
+        marko_windows_selector_pipe::system::prepare_protected_root().map_err(error)?;
         let r = crypto(&data, false)
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(error))
             .and_then(|p: Value| {
                 if p["preflight_only"] == true {
                     installer::preflight(manifest).and_then(|t| inventory_value(t, manifest))
                 } else if p["recover"] == true {
-                    ps_script(
-                        json!({"op":"restore"}),
-                        include_str!("install-transaction.ps1"),
-                    )
-                    .map(|s| json!(s))
+                    transaction::restore().map(|s| json!(s))
                 } else if p["remove"] == true {
                     uninstall()
                 } else {

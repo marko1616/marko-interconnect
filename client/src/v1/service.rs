@@ -125,11 +125,6 @@ fn service_main(wg: bool) {
                 }
             }
         } else {
-            if let [mode, exe, addr, bits, luid] = args.as_slice() {
-                if mode == "--wfp-inspect" {
-                    return super::wfp_inspect::inspect(absolute_file(exe)?, [addr, bits, luid]);
-                }
-            }
             let [first, profile, third, fourth, exe, port, password_file, rest @ ..] =
                 args.as_slice()
             else {
