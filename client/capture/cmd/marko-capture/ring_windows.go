@@ -322,6 +322,9 @@ func (r *ring) Read(b []byte) (int, error) {
 			r.dll.NewProc("WintunReleaseReceivePacket").Call(r.session, p)
 			return n, nil
 		}
+		if err == windows.ERROR_HANDLE_EOF {
+			return 0, io.EOF
+		}
 		if err != windows.ERROR_NO_MORE_ITEMS {
 			return 0, err
 		}
@@ -345,6 +348,10 @@ func (r *ring) Write(b []byte) (int, error) {
 		return 0, nil
 	}
 	p, err := r.call("WintunAllocateSendPacket", r.session, uintptr(len(b)))
+	if err == windows.ERROR_BUFFER_OVERFLOW {
+		// Packet devices drop on congestion. A write error would stop capture.
+		return len(b), nil
+	}
 	if err != nil {
 		return 0, err
 	}
