@@ -1142,7 +1142,7 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     };
     b.receipts.write(&LiveReceipts::default())?;
     let mut shutdown = false;
-    let mut status_log = super::super::status_log::StatusLog::default();
+    let mut status_log = crate::v1::status_log::StatusLog::default();
     while watch.alive() && !shutdown {
         pipe.poll_detailed(|raw| {
             let started = Instant::now();
