@@ -544,12 +544,8 @@ impl Broker {
         let mut config = c.config().clone();
         let b = self.bound()?;
         crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
-        let pair = source
-            .ready_pair_detail(&i.device, &i.preferences.profile)
-            .map_err(error)?
-            .with_egress_families(b.name(), b.families())
-            .map_err(error)?;
-        crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
+        // WireGuard is isolated from Forward profiles; never block WG startup on
+        // Forward policy/dial validation or Forward DoH probes.
         crate::v1::egress::bind_config(&mut config, b.name()).map_err(error)?;
         let t = topology(&payload("marko-capture.exe")?)?;
         for ep in config["endpoints"]

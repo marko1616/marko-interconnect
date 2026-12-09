@@ -270,12 +270,15 @@ pub(super) fn associate(
                     });
                     if let Some(entry) = entry {
                         entry.used = Instant::now();
-                        if entry.flow.send(data).is_err() {
+                        if entry.flow.send(data).is_ok() {
+                            super::diagnostics::record_up(data.len() as u64);
+                        } else {
                             entry.used = Instant::now() - Duration::from_secs(61);
                         }
                     } else if flows.len() < 32 {
                         if let Ok(flow) = Flow::open(&route, target, dial, core) {
                             if flow.send(data).is_ok() {
+                                super::diagnostics::record_up(data.len() as u64);
                                 flows.push(Entry {
                                     route,
                                     original: dest,
@@ -306,7 +309,12 @@ pub(super) fn associate(
                     entry.used = Instant::now();
                     last = Instant::now();
                     if let (Some(peer), Ok(packet)) = (endpoint, packet(&entry.original, &data)) {
-                        socket.send_to(&packet, peer).is_ok()
+                        if socket.send_to(&packet, peer).is_ok() {
+                            super::diagnostics::record_down(data.len() as u64);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }

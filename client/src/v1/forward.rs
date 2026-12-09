@@ -562,6 +562,21 @@ fn handle(
         Err(io::ErrorKind::PermissionDenied.into())
     })
 }
+#[derive(Clone, Copy)]
+pub(super) enum IngressSource {
+    Mixed,
+    Tun,
+}
+
+impl IngressSource {
+    fn socks5_label(self) -> &'static str {
+        match self {
+            Self::Mixed => "socks5",
+            Self::Tun => "tun",
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn handle_with_dns(
     stream: TcpStream,
@@ -573,6 +588,7 @@ pub(super) fn handle_with_dns(
 ) -> io::Result<()> {
     handle_with_dns_cancel(
         stream,
+        IngressSource::Mixed,
         dial,
         core,
         auth,
@@ -584,6 +600,7 @@ pub(super) fn handle_with_dns(
 }
 pub(super) fn handle_with_dns_cancel<G>(
     mut stream: TcpStream,
+    source: IngressSource,
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
@@ -686,7 +703,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     };
     let _session = promote()?;
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    let traffic = TrafficConn::start(dest_label, route_label, "socks5");
+    let traffic = TrafficConn::start(dest_label, route_label, source.socks5_label());
     relay_cancellable(stream, egress, stop, Some(traffic))
 }
 
@@ -907,23 +924,28 @@ pub(super) fn supervise_bound_with_options(
     let error = |_| "forward runtime failed";
     let ingress = TcpListener::bind((bind_ip, listen.get())).map_err(error)?;
     ingress.set_nonblocking(true).map_err(error)?;
-    // If TUN capture is enabled while mixed listener binds a specific non-loopback LAN IP,
-    // also open an internal loopback bridge listener so capture always connects over 127.0.0.1.
-    let capture_bridge = if capture_exe.is_some() && !bind_ip.is_loopback() && !bind_ip.is_unspecified()
-    {
-        let b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
-        b.set_nonblocking(true).map_err(error)?;
-        Some(b)
+    // Always give TUN capture a dedicated loopback TCP+UDP ingress pair so
+    // TUN-captured flows are unambiguously attributed as `tun` (not `socks5`),
+    // even when the mixed port has no auth or binds a LAN IP.
+    let (capture_bridge, capture_port, managed) = if capture_exe.is_some() {
+        let mut pair_bound = None;
+        for _ in 0..8 {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
+            let port = tcp.local_addr().map_err(error)?.port();
+            if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+                tcp.set_nonblocking(true).map_err(error)?;
+                udp.set_nonblocking(true).map_err(error)?;
+                pair_bound = Some((tcp, port, udp));
+                break;
+            }
+        }
+        let (tcp, port, udp) = pair_bound.ok_or("forward runtime failed")?;
+        (Some(tcp), port, udp)
     } else {
-        None
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+        udp.set_nonblocking(true).map_err(error)?;
+        (None, listen.get(), udp)
     };
-    let capture_port = capture_bridge
-        .as_ref()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .unwrap_or_else(|| listen.get());
-    let managed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
-    managed.set_nonblocking(true).map_err(error)?;
     #[cfg(windows)]
     let _topology_guard = if binding.is_some() {
         Some(marko_windows_selector_pipe::TakeoverGuard::acquire()?)
@@ -1172,7 +1194,9 @@ pub(super) fn supervise_bound_with_options(
         }
         }
         let mut accepted_any = false;
-        for listener in std::iter::once(&ingress).chain(capture_bridge.iter()) {
+        for (listener, source) in std::iter::once((&ingress, IngressSource::Mixed))
+            .chain(capture_bridge.iter().map(|l| (l, IngressSource::Tun)))
+        {
             let at_limit = count.load(Ordering::Relaxed) >= 64;
             if at_limit && !saturated { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Capacity); }
             saturated = at_limit;
@@ -1190,6 +1214,7 @@ pub(super) fn supervise_bound_with_options(
                         .spawn(move || {
                             let result = handle_with_dns_cancel(
                                 stream,
+                                source,
                                 &state.1,
                                 addr,
                                 auth.as_ref().as_ref(),
@@ -1705,5 +1730,11 @@ mod tests {
             address,
         )
         .is_err());
+    }
+
+    #[test]
+    fn ingress_source_distinguishes_tun_from_mixed_socks5() {
+        assert_eq!(IngressSource::Tun.socks5_label(), "tun");
+        assert_eq!(IngressSource::Mixed.socks5_label(), "socks5");
     }
 }

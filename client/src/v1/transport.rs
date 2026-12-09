@@ -92,6 +92,17 @@ pub struct Source {
     key: String,
     http: ureq::Agent,
 }
+fn is_policy_dial_skew(err: &FetchError) -> bool {
+    matches!(
+        err,
+        FetchError::Static("policy/dial node mismatch")
+            | FetchError::Validation(super::projection::ProjectionError::Outbound {
+                reason: "outbound tag absent from policy node list",
+                ..
+            })
+    )
+}
+
 impl Source {
     #[cfg(test)]
     pub(super) fn test_trust(&mut self, tls: std::sync::Arc<rustls::ClientConfig>) {
@@ -234,7 +245,7 @@ impl Source {
             ).map_err(|e| match e { super::projection::ProjectionError::Other(s) => FetchError::Static(s), other => FetchError::Validation(other) })
         };
         match fetch() {
-            Err(FetchError::Static("policy/dial node mismatch")) => {
+            Err(e) if is_policy_dial_skew(&e) => {
                 std::thread::sleep(Duration::from_millis(350));
                 fetch()
             }
@@ -384,4 +395,24 @@ fn publisher_https_ready_pair() {
         Some("API device mismatch")
     );
     server_thread.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn policy_dial_skew_retries_both_missing_and_extra_node_tags() {
+    assert!(is_policy_dial_skew(&FetchError::Static("policy/dial node mismatch")));
+    assert!(is_policy_dial_skew(&FetchError::Validation(
+        super::projection::ProjectionError::Outbound {
+            index: 4,
+            kind: "shadowsocks",
+            reason: "outbound tag absent from policy node list",
+        }
+    )));
+    assert!(!is_policy_dial_skew(&FetchError::Validation(
+        super::projection::ProjectionError::Outbound {
+            index: 4,
+            kind: "unrecognized",
+            reason: "unsupported dial outbound type",
+        }
+    )));
 }
