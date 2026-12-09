@@ -22,6 +22,8 @@ opt-level = "s"
 
 [patch.crates-io]
 iced_graphics = { path = "vendor/iced_graphics" }
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
+winit = { path = "vendor/winit" }
 
 [dev-dependencies]
 iced_tiny_skia = { version = "0.13.0", features = ["geometry"] }
