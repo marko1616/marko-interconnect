@@ -297,6 +297,76 @@ impl LogEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RendererChoice {
+    #[default]
+    Auto,
+    Dx12,
+    Vulkan,
+    Software,
+}
+
+impl RendererChoice {
+    pub const ALL: [RendererChoice; 4] = [
+        RendererChoice::Auto,
+        RendererChoice::Dx12,
+        RendererChoice::Vulkan,
+        RendererChoice::Software,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dx12 => "dx12",
+            Self::Vulkan => "vulkan",
+            Self::Software => "tiny-skia",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dx12" => Self::Dx12,
+            "vulkan" => Self::Vulkan,
+            "tiny-skia" | "software" => Self::Software,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Applies the persisted renderer preference before iced initializes,
+    /// without overriding explicit `ICED_BACKEND` / `WGPU_BACKEND` env vars.
+    pub fn apply_env(self) {
+        if std::env::var_os("ICED_BACKEND").is_some() || std::env::var_os("WGPU_BACKEND").is_some()
+        {
+            return;
+        }
+        match self {
+            Self::Auto => {}
+            Self::Dx12 => {
+                std::env::set_var("ICED_BACKEND", "wgpu");
+                std::env::set_var("WGPU_BACKEND", "dx12");
+            }
+            Self::Vulkan => {
+                std::env::set_var("ICED_BACKEND", "wgpu");
+                std::env::set_var("WGPU_BACKEND", "vulkan");
+            }
+            Self::Software => {
+                std::env::set_var("ICED_BACKEND", "tiny-skia");
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RendererChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto (GPU -> Software)"),
+            Self::Dx12 => f.write_str("DirectX 12 (GPU)"),
+            Self::Vulkan => f.write_str("Vulkan (GPU)"),
+            Self::Software => f.write_str("Software (tiny-skia)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftSettings {
     #[serde(default)]
@@ -309,6 +379,8 @@ pub struct DraftSettings {
     pub tun_capture: bool,
     #[serde(default)]
     pub mono_font: String,
+    #[serde(default)]
+    pub renderer: String,
     #[serde(default)]
     pub mixed: DraftMixed,
 }
@@ -357,9 +429,20 @@ impl Default for DraftSettings {
             mode: "proxy".into(),
             tun_capture: false,
             mono_font: "jetbrains".into(),
+            renderer: "auto".into(),
             mixed: DraftMixed::default(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn renderer_choice_round_trips_keys() {
+    for choice in RendererChoice::ALL {
+        assert_eq!(RendererChoice::from_key(choice.key()), choice);
+    }
+    assert_eq!(RendererChoice::from_key("software"), RendererChoice::Software);
+    assert_eq!(RendererChoice::from_key("unknown"), RendererChoice::Auto);
 }
 
 pub fn validate_mixed_inputs(

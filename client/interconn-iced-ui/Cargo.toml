@@ -11,6 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 getrandom = "0.2"
+log = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 marko-windows-selector-pipe = { path = "../windows-selector-pipe" }
@@ -23,6 +24,8 @@ opt-level = 3
 [patch.crates-io]
 iced_graphics = { path = "vendor/iced_graphics" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
+iced_widget = { path = "vendor/iced_widget" }
+iced_winit = { path = "vendor/iced_winit" }
 winit = { path = "vendor/winit" }
 
 [dev-dependencies]

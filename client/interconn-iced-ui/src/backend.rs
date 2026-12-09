@@ -92,6 +92,11 @@ pub fn load_draft(exe: &Path) -> DraftSettings {
             d.mono_font = s.to_owned();
         }
     }
+    if let Some(s) = v["renderer"].as_str() {
+        if !s.is_empty() {
+            d.renderer = s.to_owned();
+        }
+    }
     d.tun_capture = v["tun_capture"]
         .as_bool()
         .unwrap_or_else(|| v["mode"].as_str() == Some("capture"));
@@ -143,6 +148,7 @@ pub fn save_draft(exe: &Path, draft: &DraftSettings) -> Result<(), String> {
             "mode": if draft.tun_capture { "capture" } else { "proxy" },
             "tun_capture": draft.tun_capture,
             "mono_font": draft.mono_font,
+            "renderer": draft.renderer,
             "mixed": {
                 "listen_addr": draft.mixed.listen_addr.trim(),
                 "port": draft.mixed.port,

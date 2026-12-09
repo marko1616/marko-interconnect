@@ -1173,8 +1173,6 @@ dependencies = [
 [[package]]
 name = "iced_widget"
 version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81429e1b950b0e4bca65be4c4278fea6678ea782030a411778f26fa9f8983e1d"
 dependencies = [
  "iced_renderer",
  "iced_runtime",
@@ -1189,8 +1187,6 @@ dependencies = [
 [[package]]
 name = "iced_winit"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f44cd4e1c594b6334f409282937bf972ba14d31fedf03c23aa595d982a2fda28"
 dependencies = [
  "iced_futures",
  "iced_graphics",
@@ -1232,6 +1228,7 @@ dependencies = [
  "getrandom 0.2.17",
  "iced",
  "iced_tiny_skia",
+ "log",
  "marko-windows-selector-pipe",
  "serde",
  "serde_json",

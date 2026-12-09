@@ -17,12 +17,12 @@ use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task,
 use model::{
     format_bytes, format_duration_ms, format_rate, now_epoch_ms,
     parse_candidates, validate_mixed_inputs, DraftMixed, DraftSettings, LogEntry, LogLevel,
-    NavPage, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
+    NavPage, RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use theme::{font_ui, ui_text as text, BannerKind, MonoFontChoice, Palette};
 
@@ -50,6 +50,7 @@ enum Message {
     Navigate(NavPage),
     ToggleDark,
     MonoFontSelected(MonoFontChoice),
+    RendererChoiceSelected(RendererChoice),
     // Onboarding & credentials
     ApiChanged(String),
     TokenChanged(String),
@@ -174,6 +175,9 @@ struct InterconnApp {
     broker: SharedBroker,
     dark_mode: bool,
     mono_font: MonoFontChoice,
+    renderer_choice: RendererChoice,
+    boot_renderer_choice: RendererChoice,
+    renderer_logged: bool,
     page: NavPage,
 
     // Connection & installation state
@@ -279,12 +283,16 @@ impl InterconnApp {
     fn boot(exe: PathBuf) -> (Self, Task<Message>) {
         let draft = backend::load_draft(&exe);
         let saved_level = LogLevel::parse(&backend::load_view_log_level(&exe));
+        let saved_renderer = RendererChoice::from_key(&draft.renderer);
 
         let mut app = Self {
             exe: exe.clone(),
             broker: Arc::new(backend::BrokerSlot::default()),
             dark_mode: false,
             mono_font: MonoFontChoice::from_key(&draft.mono_font),
+            renderer_choice: saved_renderer,
+            boot_renderer_choice: saved_renderer,
+            renderer_logged: false,
             page: NavPage::Dashboard,
 
             service_mode: false,
@@ -417,6 +425,7 @@ impl InterconnApp {
             mode: if self.tun_capture { "capture" } else { "proxy" }.into(),
             tun_capture: self.tun_capture,
             mono_font: self.mono_font.key().to_owned(),
+            renderer: self.renderer_choice.key().to_owned(),
             mixed: DraftMixed {
                 listen_addr: self.listen_addr.clone(),
                 port,
@@ -608,6 +617,26 @@ impl InterconnApp {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        if !self.renderer_logged {
+            if let Some((backend, adapter)) = ACTIVE_RENDERER.get() {
+                self.renderer_logged = true;
+                let msg = format!(
+                    "backend={backend} adapter={adapter} configured={}",
+                    self.boot_renderer_choice.key()
+                );
+                if self.logs.len() >= MAX_LOGS_RETAINED {
+                    self.logs.pop_front();
+                }
+                self.logs.push_back(LogEntry::new(
+                    now_epoch_ms(),
+                    LogLevel::Info,
+                    "gui".into(),
+                    "renderer.active".into(),
+                    msg,
+                ));
+                self.refresh_log_rows();
+            }
+        }
         match msg {
             Message::Navigate(p) => {
                 self.page = p;
@@ -623,6 +652,17 @@ impl InterconnApp {
             Message::MonoFontSelected(choice) => {
                 self.mono_font = choice;
                 self.persist_draft();
+                Task::none()
+            }
+            Message::RendererChoiceSelected(choice) => {
+                self.renderer_choice = choice;
+                self.persist_draft();
+                self.push_local_log(
+                    LogLevel::Info,
+                    "gui",
+                    "renderer.selected",
+                    format!("configured={} (restart required)", choice.key()),
+                );
                 Task::none()
             }
             Message::ApiChanged(v) => {
@@ -3402,25 +3442,52 @@ impl InterconnApp {
                             Message::MonoFontSelected,
                         )
                         .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .width(Length::Fixed(300.0))
+                        .width(Length::Fixed(270.0))
                         .padding(8)
                         .style(theme::pick_style(p)),
                     ]
                     .spacing(5),
-                    horizontal_space(),
                     column![
-                        checkbox("Windows Service Mode (Opt-In)", self.service_mode)
-                            .on_toggle(Message::ToggleServiceMode)
-                            .size(16)
-                            .text_size(13),
-                        text("Portable mode runs from this folder without Windows services.")
+                        text("Graphics Renderer")
+                            .size(12)
+                            .color(p.text_secondary),
+                        pick_list(
+                            RendererChoice::ALL.to_vec(),
+                            Some(self.renderer_choice),
+                            Message::RendererChoiceSelected,
+                        )
+                        .width(Length::Fixed(240.0))
+                        .padding(8)
+                        .style(theme::pick_style(p)),
+                        {
+                            let active = ACTIVE_RENDERER
+                                .get()
+                                .map(|(b, a)| format!("{b} · {a}"))
+                                .unwrap_or_else(|| "Detecting…".into());
+                            let restart = self.renderer_choice != self.boot_renderer_choice;
+                            text(if restart {
+                                format!("Active: {active} (restart to apply)")
+                            } else {
+                                format!("Active: {active}")
+                            })
                             .size(11)
-                            .color(p.text_muted),
+                            .color(if restart { p.warning } else { p.text_muted })
+                        },
                     ]
-                    .spacing(4),
+                    .spacing(5),
                 ]
                 .spacing(16)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Start),
+                column![
+                    checkbox("Windows Service Mode (Opt-In)", self.service_mode)
+                        .on_toggle(Message::ToggleServiceMode)
+                        .size(16)
+                        .text_size(13),
+                    text("Portable mode runs from this folder without Windows services.")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(4),
                 row![
                     button(text("Change Credentials").size(12))
                         .padding(Padding::from([8, 14]))
@@ -3564,8 +3631,86 @@ fn parse_backend_exe() -> PathBuf {
     PathBuf::from("interconn-client.exe")
 }
 
+static ACTIVE_RENDERER: OnceLock<(String, String)> = OnceLock::new();
+static LOGGER: OnceLock<GuiLogger> = OnceLock::new();
+
+struct GuiLogger {
+    exe: PathBuf,
+    configured: &'static str,
+}
+
+impl log::Log for GuiLogger {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        let t = meta.target();
+        t == "interconn_renderer"
+            || (meta.level() <= log::Level::Warn
+                && (t.starts_with("iced_wgpu")
+                    || t.starts_with("iced_renderer")
+                    || t.starts_with("iced_tiny_skia")
+                    || t.starts_with("iced_winit")
+                    || t.starts_with("wgpu")))
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let msg = record.args().to_string();
+        if record.target() == "interconn_renderer" {
+            let (backend, adapter) = msg.split_once('|').unwrap_or((msg.as_str(), "unknown"));
+            let _ = ACTIVE_RENDERER.set((backend.to_owned(), adapter.to_owned()));
+            backend::append_jsonl_log(
+                &self.exe,
+                "Info",
+                "gui",
+                "renderer.active",
+                &format!(
+                    "backend={backend} adapter={adapter} configured={}",
+                    self.configured
+                ),
+            );
+            return;
+        }
+        let level = match record.level() {
+            log::Level::Error => "Error",
+            log::Level::Warn => "Warn",
+            _ => "Info",
+        };
+        backend::append_jsonl_log(
+            &self.exe,
+            level,
+            "renderer",
+            record.target(),
+            &msg,
+        );
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> iced::Result {
     let exe = parse_backend_exe();
+    let draft = backend::load_draft(&exe);
+    let configured_renderer = RendererChoice::from_key(&draft.renderer);
+    configured_renderer.apply_env();
+    backend::append_jsonl_log(
+        &exe,
+        "Info",
+        "gui",
+        "renderer.config",
+        &format!(
+            "configured={} env_iced_backend={} env_wgpu_backend={}",
+            configured_renderer.key(),
+            std::env::var("ICED_BACKEND").unwrap_or_else(|_| "unset".into()),
+            std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "unset".into()),
+        ),
+    );
+    let logger = LOGGER.get_or_init(|| GuiLogger {
+        exe: exe.clone(),
+        configured: configured_renderer.key(),
+    });
+    let _ = log::set_logger(logger);
+    log::set_max_level(log::LevelFilter::Info);
     let diagnostic = exe.clone();
     let prior = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
