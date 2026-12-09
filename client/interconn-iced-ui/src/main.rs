@@ -1931,7 +1931,11 @@ impl InterconnApp {
                 NavPage::Logs => self.view_logs(p),
                 NavPage::Settings => self.view_settings(p),
             };
-            let mut root_col = column![].spacing(14).padding(Padding::from([20, 24]));
+            let mut root_col = column![]
+                .spacing(14)
+                .padding(Padding::from([20, 24]))
+                .width(Length::Fill)
+                .height(Length::Fill);
             if let Some(banner) = self.view_dynamic_banners(p) {
                 root_col = root_col.push(banner);
             }
@@ -2174,8 +2178,13 @@ impl InterconnApp {
         if self.details_open && self.banner.is_some() {
             stack = stack.push(container(column![
                 button(text("Copy full diagnostic").size(12)).on_press(Message::CopyDetails),
-                scrollable(text(self.details_text()).size(12).font(self.mono_font.font()))
+                scrollable(
+                    container(text(self.details_text()).size(12).font(self.mono_font.font()))
+                        .padding(Padding { top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 }),
+                )
                     .height(Length::Fixed(150.0))
+                    .direction(theme::overlay_v_direction())
+                    .style(theme::overlay_scrollable(p))
             ].spacing(6)).padding(8).width(Length::Fill).style(theme::card_container(p)));
         }
         any.then(|| stack.into())
@@ -2451,12 +2460,16 @@ impl InterconnApp {
             );
         }
 
-        container(scrollable(
-            container(content)
-                .width(Length::Fill)
-                .center_x(Length::Fill)
-                .padding(Padding::from([36, 24])),
-        ))
+        container(
+            scrollable(
+                container(content)
+                    .width(Length::Fill)
+                    .center_x(Length::Fill)
+                    .padding(Padding::from([36, 24])),
+            )
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(p)),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::canvas_container(p))
@@ -2756,7 +2769,14 @@ impl InterconnApp {
         // Pin Hero Card at top so Running status & primary Start/Stop buttons NEVER scroll out of sight.
         column![
             hero_card,
-            scrollable(column![kpi_row, chart_card, quick_card].spacing(10)).height(Length::Fill),
+            scrollable(
+                column![kpi_row, chart_card, quick_card]
+                    .spacing(10)
+                    .padding(Padding { top: 0.0, right: 0.0, bottom: 16.0, left: 0.0 }),
+            )
+            .height(Length::Fill)
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(p)),
         ]
         .spacing(12)
         .height(Length::Fill)
@@ -2810,7 +2830,12 @@ impl InterconnApp {
             );
         }
 
-        let mut body = column![header, scrollable(group_pills).direction(scrollable::Direction::Horizontal(Default::default()))]
+        let mut body = column![
+            header,
+            scrollable(group_pills)
+                .direction(theme::overlay_h_direction())
+                .style(theme::overlay_scrollable(p))
+        ]
             .spacing(12);
 
         if let Some(group) = nodes.groups.get(&self.selected_group) {
@@ -2902,11 +2927,13 @@ impl InterconnApp {
             let content = virtual_list(
                 range.start as f32 * PROXY_ROW,
                 grid.into(),
-                (row_count - range.end) as f32 * PROXY_ROW,
+                (row_count - range.end) as f32 * PROXY_ROW + 14.0,
             );
             body = body.push(
                 scrollable(content)
                     .height(Length::Fill)
+                    .direction(theme::overlay_v_direction())
+                    .style(theme::overlay_scrollable(p))
                     .id(scrollable::Id::new(PROXY_LIST))
                     .on_scroll(|v| {
                         Message::ViewportChanged(
@@ -3114,10 +3141,12 @@ impl InterconnApp {
         let rows = virtual_list(
             range.start as f32 * CONNECTION_ROW,
             chunks_col.into(),
-            (filtered.len() - range.end) as f32 * CONNECTION_ROW,
+            (filtered.len() - range.end) as f32 * CONNECTION_ROW + 10.0,
         );
 
         let table_card = container(table.push(scrollable(rows).height(Length::Fill)
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(p))
             .id(scrollable::Id::new(TRAFFIC_LIST))
             .on_scroll(|v| Message::ViewportChanged(ListKind::Traffic, v.absolute_offset().y, v.bounds().height))))
             .width(Length::Fill)
@@ -3257,9 +3286,11 @@ impl InterconnApp {
         let content = virtual_list(
             range.start as f32 * LOG_ROW,
             chunks_col.into(),
-            (filtered.len() - range.end) as f32 * LOG_ROW,
+            (filtered.len() - range.end) as f32 * LOG_ROW + 10.0,
         );
         let log_card = container(scrollable(content).height(Length::Fill)
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(p))
             .id(scrollable::Id::new(LOG_LIST))
             .on_scroll(|v| Message::ViewportChanged(ListKind::Logs, v.absolute_offset().y, v.bounds().height)))
             .width(Length::Fill)
@@ -3568,9 +3599,14 @@ impl InterconnApp {
         if !self.service_mode && self.installed {
             content = content.push(container(debug.spacing(8)).width(Length::Fill).padding(16).style(theme::card_container(p)));
         }
-        scrollable(content.push(danger_card))
-        .height(Length::Fill)
-        .into()
+        let content = content
+            .push(danger_card)
+            .padding(Padding { top: 0.0, right: 0.0, bottom: 16.0, left: 0.0 });
+        scrollable(content)
+            .height(Length::Fill)
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(p))
+            .into()
     }
 }
 
@@ -3824,4 +3860,184 @@ fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
         eprintln!("{label}: layers={layers} layout+record={:.2}ms", t0.elapsed().as_secs_f64() * 1e3);
         assert!(layers <= 4, "{label} created {layers} layers (per-row .clip(true) regression)");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
+    use iced::advanced::layout::{Layout, Limits};
+    use iced::advanced::renderer::Style;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{clipboard, mouse, Renderer as _, Shell};
+    use iced::{window, Event, Point, Rectangle};
+
+    let dir = std::env::temp_dir().join("interconn-settings-layout-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
+    app.installed = true;
+    app.service_mode = false;
+    app.forward_running = true;
+    app.page = NavPage::Settings;
+    app.banner = Some((
+        BannerKind::Success,
+        "Node Switched".into(),
+        "Selection verified by read-back from Forward.".into(),
+    ));
+
+    let size = Size::new(1020.0, 680.0);
+    let full = Rectangle::with_size(size);
+    let mut renderer =
+        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
+    let mut el = app.view();
+    let mut tree = Tree::new(el.as_widget());
+    let node = el
+        .as_widget()
+        .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+
+    // Layout path: root row[2] -> main canvas container[0] -> root_col[1] -> scrollable
+    let root_col = &node.children()[2].children()[0];
+    let banner = &root_col.children()[0];
+    let scroll_node = &root_col.children()[1];
+    let scroll_bounds = scroll_node.bounds();
+    let content_node = &scroll_node.children()[0];
+    let content_bounds = content_node.bounds();
+    let danger_card = content_node.children().last().expect("danger card");
+
+    // 1. Cards align horizontally with the banner above them (no gutter offset).
+    assert_eq!(
+        danger_card.bounds().width,
+        banner.bounds().width,
+        "settings cards must stay flush-aligned with banner"
+    );
+
+    // 2. Danger card has >= 16px bottom clearance inside scrollable content, so
+    //    snap() truncation of fractional bounds.y never clips its bottom border.
+    let card_bottom = danger_card.bounds().y + danger_card.bounds().height;
+    let clearance = content_bounds.height - card_bottom;
+    assert!(
+        clearance >= 15.5,
+        "expected >=16px bottom clearance below danger_card, got {clearance:.2}"
+    );
+    let max_scroll = (content_bounds.height - scroll_bounds.height).max(0.0);
+    let visible_card_bottom = scroll_bounds.y + card_bottom - max_scroll;
+    let snapped_clip_bottom = (scroll_bounds.y as u32 + scroll_bounds.height as u32) as f32;
+    assert!(
+        visible_card_bottom + 2.0 < snapped_clip_bottom,
+        "danger_card bottom ({visible_card_bottom:.1}) too close to snapped clip ({snapped_clip_bottom:.1})"
+    );
+
+    // 3. Idle overlay scrollbar draws no scrollbar layer (1 base + 1 scroll content layer = 2).
+    let draw_layers = |renderer: &mut iced::Renderer,
+                       el: &Element<'_, Message>,
+                       tree: &Tree,
+                       cursor: mouse::Cursor|
+     -> usize {
+        renderer.clear();
+        el.as_widget().draw(
+            tree,
+            renderer,
+            &app.theme(),
+            &Style { text_color: Color::BLACK },
+            Layout::new(&node),
+            cursor,
+            &full,
+        );
+        let iced::Renderer::Secondary(skia) = renderer else {
+            unreachable!()
+        };
+        skia.layers().len()
+    };
+
+    let idle_layers = draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Unavailable);
+    assert_eq!(
+        idle_layers, 2,
+        "idle overlay scrollbar should not add a scrollbar layer"
+    );
+
+    // 4. Wheel scroll reveals the overlay scrollbar (adds scrollbar layer -> 3),
+    //    and advancing past hold+fade hides it back down to 2 layers.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let mut null_clip = clipboard::Null;
+    let scroll_center = Point::new(
+        node.children()[2].bounds().x + scroll_bounds.x + scroll_bounds.width * 0.5,
+        scroll_bounds.y + scroll_bounds.height * 0.5,
+    );
+    el.as_widget_mut().on_event(
+        &mut tree,
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Available(scroll_center),
+        &renderer,
+        &mut null_clip,
+        &mut shell,
+        &full,
+    );
+    let active_layers = draw_layers(
+        &mut renderer,
+        &el,
+        &tree,
+        mouse::Cursor::Available(scroll_center),
+    );
+    assert_eq!(
+        active_layers, 3,
+        "scrolling should reveal the slim overlay scrollbar"
+    );
+
+    // Pump enough frames to finish smooth scroll, then advance past hold + fade.
+    let mut t = Instant::now();
+    for _ in 0..80 {
+        t += Duration::from_millis(16);
+        let mut s = Shell::new(&mut messages);
+        el.as_widget_mut().on_event(
+            &mut tree,
+            Event::Window(window::Event::RedrawRequested(t)),
+            Layout::new(&node),
+            mouse::Cursor::Available(scroll_center),
+            &renderer,
+            &mut null_clip,
+            &mut s,
+            &full,
+        );
+    }
+    t += Duration::from_millis(1500);
+    let mut s = Shell::new(&mut messages);
+    el.as_widget_mut().on_event(
+        &mut tree,
+        Event::Window(window::Event::RedrawRequested(t)),
+        Layout::new(&node),
+        mouse::Cursor::Available(scroll_center),
+        &renderer,
+        &mut null_clip,
+        &mut s,
+        &full,
+    );
+    let faded_layers = draw_layers(
+        &mut renderer,
+        &el,
+        &tree,
+        mouse::Cursor::Available(scroll_center),
+    );
+    assert_eq!(
+        faded_layers, 2,
+        "overlay scrollbar should auto-hide after inactivity"
+    );
+
+    // 5. Hovering the right edge of the scrollable immediately reveals the bar for dragging.
+    let edge_pt = Point::new(
+        node.children()[2].bounds().x + scroll_bounds.x + scroll_bounds.width - 2.0,
+        scroll_bounds.y + scroll_bounds.height * 0.5,
+    );
+    let hovered_layers = draw_layers(
+        &mut renderer,
+        &el,
+        &tree,
+        mouse::Cursor::Available(edge_pt),
+    );
+    assert_eq!(
+        hovered_layers, 3,
+        "hovering the right edge should reveal the overlay scrollbar"
+    );
 }

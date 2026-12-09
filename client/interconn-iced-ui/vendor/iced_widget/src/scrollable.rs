@@ -531,6 +531,18 @@ where
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) =
             scrollbars.is_mouse_over(cursor);
 
+        let hovered_scrollbar =
+            (mouse_over_y_scrollbar && scrollbars.y.is_some())
+                || (mouse_over_x_scrollbar && scrollbars.x.is_some());
+        if hovered_scrollbar != state.was_scrollbar_hovered {
+            state.was_scrollbar_hovered = hovered_scrollbar;
+            if hovered_scrollbar {
+                shell.request_redraw(window::RedrawRequest::NextFrame);
+            } else {
+                state.mark_scrollbar_active(Instant::now(), shell);
+            }
+        }
+
         if let Some(last_scrolled) = state.last_scrolled {
             let clear_transaction = match event {
                 Event::Mouse(
@@ -739,9 +751,15 @@ where
                         | touch::Event::FingerLost { .. }
                 )
         ) {
+            let was_active = state.scroll_area_touched_at.is_some()
+                || state.x_scroller_grabbed_at.is_some()
+                || state.y_scroller_grabbed_at.is_some();
             state.scroll_area_touched_at = None;
             state.x_scroller_grabbed_at = None;
             state.y_scroller_grabbed_at = None;
+            if was_active {
+                state.mark_scrollbar_active(Instant::now(), shell);
+            }
 
             return content_status;
         }
@@ -798,6 +816,11 @@ where
                 };
 
                 let aligned = self.direction.align(delta);
+                let now = Instant::now();
+                if scrollbars.active() {
+                    state.scrollbar_active_at = Some(now);
+                    state.scrollbar_now = Some(now);
+                }
                 if smooth {
                     if state.smooth_pending.x * aligned.x < 0.0 {
                         state.smooth_pending.x = 0.0;
@@ -808,12 +831,17 @@ where
                     state.smooth_pending = state.smooth_pending + aligned;
                     let initial = state.smooth_pending * 0.25;
                     state.smooth_pending = state.smooth_pending - initial;
-                    state.smooth_last_frame = Some(Instant::now());
+                    state.smooth_last_frame = Some(now);
                     state.scroll(initial, bounds, content_bounds);
                     shell.request_redraw(window::RedrawRequest::NextFrame);
                 } else {
                     state.clear_smooth();
                     state.scroll(aligned, bounds, content_bounds);
+                    if scrollbars.active() {
+                        shell.request_redraw(window::RedrawRequest::At(
+                            now + SCROLLBAR_HOLD,
+                        ));
+                    }
                 }
 
                 let has_scrolled = notify_scroll(
@@ -863,6 +891,12 @@ where
                                 bounds,
                                 content_bounds,
                             );
+                            if scrollbars.active() {
+                                state.mark_scrollbar_active(
+                                    Instant::now(),
+                                    shell,
+                                );
+                            }
 
                             state.scroll_area_touched_at =
                                 Some(cursor_position);
@@ -883,6 +917,8 @@ where
                 event::Status::Captured
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                state.scrollbar_now = Some(now);
+                let mut smooth_active = false;
                 if state.smooth_pending.x.abs() > 0.0
                     || state.smooth_pending.y.abs() > 0.0
                 {
@@ -917,18 +953,42 @@ where
                     let next_y = state
                         .offset_y
                         .absolute(bounds.height, content_bounds.height);
-                    if (next_x - prev_x).abs() < 0.01 {
+                    if step.x != 0.0 && (next_x - prev_x).abs() < 1e-4 {
                         state.smooth_pending.x = 0.0;
                     }
-                    if (next_y - prev_y).abs() < 0.01 {
+                    if step.y != 0.0 && (next_y - prev_y).abs() < 1e-4 {
                         state.smooth_pending.y = 0.0;
+                    }
+                    if scrollbars.active() {
+                        state.scrollbar_active_at = Some(now);
                     }
                     if state.smooth_pending.x.abs() > 0.0
                         || state.smooth_pending.y.abs() > 0.0
                     {
+                        smooth_active = true;
                         shell.request_redraw(window::RedrawRequest::NextFrame);
                     } else {
                         state.smooth_last_frame = None;
+                    }
+                }
+                if !smooth_active {
+                    if let Some(active_at) = state.scrollbar_active_at {
+                        if hovered_scrollbar || state.scrollers_grabbed() {
+                            state.scrollbar_active_at = Some(now);
+                        } else {
+                            let elapsed = now.saturating_duration_since(active_at);
+                            if elapsed < SCROLLBAR_HOLD {
+                                shell.request_redraw(window::RedrawRequest::At(
+                                    active_at + SCROLLBAR_HOLD,
+                                ));
+                            } else if elapsed < SCROLLBAR_HOLD + SCROLLBAR_FADE {
+                                shell.request_redraw(
+                                    window::RedrawRequest::NextFrame,
+                                );
+                            } else {
+                                state.scrollbar_active_at = None;
+                            }
+                        }
                     }
                 }
                 let _ = notify_viewport(
@@ -1073,50 +1133,85 @@ where
                     }
                 };
 
-            renderer.with_layer(
-                Rectangle {
-                    width: (visible_bounds.width + 2.0).min(viewport.width),
-                    height: (visible_bounds.height + 2.0).min(viewport.height),
-                    ..visible_bounds
-                },
-                |renderer| {
-                    if let Some(scrollbar) = scrollbars.y {
-                        draw_scrollbar(
-                            renderer,
-                            style.vertical_rail,
-                            &scrollbar,
-                        );
-                    }
+            let y_alpha = if self
+                .direction
+                .vertical()
+                .is_some_and(|s| s.spacing.is_none())
+            {
+                state.overlay_alpha(
+                    mouse_over_y_scrollbar
+                        || state.y_scroller_grabbed_at.is_some(),
+                )
+            } else {
+                1.0
+            };
+            let x_alpha = if self
+                .direction
+                .horizontal()
+                .is_some_and(|s| s.spacing.is_none())
+            {
+                state.overlay_alpha(
+                    mouse_over_x_scrollbar
+                        || state.x_scroller_grabbed_at.is_some(),
+                )
+            } else {
+                1.0
+            };
 
-                    if let Some(scrollbar) = scrollbars.x {
-                        draw_scrollbar(
-                            renderer,
-                            style.horizontal_rail,
-                            &scrollbar,
-                        );
-                    }
+            let draw_y = scrollbars.y.is_some() && y_alpha > 0.001;
+            let draw_x = scrollbars.x.is_some() && x_alpha > 0.001;
 
-                    if let (Some(x), Some(y)) = (scrollbars.x, scrollbars.y) {
-                        let background =
-                            style.gap.or(style.container.background);
-
-                        if let Some(background) = background {
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle {
-                                        x: y.bounds.x,
-                                        y: x.bounds.y,
-                                        width: y.bounds.width,
-                                        height: x.bounds.height,
-                                    },
-                                    ..renderer::Quad::default()
-                                },
-                                background,
+            if draw_y || draw_x {
+                renderer.with_layer(
+                    Rectangle {
+                        width: (visible_bounds.width + 2.0).min(viewport.width),
+                        height: (visible_bounds.height + 2.0)
+                            .min(viewport.height),
+                        ..visible_bounds
+                    },
+                    |renderer| {
+                        if let (true, Some(scrollbar)) = (draw_y, scrollbars.y)
+                        {
+                            draw_scrollbar(
+                                renderer,
+                                fade_rail(style.vertical_rail, y_alpha),
+                                &scrollbar,
                             );
                         }
-                    }
-                },
-            );
+
+                        if let (true, Some(scrollbar)) = (draw_x, scrollbars.x)
+                        {
+                            draw_scrollbar(
+                                renderer,
+                                fade_rail(style.horizontal_rail, x_alpha),
+                                &scrollbar,
+                            );
+                        }
+
+                        if let (true, true, Some(x), Some(y)) =
+                            (draw_x, draw_y, scrollbars.x, scrollbars.y)
+                        {
+                            let background =
+                                style.gap.or(style.container.background);
+
+                            if let Some(background) = background {
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle {
+                                            x: y.bounds.x,
+                                            y: x.bounds.y,
+                                            width: y.bounds.width,
+                                            height: x.bounds.height,
+                                        },
+                                        ..renderer::Quad::default()
+                                    },
+                                    background,
+                                );
+                            }
+                        }
+                    },
+                );
+            }
         } else {
             self.content.as_widget().draw(
                 &tree.children[0],
@@ -1341,6 +1436,28 @@ fn notify_viewport<Message>(
     true
 }
 
+const SCROLLBAR_HOLD: Duration = Duration::from_millis(900);
+const SCROLLBAR_FADE: Duration = Duration::from_millis(250);
+
+fn scale_color(mut color: Color, alpha: f32) -> Color {
+    color.a *= alpha;
+    color
+}
+
+fn fade_rail(mut rail: Rail, alpha: f32) -> Rail {
+    if alpha >= 0.999 {
+        return rail;
+    }
+    if let Some(Background::Color(ref mut color)) = rail.background {
+        color.a *= alpha;
+    }
+    rail.border.color = scale_color(rail.border.color, alpha);
+    rail.scroller.color = scale_color(rail.scroller.color, alpha);
+    rail.scroller.border.color =
+        scale_color(rail.scroller.border.color, alpha);
+    rail
+}
+
 #[derive(Debug, Clone, Copy)]
 struct State {
     scroll_area_touched_at: Option<Point>,
@@ -1353,6 +1470,9 @@ struct State {
     last_scrolled: Option<Instant>,
     smooth_pending: Vector,
     smooth_last_frame: Option<Instant>,
+    scrollbar_active_at: Option<Instant>,
+    scrollbar_now: Option<Instant>,
+    was_scrollbar_hovered: bool,
 }
 
 impl Default for State {
@@ -1368,6 +1488,43 @@ impl Default for State {
             last_scrolled: None,
             smooth_pending: Vector::ZERO,
             smooth_last_frame: None,
+            scrollbar_active_at: None,
+            scrollbar_now: None,
+            was_scrollbar_hovered: false,
+        }
+    }
+}
+
+impl State {
+    fn mark_scrollbar_active<Message>(
+        &mut self,
+        now: Instant,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        self.scrollbar_active_at = Some(now);
+        self.scrollbar_now = Some(now);
+        shell.request_redraw(window::RedrawRequest::At(now + SCROLLBAR_HOLD));
+    }
+
+    fn overlay_alpha(&self, pinned: bool) -> f32 {
+        if pinned
+            || self.smooth_pending.x.abs() > 0.0
+            || self.smooth_pending.y.abs() > 0.0
+        {
+            return 1.0;
+        }
+        let Some(active_at) = self.scrollbar_active_at else {
+            return 0.0;
+        };
+        let now = self.scrollbar_now.unwrap_or(active_at);
+        let elapsed = now.saturating_duration_since(active_at);
+        if elapsed < SCROLLBAR_HOLD {
+            1.0
+        } else if elapsed < SCROLLBAR_HOLD + SCROLLBAR_FADE {
+            1.0 - (elapsed - SCROLLBAR_HOLD).as_secs_f32()
+                / SCROLLBAR_FADE.as_secs_f32()
+        } else {
+            0.0
         }
     }
 }

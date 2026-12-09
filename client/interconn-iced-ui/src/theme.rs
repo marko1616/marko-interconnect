@@ -1,5 +1,5 @@
 use iced::font::{Family, Weight};
-use iced::widget::{button, container, pick_list, text, text_input};
+use iced::widget::{button, container, pick_list, scrollable, text, text_input};
 use iced::{Border, Color, Font, Shadow, Theme};
 
 pub const FONT_INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
@@ -500,6 +500,90 @@ pub fn pick_style(p: Palette) -> impl Fn(&Theme, pick_list::Status) -> pick_list
                 width: 1.0,
                 radius: 8.0.into(),
             },
+        }
+    }
+}
+
+pub fn overlay_v_direction() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(5)
+            .scroller_width(5)
+            .margin(2),
+    )
+}
+
+pub fn overlay_h_direction() -> scrollable::Direction {
+    scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new()
+            .width(4)
+            .scroller_width(4)
+            .margin(2),
+    )
+}
+
+pub fn overlay_scrollable(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |_, status| {
+        let base_scroller = if p.dark {
+            Color::from_rgba(0.82, 0.86, 0.92, 0.36)
+        } else {
+            Color::from_rgba(0.28, 0.33, 0.40, 0.42)
+        };
+        let hover_scroller = if p.dark {
+            Color::from_rgba(0.82, 0.86, 0.92, 0.64)
+        } else {
+            Color::from_rgba(0.28, 0.33, 0.40, 0.68)
+        };
+        let make_rail = |color: Color| scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: scrollable::Scroller {
+                color,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 999.0.into(),
+                },
+            },
+        };
+        let (v_color, h_color) = match status {
+            scrollable::Status::Active => (base_scroller, base_scroller),
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+            } => (
+                if is_vertical_scrollbar_hovered {
+                    hover_scroller
+                } else {
+                    base_scroller
+                },
+                if is_horizontal_scrollbar_hovered {
+                    hover_scroller
+                } else {
+                    base_scroller
+                },
+            ),
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+            } => (
+                if is_vertical_scrollbar_dragged {
+                    p.primary
+                } else {
+                    base_scroller
+                },
+                if is_horizontal_scrollbar_dragged {
+                    p.primary
+                } else {
+                    base_scroller
+                },
+            ),
+        };
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: make_rail(v_color),
+            horizontal_rail: make_rail(h_color),
+            gap: None,
         }
     }
 }
