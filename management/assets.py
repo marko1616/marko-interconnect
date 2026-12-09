@@ -1,7 +1,9 @@
 """Checksum-verified build asset downloads (fonts, GeoIP, runtime zips)."""
 import hashlib
 import os
+import re
 import shutil
+import tarfile
 import tempfile
 from pathlib import Path
 from urllib.request import urlopen
@@ -32,6 +34,11 @@ FONT_ASSETS = (
 GEOIP_DB_URL = 'https://github.com/SagerNet/sing-geoip/releases/download/20261112/geoip.db'
 GEOIP_DB_SHA256 = '0da32148f688ba65c0c6b2e2e0b1e6261802534819545d6fd2e3c8e71322825e'
 GEOIP_DB_FILENAME = 'geoip-20261112.db'
+
+WINIT_VERSION = '0.30.13'
+WINIT_CRATE_URL = f'https://static.crates.io/crates/winit/winit-{WINIT_VERSION}.crate'
+WINIT_CRATE_SHA256 = 'a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d'
+WINIT_PATCH_REL = f'client/interconn-iced-ui/patches/winit-{WINIT_VERSION}-dpi.patch'
 
 
 def verified_asset(cache, url, digest, filename=None):
@@ -113,3 +120,117 @@ def ensure_geoip_foreign(root, sing_box=None, force=False):
     cache = root / 'client/target/runtime-downloads'
     geoip_db = verified_asset(cache, GEOIP_DB_URL, GEOIP_DB_SHA256, filename=GEOIP_DB_FILENAME)
     return compile_geoip_foreign(geoip_db, target, sing_box=core)
+
+
+_HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+def apply_unified_patch(base_dir, patch_text):
+    """Apply a unified diff strictly (exact context match, no external patch binary)."""
+    base_dir = Path(base_dir).resolve()
+    lines = patch_text.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith('--- '):
+            i += 1
+            continue
+        if i + 1 >= len(lines) or not lines[i + 1].startswith('+++ '):
+            raise Invalid('Malformed unified patch header')
+        rel = lines[i + 1][4:].split('\t', 1)[0].strip()
+        if rel.startswith('b/'):
+            rel = rel[2:]
+        target = (base_dir / rel).resolve()
+        if base_dir not in target.parents:
+            raise Invalid(f'Patch target escapes base directory: {rel}')
+        i += 2
+        orig = target.read_text(encoding='utf-8').splitlines(keepends=True)
+        out = []
+        cursor = 0
+        while i < len(lines) and lines[i].startswith('@@ '):
+            m = _HUNK_RE.match(lines[i])
+            if not m:
+                raise Invalid(f'Malformed patch hunk header: {lines[i]!r}')
+            old_start = int(m.group(1))
+            old_len = int(m.group(2)) if m.group(2) is not None else 1
+            i += 1
+            hunk_start = max(old_start - 1, 0)
+            if hunk_start < cursor:
+                raise Invalid(f'Overlapping patch hunk in {rel}')
+            out.extend(orig[cursor:hunk_start])
+            cursor = hunk_start
+            consumed = 0
+            while i < len(lines) and not lines[i].startswith(('@@ ', '--- ')):
+                line = lines[i]
+                if line.startswith('\\'):
+                    i += 1
+                    continue
+                tag, body = line[0], line[1:]
+                if tag == ' ':
+                    if cursor >= len(orig) or orig[cursor] != body:
+                        raise Invalid(f'Patch context mismatch in {rel} at line {cursor + 1}')
+                    out.append(body)
+                    cursor += 1
+                    consumed += 1
+                elif tag == '-':
+                    if cursor >= len(orig) or orig[cursor] != body:
+                        raise Invalid(f'Patch removal mismatch in {rel} at line {cursor + 1}')
+                    cursor += 1
+                    consumed += 1
+                elif tag == '+':
+                    out.append(body)
+                else:
+                    raise Invalid(f'Unexpected patch line prefix in {rel}: {tag!r}')
+                i += 1
+            if consumed != old_len:
+                raise Invalid(f'Patch hunk length mismatch in {rel}: expected {old_len}, got {consumed}')
+        out.extend(orig[cursor:])
+        target.write_text(''.join(out), encoding='utf-8')
+
+
+def ensure_patched_winit(root):
+    """Prepare patched winit crate in client/target/patched-crates/winit-0.30.13."""
+    root = Path(root).resolve()
+    patch_file = root / WINIT_PATCH_REL
+    if not patch_file.is_file():
+        raise Invalid(f'Missing winit patch file: {patch_file}')
+    patch_bytes = patch_file.read_bytes()
+    stamp = hashlib.sha256(patch_bytes + WINIT_CRATE_SHA256.encode('ascii')).hexdigest()
+    out_dir = root / 'client/target/patched-crates' / f'winit-{WINIT_VERSION}'
+    stamp_file = out_dir / '.patch-sha256'
+    if (out_dir / 'Cargo.toml').is_file() and stamp_file.is_file() and stamp_file.read_text().strip() == stamp:
+        return out_dir
+
+    crate_path = None
+    cargo_cache = root / 'client/target/cargo-home-iced/registry/cache'
+    if cargo_cache.is_dir():
+        for candidate in cargo_cache.rglob(f'winit-{WINIT_VERSION}.crate'):
+            with candidate.open('rb') as src:
+                if hashlib.file_digest(src, 'sha256').hexdigest() == WINIT_CRATE_SHA256:
+                    crate_path = candidate
+                    break
+    if crate_path is None:
+        crate_path = verified_asset(
+            root / 'client/target/runtime-downloads',
+            WINIT_CRATE_URL,
+            WINIT_CRATE_SHA256,
+            filename=f'winit-{WINIT_VERSION}.crate',
+        )
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir.parent) as tmp:
+        tmp_root = Path(tmp)
+        prefix = f'winit-{WINIT_VERSION}/'
+        with tarfile.open(crate_path, 'r:gz') as tar:
+            for member in tar.getmembers():
+                if not member.name.startswith(prefix) or '..' in Path(member.name).parts:
+                    raise Invalid(f'Unexpected archive member in winit crate: {member.name}')
+                if member.issym() or member.islnk():
+                    raise Invalid(f'Refusing symlink in winit crate: {member.name}')
+            tar.extractall(tmp_root)
+        extracted = tmp_root / f'winit-{WINIT_VERSION}'
+        apply_unified_patch(extracted, patch_bytes.decode('utf-8'))
+        (extracted / '.patch-sha256').write_text(stamp + '\n', encoding='utf-8')
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        shutil.move(str(extracted), str(out_dir))
+    return out_dir

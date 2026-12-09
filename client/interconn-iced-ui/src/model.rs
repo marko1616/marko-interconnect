@@ -308,15 +308,13 @@ pub enum RendererChoice {
     Auto,
     Dx12,
     Vulkan,
-    Software,
 }
 
 impl RendererChoice {
-    pub const ALL: [RendererChoice; 4] = [
+    pub const ALL: [RendererChoice; 3] = [
         RendererChoice::Auto,
         RendererChoice::Dx12,
         RendererChoice::Vulkan,
-        RendererChoice::Software,
     ];
 
     pub fn key(self) -> &'static str {
@@ -324,7 +322,6 @@ impl RendererChoice {
             Self::Auto => "auto",
             Self::Dx12 => "dx12",
             Self::Vulkan => "vulkan",
-            Self::Software => "tiny-skia",
         }
     }
 
@@ -332,7 +329,6 @@ impl RendererChoice {
         match s.trim().to_ascii_lowercase().as_str() {
             "dx12" => Self::Dx12,
             "vulkan" => Self::Vulkan,
-            "tiny-skia" | "software" => Self::Software,
             _ => Self::Auto,
         }
     }
@@ -354,9 +350,6 @@ impl RendererChoice {
                 std::env::set_var("ICED_BACKEND", "wgpu");
                 std::env::set_var("WGPU_BACKEND", "vulkan");
             }
-            Self::Software => {
-                std::env::set_var("ICED_BACKEND", "tiny-skia");
-            }
         }
     }
 }
@@ -364,10 +357,9 @@ impl RendererChoice {
 impl std::fmt::Display for RendererChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Auto => f.write_str("Auto (GPU -> Software)"),
+            Self::Auto => f.write_str("Auto (Recommended)"),
             Self::Dx12 => f.write_str("DirectX 12 (GPU)"),
             Self::Vulkan => f.write_str("Vulkan (GPU)"),
-            Self::Software => f.write_str("Software (tiny-skia)"),
         }
     }
 }
@@ -446,7 +438,8 @@ fn renderer_choice_round_trips_keys() {
     for choice in RendererChoice::ALL {
         assert_eq!(RendererChoice::from_key(choice.key()), choice);
     }
-    assert_eq!(RendererChoice::from_key("software"), RendererChoice::Software);
+    assert_eq!(RendererChoice::from_key("software"), RendererChoice::Auto);
+    assert_eq!(RendererChoice::from_key("tiny-skia"), RendererChoice::Auto);
     assert_eq!(RendererChoice::from_key("unknown"), RendererChoice::Auto);
 }
 

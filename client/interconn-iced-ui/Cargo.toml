@@ -6,7 +6,7 @@ rust-version = "1.85"
 description = "Cross-platform iced desktop GUI for interconn-client"
 
 [dependencies]
-iced = { version = "0.13.1", default-features = false, features = ["wgpu", "tiny-skia", "canvas", "tokio", "advanced", "lazy"] }
+iced = { version = "0.13.1", default-features = false, features = ["wgpu", "canvas", "tokio", "advanced", "lazy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
@@ -22,10 +22,5 @@ strip = true
 opt-level = 3
 
 [patch.crates-io]
-iced_graphics = { path = "vendor/iced_graphics" }
-iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
-winit = { path = "vendor/winit" }
-
-[dev-dependencies]
-iced_tiny_skia = { version = "0.13.0", features = ["geometry"] }
-tiny-skia = "0.11.4"
+# Prepared from crates.io winit 0.30.13 + patches/winit-0.30.13-dpi.patch via `cli.py fetch-assets`.
+winit = { path = "../target/patched-crates/winit-0.30.13" }

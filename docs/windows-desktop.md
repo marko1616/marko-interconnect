@@ -40,7 +40,7 @@ All three layers are cleanly separated:
 - **Logs**: live searchable log stream with level filters (`Error` / `Warn` / `Info` / `Debug` / `Trace`). Click any line to copy it.
 - **Settings**:
   - Uplink adapter, profile, TUN toggle, and local HTTP/SOCKS5 proxy options.
-  - **Graphics Renderer**: `Auto`, `DirectX 12`, `Vulkan`, or `Software (tiny-skia)` (restart to apply; active GPU/backend is shown underneath and logged at startup).
+  - **Graphics Renderer**: `Auto`, `DirectX 12`, or `Vulkan` via `wgpu` (restart to apply; active GPU/backend is shown underneath and logged at startup, with automatic DX12 WARP fallback when no hardware GPU is present).
   - **Monospace Font**: JetBrains Mono (built-in), Terminess Nerd, or Cascadia Mono.
   - **Debug — TUN Capture**: adjusts the automatic restart budget (default 3 retries per 10 minutes; `0` disables auto-retry) for the current session.
   - **Clear Saved Credentials**: stops this instance and removes only `data/session.json`; preferences remain intact.

@@ -1,0 +1,84 @@
+--- a/src/platform_impl/windows/event_loop.rs
++++ b/src/platform_impl/windows/event_loop.rs
+@@ -2270,7 +2270,7 @@
+ 
+             // `allow_resize` prevents us from re-applying DPI adjustment to the restored size after
+             // exiting fullscreen (the restored size is already DPI adjusted).
+-            let new_physical_inner_size = match allow_resize {
++            let default_physical_inner_size = match allow_resize {
+                 // We calculate our own size because the default suggested rect doesn't do a great
+                 // job of preserving the window's logical size.
+                 true => old_physical_inner_size
+@@ -2279,7 +2279,7 @@
+                 false => old_physical_inner_size,
+             };
+ 
+-            let new_inner_size = Arc::new(Mutex::new(new_physical_inner_size));
++            let new_inner_size = Arc::new(Mutex::new(default_physical_inner_size));
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+                 event: ScaleFactorChanged {
+@@ -2291,22 +2291,30 @@
+             let new_physical_inner_size = *new_inner_size.lock().unwrap();
+             drop(new_inner_size);
+ 
+-            let dragging_window: bool;
+-
++            // When the application did not override the size, apply the OS-provided
++            // `suggested_rect` directly (per Microsoft WM_DPICHANGED guidance and
++            // upstream winit#4041 / PR#4341). Recomputing a conservative rect and
++            // nudging it toward `MonitorFromWindow` pushes the window back onto the
++            // old monitor during mixed-DPI drags on Windows 11.
++            let new_outer_rect: RECT = if allow_resize
++                && new_physical_inner_size == default_physical_inner_size
+             {
+-                let window_state = userdata.window_state_lock();
+-                dragging_window =
+-                    window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
+-                // Unset maximized if we're changing the window's size.
+-                if new_physical_inner_size != old_physical_inner_size {
+-                    WindowState::set_window_flags(window_state, window, |f| {
+-                        f.set(WindowFlags::MAXIMIZED, false)
+-                    });
++                suggested_rect
++            } else {
++                let dragging_window: bool;
++
++                {
++                    let window_state = userdata.window_state_lock();
++                    dragging_window =
++                        window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
++                    // Unset maximized if we're changing the window's size.
++                    if new_physical_inner_size != old_physical_inner_size {
++                        WindowState::set_window_flags(window_state, window, |f| {
++                            f.set(WindowFlags::MAXIMIZED, false)
++                        });
++                    }
+                 }
+-            }
+ 
+-            let new_outer_rect: RECT;
+-            {
+                 let suggested_ul =
+                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
+ 
+@@ -2349,7 +2357,7 @@
+                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+                 let conservative_rect_monitor =
+                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
+-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
++                if conservative_rect_monitor == new_dpi_monitor {
+                     conservative_rect
+                 } else {
+                     let get_monitor_rect = |monitor| {
+@@ -2402,8 +2410,8 @@
+                     }
+ 
+                     conservative_rect
+-                };
+-            }
++                }
++            };
+ 
+             unsafe {
+                 SetWindowPos(

@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 from server.contracts import Invalid
-from .assets import ensure_geoip_foreign, ensure_iced_fonts, find_sing_box
+from .assets import ensure_geoip_foreign, ensure_iced_fonts, ensure_patched_winit, find_sing_box
 from .client_build import build_capture, build_clients
 from .windows_release import build_windows_release
 from .paths import ROOT
@@ -238,6 +238,8 @@ def main():
         try:
             fonts = ensure_iced_fonts(ROOT)
             Console().print(f"UI fonts ready: {fonts}", markup=False)
+            winit = ensure_patched_winit(ROOT)
+            Console().print(f"Patched winit ready: {winit}", markup=False)
             if geoip:
                 if find_sing_box():
                     srs = ensure_geoip_foreign(ROOT)

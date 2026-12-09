@@ -1093,6 +1093,8 @@ dependencies = [
 [[package]]
 name = "iced_graphics"
 version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba25a18cfa6d5cc160aca7e1b34f73ccdff21680fa8702168c09739767b6c66f"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1138,6 +1140,8 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c625d368284fcc43b0b36b176f76eff1abebe7959dd58bd8ce6897d641962a50"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -1231,12 +1235,10 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
  "iced",
- "iced_tiny_skia",
  "log",
  "marko-windows-selector-pipe",
  "serde",
  "serde_json",
- "tiny-skia",
  "tokio",
 ]
 

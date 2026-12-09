@@ -23,7 +23,7 @@ client/                      Rust client workspace
   src/v1/                    Windows portable runtime: forwarder, UDP relay, DNS, egress binding,
                              capture supervisor, diagnostics, desktop broker/launcher
   capture/                   Go Wintun packet capture + Windows TCP/UDP process lookup
-  interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu / tiny-skia fallback)
+  interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
   tests/                     Rust contract/integration tests and static wiring checks
 skills/type-driven-development/  Static type-contract engineering rules (Rust/Haskell)

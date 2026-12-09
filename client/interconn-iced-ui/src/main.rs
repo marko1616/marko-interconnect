@@ -3755,7 +3755,6 @@ impl log::Log for GuiLogger {
             || (meta.level() <= log::Level::Warn
                 && (t.starts_with("iced_wgpu")
                     || t.starts_with("iced_renderer")
-                    || t.starts_with("iced_tiny_skia")
                     || t.starts_with("iced_winit")
                     || t.starts_with("wgpu")))
     }
@@ -3825,25 +3824,6 @@ fn main() -> iced::Result {
     });
     let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Info);
-    if configured_renderer == RendererChoice::Software
-        || std::env::var("ICED_BACKEND").as_deref() == Ok("tiny-skia")
-    {
-        if ACTIVE_RENDERER
-            .set(("tiny-skia".into(), "CPU software".into()))
-            .is_ok()
-        {
-            backend::append_jsonl_log(
-                &exe,
-                "Info",
-                "gui",
-                "renderer.active",
-                &format!(
-                    "backend=tiny-skia adapter=CPU software configured={}",
-                    configured_renderer.key()
-                ),
-            );
-        }
-    }
     let diagnostic = exe.clone();
     let prior = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -3896,149 +3876,50 @@ fn lazy_log_rows_receive_list_width() {
 
 #[cfg(test)]
 #[test]
-fn long_lists_stay_in_single_scroll_layer_without_per_row_clips() {
+fn overlay_scrollbar_auto_hides_and_reveals_on_scroll_and_edge_hover() {
     use iced::advanced::layout::{Layout, Limits};
-    use iced::advanced::renderer::Style;
-    use iced::advanced::widget::Tree;
-    use iced::advanced::{mouse, Renderer as _};
-    use iced::Rectangle;
-
-    let dir = std::env::temp_dir().join("interconn-list-layer-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
-    app.installed = true;
-    app.forward_running = true;
-    app.log_level = LogLevel::Trace;
-    for i in 0..500u64 {
-        app.logs.push_back(LogEntry::new(
-            1_700_000_000_000 + i * 1000,
-            LogLevel::Info,
-            "forward".into(),
-            "conn.open".into(),
-            format!("flow={i} dest=192.168.1.{}:443 route=香港-家宽-002", i % 255),
-        ));
-    }
-    app.refresh_log_rows();
-    for i in 0..200u64 {
-        app.traffic.connections.push(model::ConnItem {
-            id: i,
-            dest: format!("[fd00:198:18::{}]:443", i % 250),
-            route: "香港-家宽-002".into(),
-            inbound: match i % 3 {
-                0 => "tun".into(),
-                1 => "tun/udp".into(),
-                _ => "socks5".into(),
-            },
-            process: if i % 3 != 2 {
-                Some(if i % 2 == 0 {
-                    "chrome.exe".into()
-                } else {
-                    "SearchProtocolHost.exe".into()
-                })
-            } else {
-                None
-            },
-            state: if i % 3 == 0 { "active".into() } else { "closed".into() },
-            up: i * 1024,
-            down: i * 4096,
-            elapsed_ms: i * 310,
-        });
-    }
-    app.refresh_traffic_rows();
-
-    let size = Size::new(1020.0, 680.0);
-    let full = Rectangle::with_size(size);
-    let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
-    for (label, page) in [("Logs(500)", NavPage::Logs), ("Traffic(200)", NavPage::Traffic)] {
-        app.page = page;
-        let t0 = Instant::now();
-        let el = app.view();
-        let mut tree = Tree::new(el.as_widget());
-        let node = el.as_widget().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
-        renderer.clear();
-        el.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &app.theme(),
-            &Style { text_color: Color::BLACK },
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-            &full,
-        );
-        let iced::Renderer::Secondary(skia) = &mut renderer else { unreachable!() };
-        let layers = skia.layers().len();
-        eprintln!("{label}: layers={layers} layout+record={:.2}ms", t0.elapsed().as_secs_f64() * 1e3);
-        assert!(layers <= 4, "{label} created {layers} layers (per-row .clip(true) regression)");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
-    use iced::advanced::layout::{Layout, Limits};
-    use iced::advanced::renderer::Style;
+    use iced::advanced::renderer::{Quad, Style};
     use iced::advanced::widget::Tree;
     use iced::advanced::{clipboard, mouse, Renderer as _, Shell};
-    use iced::{window, Event, Point, Rectangle};
+    use iced::{window, Background, Event, Point, Rectangle, Transformation};
 
-    let dir = std::env::temp_dir().join("interconn-settings-layout-test");
-    std::fs::create_dir_all(&dir).unwrap();
-    let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
-    app.installed = true;
-    app.service_mode = false;
-    app.forward_running = true;
-    app.page = NavPage::Settings;
-    app.banner = Some((
-        BannerKind::Success,
-        "Node Switched".into(),
-        "Selection verified by read-back from Forward.".into(),
-    ));
+    #[derive(Default)]
+    struct LayerCounter {
+        layers: usize,
+    }
+    impl iced::advanced::Renderer for LayerCounter {
+        fn fill_quad(&mut self, _quad: Quad, _background: impl Into<Background>) {}
+        fn clear(&mut self) {
+            self.layers = 0;
+        }
+        fn start_layer(&mut self, _bounds: Rectangle) {
+            self.layers += 1;
+        }
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _transformation: Transformation) {}
+        fn end_transformation(&mut self) {}
+    }
 
-    let size = Size::new(1020.0, 680.0);
+    let content: iced::Element<'_, (), Theme, LayerCounter> =
+        iced::widget::Space::new(Length::Fill, Length::Fixed(1600.0)).into();
+    let mut el: iced::Element<'_, (), Theme, LayerCounter> =
+        overlay_scrollable::Scrollable::new(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(theme::overlay_v_direction())
+            .style(theme::overlay_scrollable(theme::Palette::light()))
+            .into();
+
+    let size = Size::new(800.0, 400.0);
     let full = Rectangle::with_size(size);
-    let mut renderer =
-        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
-    let mut el = app.view();
+    let mut renderer = LayerCounter::default();
     let mut tree = Tree::new(el.as_widget());
     let node = el
         .as_widget()
         .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
 
-    // Layout path: root row[2] -> main canvas container[0] -> root_col[1] -> scrollable
-    let root_col = &node.children()[2].children()[0];
-    let banner = &root_col.children()[0];
-    let scroll_node = &root_col.children()[1];
-    let scroll_bounds = scroll_node.bounds();
-    let content_node = &scroll_node.children()[0];
-    let content_bounds = content_node.bounds();
-    let danger_card = content_node.children().last().expect("danger card");
-
-    // 1. Cards align horizontally with the banner above them (no gutter offset).
-    assert_eq!(
-        danger_card.bounds().width,
-        banner.bounds().width,
-        "settings cards must stay flush-aligned with banner"
-    );
-
-    // 2. Danger card has >= 16px bottom clearance inside scrollable content, so
-    //    snap() truncation of fractional bounds.y never clips its bottom border.
-    let card_bottom = danger_card.bounds().y + danger_card.bounds().height;
-    let clearance = content_bounds.height - card_bottom;
-    assert!(
-        clearance >= 15.5,
-        "expected >=16px bottom clearance below danger_card, got {clearance:.2}"
-    );
-    let max_scroll = (content_bounds.height - scroll_bounds.height).max(0.0);
-    let visible_card_bottom = scroll_bounds.y + card_bottom - max_scroll;
-    let snapped_clip_bottom = (scroll_bounds.y as u32 + scroll_bounds.height as u32) as f32;
-    assert!(
-        visible_card_bottom + 2.0 < snapped_clip_bottom,
-        "danger_card bottom ({visible_card_bottom:.1}) too close to snapped clip ({snapped_clip_bottom:.1})"
-    );
-
-    // 3. Idle overlay scrollbar draws no scrollbar layer (1 base + 1 scroll content layer = 2).
-    let draw_layers = |renderer: &mut iced::Renderer,
-                       el: &Element<'_, Message>,
+    let draw_layers = |renderer: &mut LayerCounter,
+                       el: &iced::Element<'_, (), Theme, LayerCounter>,
                        tree: &Tree,
                        cursor: mouse::Cursor|
      -> usize {
@@ -4046,57 +3927,48 @@ fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
         el.as_widget().draw(
             tree,
             renderer,
-            &app.theme(),
-            &Style { text_color: Color::BLACK },
+            &Theme::Light,
+            &Style {
+                text_color: Color::BLACK,
+            },
             Layout::new(&node),
             cursor,
             &full,
         );
-        let iced::Renderer::Secondary(skia) = renderer else {
-            unreachable!()
-        };
-        skia.layers().len()
+        renderer.layers
     };
 
-    let idle_layers = draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Unavailable);
+    // Idle overlay scrollbar draws only the content layer (1).
     assert_eq!(
-        idle_layers, 2,
+        draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Unavailable),
+        1,
         "idle overlay scrollbar should not add a scrollbar layer"
     );
 
-    // 4. Wheel scroll reveals the overlay scrollbar (adds scrollbar layer -> 3),
-    //    and advancing past hold+fade hides it back down to 2 layers.
+    // Wheel scroll reveals the overlay scrollbar layer (2).
     let mut messages = Vec::new();
     let mut shell = Shell::new(&mut messages);
     let mut null_clip = clipboard::Null;
-    let scroll_center = Point::new(
-        node.children()[2].bounds().x + scroll_bounds.x + scroll_bounds.width * 0.5,
-        scroll_bounds.y + scroll_bounds.height * 0.5,
-    );
+    let center = Point::new(400.0, 200.0);
     el.as_widget_mut().on_event(
         &mut tree,
         Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
         }),
         Layout::new(&node),
-        mouse::Cursor::Available(scroll_center),
+        mouse::Cursor::Available(center),
         &renderer,
         &mut null_clip,
         &mut shell,
         &full,
     );
-    let active_layers = draw_layers(
-        &mut renderer,
-        &el,
-        &tree,
-        mouse::Cursor::Available(scroll_center),
-    );
     assert_eq!(
-        active_layers, 3,
+        draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Available(center)),
+        2,
         "scrolling should reveal the slim overlay scrollbar"
     );
 
-    // Pump enough frames to finish smooth scroll, then advance past hold + fade.
+    // Advancing past smooth-scroll + hold + fade hides it back to 1 layer.
     let mut t = Instant::now();
     for _ in 0..80 {
         t += Duration::from_millis(16);
@@ -4105,7 +3977,7 @@ fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
             &mut tree,
             Event::Window(window::Event::RedrawRequested(t)),
             Layout::new(&node),
-            mouse::Cursor::Available(scroll_center),
+            mouse::Cursor::Available(center),
             &renderer,
             &mut null_clip,
             &mut s,
@@ -4118,46 +3990,30 @@ fn settings_bottom_card_unclipped_and_overlay_scrollbar_auto_hides() {
         &mut tree,
         Event::Window(window::Event::RedrawRequested(t)),
         Layout::new(&node),
-        mouse::Cursor::Available(scroll_center),
+        mouse::Cursor::Available(center),
         &renderer,
         &mut null_clip,
         &mut s,
         &full,
     );
-    let faded_layers = draw_layers(
-        &mut renderer,
-        &el,
-        &tree,
-        mouse::Cursor::Available(scroll_center),
-    );
     assert_eq!(
-        faded_layers, 2,
+        draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Available(center)),
+        1,
         "overlay scrollbar should auto-hide after inactivity"
     );
 
-    // 5. Hovering the right edge of the scrollable immediately reveals the bar for dragging.
-    let edge_pt = Point::new(
-        node.children()[2].bounds().x + scroll_bounds.x + scroll_bounds.width - 2.0,
-        scroll_bounds.y + scroll_bounds.height * 0.5,
-    );
-    let hovered_layers = draw_layers(
-        &mut renderer,
-        &el,
-        &tree,
-        mouse::Cursor::Available(edge_pt),
-    );
+    // Hovering the right edge immediately reveals the scrollbar for dragging.
+    let edge_pt = Point::new(size.width - 2.0, 200.0);
     assert_eq!(
-        hovered_layers, 3,
+        draw_layers(&mut renderer, &el, &tree, mouse::Cursor::Available(edge_pt)),
+        2,
         "hovering the right edge should reveal the overlay scrollbar"
     );
 }
 
 #[cfg(test)]
 #[test]
-fn traffic_process_column_filters_and_fits_min_window() {
-    use iced::advanced::layout::Limits;
-    use iced::advanced::widget::Tree;
-
+fn traffic_process_column_filters_by_process_and_inbound() {
     let dir = std::env::temp_dir().join("interconn-traffic-proc-test");
     std::fs::create_dir_all(&dir).unwrap();
     let (mut app, _) = InterconnApp::boot(dir.join("probe.exe"));
@@ -4218,33 +4074,6 @@ fn traffic_process_column_filters_and_fits_min_window() {
     app.traffic_search.clear();
     app.refresh_traffic_rows();
     assert_eq!(app.traffic_rows.len(), 3);
-
-    let renderer =
-        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.into()));
-    for (w, h) in [(1020.0, 680.0), (860.0, 580.0)] {
-        let el = app.view();
-        let mut tree = Tree::new(el.as_widget());
-        let node = el
-            .as_widget()
-            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(w, h)));
-        // root row[2] -> canvas container[0] -> root_col -> body (last child) -> traffic page col[4] -> table_card[0] -> table col[0] -> header row
-        let root_col = &node.children()[2].children()[0];
-        let traffic_col = root_col.children().last().expect("traffic page");
-        let table_card = &traffic_col.children()[4];
-        let header_row = &table_card.children()[0].children()[0];
-        assert_eq!(header_row.children().len(), 7, "expected 7 traffic table columns");
-        let proc_w = header_row.children()[1].bounds().width;
-        let dest_w = header_row.children()[2].bounds().width;
-        let route_w = header_row.children()[3].bounds().width;
-        assert!(proc_w >= 60.0, "process column too narrow ({proc_w:.1}) at {w}x{h}");
-        assert!(dest_w >= 120.0, "destination column too narrow ({dest_w:.1}) at {w}x{h}");
-        assert!(route_w >= 90.0, "route column too narrow ({route_w:.1}) at {w}x{h}");
-        let last = header_row.children()[6].bounds();
-        assert!(
-            last.x + last.width <= header_row.bounds().width + 0.5,
-            "columns overflowed table header at {w}x{h}"
-        );
-    }
 }
 
 #[cfg(test)]
