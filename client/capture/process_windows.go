@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -55,8 +56,10 @@ func ensureProcessTable() bool {
 }
 
 func fetchExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32) ([]byte, bool) {
+	addr := proc.Addr()
 	var size uint32
-	r, _, _ := proc.Call(
+	r, _, _ := syscall.SyscallN(
+		addr,
 		0,
 		uintptr(unsafe.Pointer(&size)),
 		0,
@@ -64,6 +67,7 @@ func fetchExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32
 		uintptr(tableClass),
 		0,
 	)
+	runtime.KeepAlive(&size)
 	if syscall.Errno(r) != windows.ERROR_INSUFFICIENT_BUFFER || size < 4 {
 		return nil, false
 	}
@@ -72,7 +76,8 @@ func fetchExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32
 			return nil, false
 		}
 		buf := make([]byte, size)
-		r, _, _ = proc.Call(
+		r, _, _ = syscall.SyscallN(
+			addr,
 			uintptr(unsafe.Pointer(&buf[0])),
 			uintptr(unsafe.Pointer(&size)),
 			0,
@@ -80,6 +85,8 @@ func fetchExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32
 			uintptr(tableClass),
 			0,
 		)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(&size)
 		if r == 0 {
 			return buf, true
 		}

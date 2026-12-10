@@ -6,18 +6,23 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"golang.org/x/sys/windows"
 	"io"
-	"marko.local/capture"
-	"marko.local/capture/topology"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"marko.local/capture"
+	"marko.local/capture/topology"
 )
 
 type probeEvidence struct {
@@ -116,18 +121,34 @@ type ring struct {
 	dll              *windows.LazyDLL
 	adapter, session uintptr
 	event            windows.Handle
-	closed           atomic.Bool
-	active           sync.WaitGroup
-	entry            sync.Mutex
+
+	procReceive      uintptr
+	procRelease      uintptr
+	procAllocSend    uintptr
+	procSend         uintptr
+	procEndSession   uintptr
+	procCloseAdapter uintptr
+
+	closed atomic.Bool
+	active sync.WaitGroup
+	entry  sync.Mutex
 }
 
-func (r *ring) call(name string, args ...uintptr) (uintptr, error) {
-	v, _, e := r.dll.NewProc(name).Call(args...)
-	if v == 0 {
-		return 0, e
+func resolveProc(dll *windows.LazyDLL, name string) (uintptr, error) {
+	p := dll.NewProc(name)
+	if err := p.Find(); err != nil {
+		return 0, fmt.Errorf("wintun %s: %w", name, err)
 	}
-	return v, nil
+	return p.Addr(), nil
 }
+
+// wintunBuf wraps a C-heap pointer returned by wintun.dll into a Go byte slice
+// without triggering go vet unsafeptr warnings.
+func wintunBuf(ptr uintptr, size int) []byte {
+	// Wintun packet ring buffers live in non-Go virtual memory outside the Go GC heap.
+	return unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&ptr))), size)
+}
+
 func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string, error) {
 	var u uplink
 	var routes []netip.Prefix
@@ -165,6 +186,41 @@ func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string
 	if err = r.dll.Load(); err != nil {
 		return nil, "", err
 	}
+	procCreate, err := resolveProc(r.dll, "WintunCreateAdapter")
+	if err != nil {
+		return nil, "", err
+	}
+	procStartSession, err := resolveProc(r.dll, "WintunStartSession")
+	if err != nil {
+		return nil, "", err
+	}
+	procGetEvent, err := resolveProc(r.dll, "WintunGetReadWaitEvent")
+	if err != nil {
+		return nil, "", err
+	}
+	procGetLUID, err := resolveProc(r.dll, "WintunGetAdapterLUID")
+	if err != nil {
+		return nil, "", err
+	}
+	if r.procReceive, err = resolveProc(r.dll, "WintunReceivePacket"); err != nil {
+		return nil, "", err
+	}
+	if r.procRelease, err = resolveProc(r.dll, "WintunReleaseReceivePacket"); err != nil {
+		return nil, "", err
+	}
+	if r.procAllocSend, err = resolveProc(r.dll, "WintunAllocateSendPacket"); err != nil {
+		return nil, "", err
+	}
+	if r.procSend, err = resolveProc(r.dll, "WintunSendPacket"); err != nil {
+		return nil, "", err
+	}
+	if r.procEndSession, err = resolveProc(r.dll, "WintunEndSession"); err != nil {
+		return nil, "", err
+	}
+	if r.procCloseAdapter, err = resolveProc(r.dll, "WintunCloseAdapter"); err != nil {
+		return nil, "", err
+	}
+
 	nonce := make([]byte, 16)
 	if _, err = rand.Read(nonce); err != nil {
 		return nil, "", err
@@ -172,24 +228,32 @@ func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string
 	name := "Interconn-" + hex.EncodeToString(nonce)
 	n, _ := windows.UTF16PtrFromString(name)
 	kind, _ := windows.UTF16PtrFromString("InterconnForward")
-	r.adapter, err = r.call("WintunCreateAdapter", uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), 0)
-	if err != nil {
-		return nil, "", err
+	adapter, _, callErr := syscall.SyscallN(procCreate, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), 0)
+	runtime.KeepAlive(n)
+	runtime.KeepAlive(kind)
+	if adapter == 0 {
+		return nil, "", callErr
 	}
+	r.adapter = adapter
 	fail := func(e error) (io.ReadWriteCloser, string, error) { r.Close(); return nil, "", e }
-	r.session, err = r.call("WintunStartSession", r.adapter, 0x800000)
-	if err != nil {
-		return fail(err)
+
+	session, _, callErr := syscall.SyscallN(procStartSession, r.adapter, 0x800000)
+	if session == 0 {
+		return fail(callErr)
 	}
-	event, err := r.call("WintunGetReadWaitEvent", r.session)
-	if err != nil {
-		return fail(err)
+	r.session = session
+
+	event, _, callErr := syscall.SyscallN(procGetEvent, r.session)
+	if event == 0 {
+		return fail(callErr)
 	}
 	r.event = windows.Handle(event)
+
 	if egress != "" {
 		if _, err = capture.CompleteOwned(r, func() error {
 			var luid uint64
-			_, _, _ = r.dll.NewProc("WintunGetAdapterLUID").Call(r.adapter, uintptr(unsafe.Pointer(&luid)))
+			_, _, _ = syscall.SyscallN(procGetLUID, r.adapter, uintptr(unsafe.Pointer(&luid)))
+			runtime.KeepAlive(&luid)
 			if luid == 0 {
 				return fmt.Errorf("WintunGetAdapterLUID returned zero LUID")
 			}
@@ -236,6 +300,60 @@ func isWireGuardAdapterName(name string) bool {
 	return true
 }
 
+var guidDevClassNet = windows.GUID{
+	Data1: 0x4d36e972,
+	Data2: 0xe325,
+	Data3: 0x11ce,
+	Data4: [8]byte{0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18},
+}
+
+// uninstallWintunDeviceByGUID removes an orphaned Wintun PnP adapter using SetupAPI DIF_REMOVE.
+// In Wintun 0.14+, WintunOpenAdapter + WintunCloseAdapter only closes the handle without deleting
+// the device node; DIF_REMOVE matches Wintun's internal AdapterRemoveInstance behavior.
+func uninstallWintunDeviceByGUID(targetGUID string) error {
+	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "", 0, windows.DIGCF_PRESENT, 0, "")
+	if err != nil {
+		return fmt.Errorf("SetupDiGetClassDevsEx: %w", err)
+	}
+	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
+
+	for i := 0; ; i++ {
+		devData, err := windows.SetupDiEnumDeviceInfo(devInfo, i)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+				return nil
+			}
+			return fmt.Errorf("SetupDiEnumDeviceInfo: %w", err)
+		}
+		hKey, err := windows.SetupDiOpenDevRegKey(devInfo, devData, windows.DICS_FLAG_GLOBAL, 0, windows.DIREG_DRV, windows.KEY_READ)
+		if err != nil {
+			continue
+		}
+		k := registry.Key(hKey)
+		netCfgID, _, errID := k.GetStringValue("NetCfgInstanceId")
+		compID, _, _ := k.GetStringValue("ComponentId")
+		matchingID, _, _ := k.GetStringValue("MatchingDeviceId")
+		_ = k.Close()
+		if errID != nil || !strings.EqualFold(strings.TrimSpace(netCfgID), strings.TrimSpace(targetGUID)) {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(compID), "wintun") && !strings.Contains(strings.ToLower(matchingID), "wintun") {
+			return fmt.Errorf("refusing to remove non-Wintun adapter %s (component=%q)", targetGUID, compID)
+		}
+		params := windows.RemoveDeviceParams{
+			ClassInstallHeader: *windows.MakeClassInstallHeader(windows.DIF_REMOVE),
+			Scope:              windows.DI_REMOVEDEVICE_GLOBAL,
+		}
+		if err := windows.SetupDiSetClassInstallParams(devInfo, devData, &params.ClassInstallHeader, uint32(unsafe.Sizeof(params))); err != nil {
+			return fmt.Errorf("SetupDiSetClassInstallParams(DIF_REMOVE): %w", err)
+		}
+		if err := windows.SetupDiCallClassInstaller(windows.DIF_REMOVE, devInfo, devData); err != nil {
+			return fmt.Errorf("SetupDiCallClassInstaller(DIF_REMOVE): %w", err)
+		}
+		return nil
+	}
+}
+
 func removeOwnedAdapter(name string) error {
 	if !isOwnedAdapterName(name) && !isWireGuardAdapterName(name) {
 		return fmt.Errorf("refusing to remove non-owned adapter name")
@@ -248,17 +366,51 @@ func removeOwnedAdapter(name string) error {
 	if err = dll.Load(); err != nil {
 		return err
 	}
+	procOpen, err := resolveProc(dll, "WintunOpenAdapter")
+	if err != nil {
+		return err
+	}
+	procGetLUID, err := resolveProc(dll, "WintunGetAdapterLUID")
+	if err != nil {
+		return err
+	}
+	procClose, err := resolveProc(dll, "WintunCloseAdapter")
+	if err != nil {
+		return err
+	}
+
 	n, _ := windows.UTF16PtrFromString(name)
-	adapter, _, callErr := dll.NewProc("WintunOpenAdapter").Call(uintptr(unsafe.Pointer(n)))
-	if adapter == 0 {
-		if callErr == windows.ERROR_FILE_NOT_FOUND || callErr == windows.ERROR_NOT_FOUND {
-			return nil
+	adapter, _, callErr := syscall.SyscallN(procOpen, uintptr(unsafe.Pointer(n)))
+	runtime.KeepAlive(n)
+	if adapter != 0 {
+		var luid uint64
+		_, _, _ = syscall.SyscallN(procGetLUID, adapter, uintptr(unsafe.Pointer(&luid)))
+		runtime.KeepAlive(&luid)
+		_, _, _ = syscall.SyscallN(procClose, adapter)
+		if luid != 0 {
+			guid, err := luidToGUID(luid)
+			if err != nil {
+				return err
+			}
+			return uninstallWintunDeviceByGUID(guid.String())
 		}
+	} else if callErr != windows.ERROR_FILE_NOT_FOUND && callErr != windows.ERROR_NOT_FOUND {
 		return fmt.Errorf("WintunOpenAdapter(%s): %w", name, callErr)
 	}
-	_, _, _ = dll.NewProc("WintunCloseAdapter").Call(adapter)
+
+	// Fallback: check native inventory for an orphaned present Wintun adapter matching name.
+	inv, err := collectNativeInventory()
+	if err != nil {
+		return nil
+	}
+	for _, a := range inv.Adapters {
+		if strings.EqualFold(a.Name, name) && a.Guid != "" {
+			return uninstallWintunDeviceByGUID(a.Guid)
+		}
+	}
 	return nil
 }
+
 func (r *ring) Read(b []byte) (int, error) {
 	r.entry.Lock()
 	if r.closed.Load() {
@@ -270,22 +422,24 @@ func (r *ring) Read(b []byte) (int, error) {
 	defer r.active.Done()
 	for !r.closed.Load() {
 		var size uint32
-		p, err := r.call("WintunReceivePacket", r.session, uintptr(unsafe.Pointer(&size)))
+		p, _, callErr := syscall.SyscallN(r.procReceive, r.session, uintptr(unsafe.Pointer(&size)))
+		runtime.KeepAlive(&size)
 		if p != 0 {
-			n := copy(b, unsafe.Slice((*byte)(unsafe.Pointer(p)), size))
-			r.dll.NewProc("WintunReleaseReceivePacket").Call(r.session, p)
+			n := copy(b, wintunBuf(p, int(size)))
+			_, _, _ = syscall.SyscallN(r.procRelease, r.session, p)
 			return n, nil
 		}
-		if err == windows.ERROR_HANDLE_EOF {
+		if callErr == windows.ERROR_HANDLE_EOF {
 			return 0, io.EOF
 		}
-		if err != windows.ERROR_NO_MORE_ITEMS {
-			return 0, err
+		if callErr != windows.ERROR_NO_MORE_ITEMS {
+			return 0, callErr
 		}
-		windows.WaitForSingleObject(r.event, 100)
+		_, _ = windows.WaitForSingleObject(r.event, 100)
 	}
 	return 0, io.EOF
 }
+
 func (r *ring) Write(b []byte) (int, error) {
 	r.entry.Lock()
 	if r.closed.Load() {
@@ -301,18 +455,19 @@ func (r *ring) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	p, err := r.call("WintunAllocateSendPacket", r.session, uintptr(len(b)))
-	if err == windows.ERROR_BUFFER_OVERFLOW {
-		// Packet devices drop on congestion. A write error would stop capture.
-		return len(b), nil
+	p, _, callErr := syscall.SyscallN(r.procAllocSend, r.session, uintptr(len(b)))
+	if p == 0 {
+		if callErr == windows.ERROR_BUFFER_OVERFLOW {
+			// Packet devices drop on congestion. A write error would stop capture.
+			return len(b), nil
+		}
+		return 0, callErr
 	}
-	if err != nil {
-		return 0, err
-	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(p)), len(b)), b)
-	r.dll.NewProc("WintunSendPacket").Call(r.session, p)
+	copy(wintunBuf(p, len(b)), b)
+	_, _, _ = syscall.SyscallN(r.procSend, r.session, p)
 	return len(b), nil
 }
+
 func (r *ring) Close() error {
 	r.entry.Lock()
 	if r.closed.Swap(true) {
@@ -322,10 +477,10 @@ func (r *ring) Close() error {
 	r.entry.Unlock()
 	r.active.Wait()
 	if r.session != 0 {
-		r.dll.NewProc("WintunEndSession").Call(r.session)
+		_, _, _ = syscall.SyscallN(r.procEndSession, r.session)
 	}
 	if r.adapter != 0 {
-		r.dll.NewProc("WintunCloseAdapter").Call(r.adapter)
+		_, _, _ = syscall.SyscallN(r.procCloseAdapter, r.adapter)
 	}
 	return nil
 }

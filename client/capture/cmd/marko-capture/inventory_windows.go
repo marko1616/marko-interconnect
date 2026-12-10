@@ -209,12 +209,14 @@ func (r *rawSockaddrInet) setAddr(ip netip.Addr) {
 
 func addUnicastAddr(luid uint64, prefix netip.Prefix) error {
 	var row mibUnicastIPAddressRow
-	_, _, _ = procInitializeUnicastIPAddress.Call(uintptr(unsafe.Pointer(&row)))
+	_, _, _ = syscall.SyscallN(procInitializeUnicastIPAddress.Addr(), uintptr(unsafe.Pointer(&row)))
 	row.InterfaceLUID = luid
 	row.Address.setAddr(prefix.Addr())
 	row.OnLinkPrefixLength = uint8(prefix.Bits())
 	row.DadState = 4 // IpDadStatePreferred
-	if r, _, _ := procCreateUnicastIPAddressEntry.Call(uintptr(unsafe.Pointer(&row))); r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
+	r, _, _ := syscall.SyscallN(procCreateUnicastIPAddressEntry.Addr(), uintptr(unsafe.Pointer(&row)))
+	runtime.KeepAlive(&row)
+	if r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
 		return fmt.Errorf("CreateUnicastIpAddressEntry(%s): %w", prefix, syscall.Errno(r))
 	}
 	return nil
@@ -222,7 +224,7 @@ func addUnicastAddr(luid uint64, prefix netip.Prefix) error {
 
 func addRouteEntry(luid uint64, prefix netip.Prefix) error {
 	var row mibIPforwardRow2
-	_, _, _ = procInitializeIPForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
+	_, _, _ = syscall.SyscallN(procInitializeIPForwardEntry.Addr(), uintptr(unsafe.Pointer(&row)))
 	row.InterfaceLUID = luid
 	row.DestinationPrefix.RawPrefix.setAddr(prefix.Addr())
 	row.DestinationPrefix.PrefixLength = uint8(prefix.Bits())
@@ -232,16 +234,29 @@ func addRouteEntry(luid uint64, prefix netip.Prefix) error {
 		row.NextHop.setAddr(netip.IPv4Unspecified())
 	}
 	row.Metric = 0
-	if r, _, _ := procCreateIPForwardEntry2.Call(uintptr(unsafe.Pointer(&row))); r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
+	r, _, _ := syscall.SyscallN(procCreateIPForwardEntry2.Addr(), uintptr(unsafe.Pointer(&row)))
+	runtime.KeepAlive(&row)
+	if r != 0 && syscall.Errno(r) != windows.ERROR_OBJECT_ALREADY_EXISTS {
 		return fmt.Errorf("CreateIpForwardEntry2(%s): %w", prefix, syscall.Errno(r))
 	}
 	return nil
 }
 
-func setAdapterDNS(luid uint64, ipv6 bool, server string) error {
+func luidToGUID(luid uint64) (windows.GUID, error) {
 	var guid windows.GUID
-	if r, _, _ := procConvertInterfaceLuidToGuid.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&guid))); r != 0 {
-		return fmt.Errorf("ConvertInterfaceLuidToGuid: %w", syscall.Errno(r))
+	r, _, _ := syscall.SyscallN(procConvertInterfaceLuidToGuid.Addr(), uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&guid)))
+	runtime.KeepAlive(&luid)
+	runtime.KeepAlive(&guid)
+	if r != 0 {
+		return windows.GUID{}, fmt.Errorf("ConvertInterfaceLuidToGuid: %w", syscall.Errno(r))
+	}
+	return guid, nil
+}
+
+func setAdapterDNS(luid uint64, ipv6 bool, server string) error {
+	guid, err := luidToGUID(luid)
+	if err != nil {
+		return err
 	}
 	ns, err := windows.UTF16PtrFromString(server)
 	if err != nil {
@@ -259,14 +274,17 @@ func setAdapterDNS(luid uint64, ipv6 bool, server string) error {
 	var r uintptr
 	switch runtime.GOARCH {
 	case "amd64":
-		r, _, _ = procSetInterfaceDnsSettings.Call(uintptr(unsafe.Pointer(&guid)), uintptr(unsafe.Pointer(&settings)))
+		r, _, _ = syscall.SyscallN(procSetInterfaceDnsSettings.Addr(), uintptr(unsafe.Pointer(&guid)), uintptr(unsafe.Pointer(&settings)))
 	case "arm64":
 		words := (*[2]uintptr)(unsafe.Pointer(&guid))
-		r, _, _ = procSetInterfaceDnsSettings.Call(words[0], words[1], uintptr(unsafe.Pointer(&settings)))
+		r, _, _ = syscall.SyscallN(procSetInterfaceDnsSettings.Addr(), words[0], words[1], uintptr(unsafe.Pointer(&settings)))
 	default:
 		words := (*[4]uintptr)(unsafe.Pointer(&guid))
-		r, _, _ = procSetInterfaceDnsSettings.Call(words[0], words[1], words[2], words[3], uintptr(unsafe.Pointer(&settings)))
+		r, _, _ = syscall.SyscallN(procSetInterfaceDnsSettings.Addr(), words[0], words[1], words[2], words[3], uintptr(unsafe.Pointer(&settings)))
 	}
+	runtime.KeepAlive(ns)
+	runtime.KeepAlive(&guid)
+	runtime.KeepAlive(&settings)
 	if r != 0 {
 		return fmt.Errorf("SetInterfaceDnsSettings(%s): %w", server, syscall.Errno(r))
 	}
@@ -327,40 +345,40 @@ func readComponentMap() map[string]string {
 
 func collectNativeInventory() (*topologyReport, error) {
 	var ifTbl *mibIfTable2
-	if r, _, _ := procGetIfTable2.Call(uintptr(unsafe.Pointer(&ifTbl))); r != 0 {
+	if r, _, _ := syscall.SyscallN(procGetIfTable2.Addr(), uintptr(unsafe.Pointer(&ifTbl))); r != 0 {
 		return nil, fmt.Errorf("GetIfTable2: %w", syscall.Errno(r))
 	}
-	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(ifTbl)))
+	defer syscall.SyscallN(procFreeMibTable.Addr(), uintptr(unsafe.Pointer(ifTbl)))
 	var ifRows []mibIfRow2
 	if ifTbl != nil && ifTbl.NumEntries > 0 {
 		ifRows = unsafe.Slice(&ifTbl.Table[0], int(ifTbl.NumEntries))
 	}
 
 	var addrTbl *mibUnicastIPAddressTable
-	if r, _, _ := procGetUnicastIPAddressTable.Call(uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&addrTbl))); r != 0 {
+	if r, _, _ := syscall.SyscallN(procGetUnicastIPAddressTable.Addr(), uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&addrTbl))); r != 0 {
 		return nil, fmt.Errorf("GetUnicastIpAddressTable: %w", syscall.Errno(r))
 	}
-	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(addrTbl)))
+	defer syscall.SyscallN(procFreeMibTable.Addr(), uintptr(unsafe.Pointer(addrTbl)))
 	var addrRows []mibUnicastIPAddressRow
 	if addrTbl != nil && addrTbl.NumEntries > 0 {
 		addrRows = unsafe.Slice(&addrTbl.Table[0], int(addrTbl.NumEntries))
 	}
 
 	var routeTbl *mibIPforwardTable2
-	if r, _, _ := procGetIPForwardTable2.Call(uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&routeTbl))); r != 0 {
+	if r, _, _ := syscall.SyscallN(procGetIPForwardTable2.Addr(), uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&routeTbl))); r != 0 {
 		return nil, fmt.Errorf("GetIpForwardTable2: %w", syscall.Errno(r))
 	}
-	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(routeTbl)))
+	defer syscall.SyscallN(procFreeMibTable.Addr(), uintptr(unsafe.Pointer(routeTbl)))
 	var routeRows []mibIPforwardRow2
 	if routeTbl != nil && routeTbl.NumEntries > 0 {
 		routeRows = unsafe.Slice(&routeTbl.Table[0], int(routeTbl.NumEntries))
 	}
 
 	var stackTbl *mibIfStackTable
-	if r, _, _ := procGetIfStackTable.Call(uintptr(unsafe.Pointer(&stackTbl))); r != 0 {
+	if r, _, _ := syscall.SyscallN(procGetIfStackTable.Addr(), uintptr(unsafe.Pointer(&stackTbl))); r != 0 {
 		return nil, fmt.Errorf("GetIfStackTable: %w", syscall.Errno(r))
 	}
-	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(stackTbl)))
+	defer syscall.SyscallN(procFreeMibTable.Addr(), uintptr(unsafe.Pointer(stackTbl)))
 	var stackRows []mibIfStackRow
 	if stackTbl != nil && stackTbl.NumEntries > 0 {
 		stackRows = unsafe.Slice(&stackTbl.Table[0], int(stackTbl.NumEntries))
