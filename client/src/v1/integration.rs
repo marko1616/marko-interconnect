@@ -321,7 +321,9 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
                     addr,
                     &dns_copy,
                     t,
+                    None,
                 )
+                .map(|p| (p.route, p.dial_target))
             },
             |q| dns_copy.answer(&state_copy.inspect(Clone::clone)?, &dial_copy, addr, q),
         );
@@ -539,10 +541,11 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
             host: Host::Ip("10.77.0.1".parse().unwrap()),
             port: echo_addr.port(),
         },
+        None,
     )
     .unwrap();
-    assert!(matches!(denied.0, Route::Reject));
-    assert!(udp::exchange(denied, &dial, addr, b"private").is_err());
+    assert!(matches!(denied.route, Route::Reject));
+    assert!(udp::exchange((denied.route, denied.dial_target), &dial, addr, b"private").is_err());
     let v6 = UdpSocket::bind("[::1]:0").unwrap();
     v6.set_read_timeout(Some(WAIT)).unwrap();
     let v6addr = v6.local_addr().unwrap();

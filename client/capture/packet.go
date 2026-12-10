@@ -103,7 +103,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 			defer client.Close()
 			flowDialer := cd
 			if auth != nil && source.IsValid() {
-				if proc := lookupProcessName("tcp", source); proc != "" {
+				if proc := lookupProcessInfo("tcp", source); proc.Name != "" {
 					if pd, err := proxy.SOCKS5("tcp", ingress.String(), authForProcess(auth, proc), &net.Dialer{Timeout: 3 * time.Second}); err == nil {
 						if pcd, ok := pd.(proxy.ContextDialer); ok {
 							flowDialer = pcd

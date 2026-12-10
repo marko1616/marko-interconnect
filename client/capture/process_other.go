@@ -4,6 +4,6 @@ package capture
 
 import "net/netip"
 
-func lookupProcessName(string, netip.AddrPort) string {
-	return ""
+func lookupProcessInfo(string, netip.AddrPort) ProcessInfo {
+	return ProcessInfo{}
 }

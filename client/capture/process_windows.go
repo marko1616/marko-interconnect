@@ -24,7 +24,7 @@ const (
 )
 
 type pidCacheEntry struct {
-	name string
+	info ProcessInfo
 	at   time.Time
 }
 
@@ -131,41 +131,41 @@ func findPidInTable(network string, source netip.AddrPort) (uint32, bool) {
 	}
 }
 
-func lookupProcessName(network string, source netip.AddrPort) (name string) {
+func lookupProcessInfo(network string, source netip.AddrPort) (info ProcessInfo) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "tun_event utc=%s flow=0 event=process_lookup_panic err=%v\n", time.Now().UTC().Format(time.RFC3339Nano), r)
-			name = ""
+			info = ProcessInfo{}
 		}
 	}()
 	if !source.IsValid() || !ensureProcessTable() {
-		return ""
+		return ProcessInfo{}
 	}
 	pid, ok := findPidInTable(network, source)
 	if !ok {
-		return ""
+		return ProcessInfo{}
 	}
-	return resolvePidName(pid)
+	return resolvePidInfo(pid)
 }
 
-func resolvePidName(pid uint32) string {
+func resolvePidInfo(pid uint32) ProcessInfo {
 	switch pid {
 	case 0:
-		return "System Idle Process"
+		return ProcessInfo{Name: "System Idle Process"}
 	case 4:
-		return "System"
+		return ProcessInfo{Name: "System"}
 	}
 	now := time.Now()
 	pidCacheMu.Lock()
 	if entry, ok := pidCache[pid]; ok && now.Sub(entry.at) < pidCacheTTL {
 		pidCacheMu.Unlock()
-		return entry.name
+		return entry.info
 	}
 	pidCacheMu.Unlock()
 
-	name := queryPidImageBase(pid)
-	if name == "" {
-		return ""
+	info := queryPidImageInfo(pid)
+	if info.Name == "" {
+		return ProcessInfo{}
 	}
 
 	pidCacheMu.Lock()
@@ -179,21 +179,25 @@ func resolvePidName(pid uint32) string {
 			clear(pidCache)
 		}
 	}
-	pidCache[pid] = pidCacheEntry{name: name, at: now}
+	pidCache[pid] = pidCacheEntry{info: info, at: now}
 	pidCacheMu.Unlock()
-	return name
+	return info
 }
 
-func queryPidImageBase(pid uint32) string {
+func queryPidImageInfo(pid uint32) ProcessInfo {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return ""
+		return ProcessInfo{}
 	}
 	defer windows.CloseHandle(handle)
 	size := uint32(syscall.MAX_LONG_PATH)
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
 	if err := windows.QueryFullProcessImageName(handle, 0, &buf[0], &size); err != nil {
-		return ""
+		return ProcessInfo{}
 	}
-	return sanitizeProcessName(windows.UTF16ToString(buf[:size]))
+	rawPath := windows.UTF16ToString(buf[:size])
+	return ProcessInfo{
+		Name: sanitizeProcessName(rawPath),
+		Path: sanitizeProcessPath(rawPath),
+	}
 }

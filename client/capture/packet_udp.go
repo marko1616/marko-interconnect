@@ -78,7 +78,7 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 			}
 			flowAuth := auth
 			if auth != nil && source.IsValid() {
-				flowAuth = authForProcess(auth, lookupProcessName("udp", source))
+				flowAuth = authForProcess(auth, lookupProcessInfo("udp", source))
 			}
 			dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			uplink, err := udpAssociation(dialCtx, ingress, flowAuth, netip.AddrPortFrom(dest, id.LocalPort))

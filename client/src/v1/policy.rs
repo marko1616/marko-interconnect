@@ -13,6 +13,7 @@ pub enum Member {
 pub enum Action {
     Direct,
     Reject,
+    Node(String),
     Group(String),
     PrivateNetwork(String),
 }
@@ -276,6 +277,9 @@ impl Policy {
             .chain([&policy.raw.fallback])
         {
             match action {
+                Action::Node(n) if !policy.raw.nodes.contains_key(n) => {
+                    return Err("unknown route node")
+                }
                 Action::Group(g) if !policy.raw.groups.contains_key(g) => {
                     return Err("unknown route group")
                 }
@@ -388,6 +392,7 @@ impl Policy {
         match action {
             Action::Direct => Route::Direct,
             Action::Reject => Route::Reject,
+            Action::Node(n) => Route::Node(n.clone()),
             Action::PrivateNetwork(name)
                 if interface_available
                     && ip.is_some_and(|ip| self.networks[name].iter().any(|p| p.has(ip))) =>

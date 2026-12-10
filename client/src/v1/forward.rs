@@ -151,14 +151,36 @@ fn plan(policy: &Policy, dest: Target) -> io::Result<(Route, Target)> {
     };
     Ok((route, dest))
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PlannedRoute {
+    pub route: Route,
+    pub dial_target: Target,
+    pub display_target: Target,
+}
+
+impl PlannedRoute {
+    #[cfg(test)]
+    pub(super) fn same(route: Route, target: Target) -> Self {
+        Self {
+            route,
+            dial_target: target.clone(),
+            display_target: target,
+        }
+    }
+}
+
 pub(super) fn plan_resolved(
     policy: &Policy,
     dial: &Dial,
     core: SocketAddr,
     dns: &super::dns::DnsRuntime,
     dest: Target,
-) -> io::Result<(Route, Target)> {
+    process: Option<&super::diagnostics::ProcessName>,
+) -> io::Result<PlannedRoute> {
     let mut dest = dns.restore(policy, dest)?;
+    let display_target = dest.clone();
+    let process_name = process.map(|p| p.as_str());
+    let process_path = process.and_then(|p| p.path());
     let (domain, ip) = match &dest.host {
         Host::Ip(ip) => (None, Some(*ip)),
         Host::Domain(d) => (
@@ -171,7 +193,8 @@ pub(super) fn plan_resolved(
         Context {
             domain: domain.as_deref(),
             ip,
-            ..Context::default()
+            process_name,
+            process_path,
         },
         ip.is_some_and(|ip| policy.private_address(ip)) && owned(),
     );
@@ -208,7 +231,8 @@ pub(super) fn plan_resolved(
                 Context {
                     domain: domain.as_deref(),
                     ip: Some(ip),
-                    ..Context::default()
+                    process_name,
+                    process_path,
                 },
                 policy.private_address(ip) && owned(),
             ) else {
@@ -220,7 +244,11 @@ pub(super) fn plan_resolved(
     if let Some(ip) = address {
         if matches!(route, Route::PrivateNetwork(_)) && policy.private_address(ip) && owned() && dial.credentials("owned-wg").is_some() {
             dest.host = Host::Ip(ip);
-            return Ok((Route::Node("owned-wg".into()),dest));
+            return Ok(PlannedRoute {
+                route: Route::Node("owned-wg".into()),
+                dial_target: dest,
+                display_target,
+            });
         }
         if policy.private_address(ip)
             || policy
@@ -240,7 +268,11 @@ pub(super) fn plan_resolved(
         }
         dest.host = Host::Ip(ip);
     }
-    Ok((route, dest))
+    Ok(PlannedRoute {
+        route,
+        dial_target: dest,
+        display_target,
+    })
 }
 pub(super) fn connect(
     (route, dest): (Route, Target),
@@ -626,7 +658,10 @@ pub(super) fn handle_with_dns(
         dial,
         core,
         auth,
-        choose,
+        |dest, _| {
+            let (route, target) = choose(dest)?;
+            Ok(PlannedRoute::same(route, target))
+        },
         answer,
         || Ok(()),
         &std::sync::atomic::AtomicBool::new(false),
@@ -638,7 +673,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
-    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+    choose: impl Fn(Target, Option<&super::diagnostics::ProcessName>) -> io::Result<PlannedRoute>,
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
     promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
@@ -655,9 +690,9 @@ pub(super) fn handle_with_dns_cancel<G>(
             stream,
             auth,
             |dest| {
-                let planned = choose(dest)?;
-                let route_label = format_route(&planned.0);
-                let s = connect(planned, dial, core)?;
+                let planned = choose(dest, None)?;
+                let route_label = format_route(&planned.route);
+                let s = connect((planned.route, planned.dial_target), dial, core)?;
                 Ok((s, route_label))
             },
             promote,
@@ -745,14 +780,22 @@ pub(super) fn handle_with_dns_cancel<G>(
         }
     }
     use super::diagnostics::{forward_event, ForwardEvent, TrafficConn};
-    let dest_label = format_target(&dest);
-    let (egress, route_label) = match choose(dest).inspect_err(|_| forward_event(ForwardEvent::Plan)).and_then(|planned| {
-        let rejected = matches!(planned.0, Route::Reject);
-        let route_label = format_route(&planned.0);
-        connect(planned, dial, core)
-            .inspect_err(|_| forward_event(if rejected { ForwardEvent::Rejected } else { ForwardEvent::Connect }))
-            .map(|s| (s, route_label))
-    }) {
+    let (egress, route_label, dest_label) = match choose(dest, tun_process.as_ref())
+        .inspect_err(|_| forward_event(ForwardEvent::Plan))
+        .and_then(|planned| {
+            let rejected = matches!(planned.route, Route::Reject);
+            let route_label = format_route(&planned.route);
+            let dest_label = format_target(&planned.display_target);
+            connect((planned.route, planned.dial_target), dial, core)
+                .inspect_err(|_| {
+                    forward_event(if rejected {
+                        ForwardEvent::Rejected
+                    } else {
+                        ForwardEvent::Connect
+                    })
+                })
+                .map(|s| (s, route_label, dest_label))
+        }) {
         Ok(res) => res,
         Err(e) => {
             stream.write_all(&FAILURE)?;
@@ -1310,13 +1353,14 @@ pub(super) fn supervise_bound_with_options(
                                 &state.1,
                                 addr,
                                 effective_auth,
-                                |dest| {
+                                |dest, proc_info| {
                                     plan_resolved(
                                         &state.0.inspect(Clone::clone)?,
                                         &state.1,
                                         addr,
                                         &dns,
                                         dest,
+                                        proc_info,
                                     )
                                 },
                                 |query| {
@@ -1584,7 +1628,7 @@ mod tests {
         let cfg=dial.config();
         let wg=cfg["outbounds"].as_array().unwrap().iter().find(|v| v["tag"]=="owned-wg").unwrap();
         assert_eq!(wg["bind_interface"],"wg0");
-        let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}).map(|r|r.0);
+        let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}, None).map(|r| r.route);
         assert_eq!(planning("10.77.0.1").unwrap(),Route::Node("owned-wg".into()));
         assert_ne!(planning("192.0.2.1").unwrap(),Route::Node("owned-wg".into()));
         live.store(false,std::sync::atomic::Ordering::Relaxed);
@@ -1837,13 +1881,27 @@ mod tests {
         let auth = IngressAuth::parse(b"0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
         let pass = b"0123456789abcdef0123456789abcdef0123456789abcdef";
 
-        // TUN ingress accepts plain user or user\0process.
+        // TUN ingress accepts plain user, user\0process, or user\0process\0path.
         assert_eq!(auth.verify_tun_pair(b"marko", pass), Some(None));
         let proc_name = auth
             .verify_tun_pair(b"marko\0chrome.exe", pass)
             .expect("auth ok")
             .expect("process parsed");
         assert_eq!(proc_name.as_str(), "chrome.exe");
+        assert_eq!(proc_name.path(), None);
+
+        let proc_with_path = auth
+            .verify_tun_pair(
+                b"marko\0ChatGPT.exe\0C:\\Program Files\\OpenAI\\ChatGPT\\ChatGPT.exe",
+                pass,
+            )
+            .expect("auth ok")
+            .expect("process+path parsed");
+        assert_eq!(proc_with_path.as_str(), "ChatGPT.exe");
+        assert_eq!(
+            proc_with_path.path(),
+            Some(r"C:\Program Files\OpenAI\ChatGPT\ChatGPT.exe")
+        );
 
         // Invalid process tag degrades to None rather than failing valid TUN auth.
         assert_eq!(auth.verify_tun_pair(b"marko\0bad/path", pass), Some(None));
@@ -1897,7 +1955,7 @@ mod tests {
                     &dial,
                     SocketAddr::from(([127, 0, 0, 1], 1)),
                     Some(&auth),
-                    |dest| Ok((Route::Direct, dest)),
+                    |dest, _| Ok(PlannedRoute::same(Route::Direct, dest)),
                     |_| Err(io::ErrorKind::PermissionDenied.into()),
                     || Ok(()),
                     &stop,
@@ -1954,5 +2012,153 @@ mod tests {
             );
             drop(ctl);
         });
+    }
+
+    #[test]
+    fn process_name_and_path_rules_route_tun_flows_and_restore_fake_ip_display() {
+        use serde_json::json;
+        let id_sg = "1".repeat(64);
+        let id_us = "2".repeat(64);
+        let id_hk = "3".repeat(64);
+        let policy_json = json!({
+            "format_version": 1,
+            "device_id": "test",
+            "profile_key": "blacklist-full",
+            "nodes": {
+                (&id_sg): {"display_name": "SG-01"},
+                (&id_us): {"display_name": "US-01"},
+                (&id_hk): {"display_name": "HK-01"}
+            },
+            "groups": {
+                "proxy": {
+                    "members": [{"node": &id_hk}, {"node": &id_sg}, {"node": &id_us}],
+                    "default": {"node": &id_hk}
+                }
+            },
+            "rules": [
+                {
+                    "id": "chatgpt-path",
+                    "match": {"any": [{"process_path": ["C:\\Program Files\\OpenAI\\ChatGPT\\ChatGPT.exe"]}]},
+                    "action": {"node": &id_sg},
+                    "dns": "follow-route"
+                },
+                {
+                    "id": "chatgpt-name",
+                    "match": {"any": [{"process_name": ["ChatGPT.exe"]}]},
+                    "action": {"node": &id_us},
+                    "dns": "follow-route"
+                }
+            ],
+            "final": {"group": "proxy"},
+            "private_networks": {},
+            "dns": {
+                "hosts": {"chatgpt.com": ["198.51.100.42"]},
+                "bootstrap": {"type": "https", "server": "192.0.2.1", "path": "/dns-query"},
+                "upstream": {"type": "https", "server": "192.0.2.2", "path": "/dns-query"},
+                "fake_ip": {"ipv4_pool": "198.18.0.0/15", "ipv6_pool": "fd00:198:18::/48"}
+            }
+        });
+        let dial_json = json!({
+            "format_version": 1,
+            "dns": {"servers": [{"tag": "bootstrap", "type": "https", "server": "127.0.0.1", "path": "/dns-query"}]},
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "socks", "tag": &id_sg, "server": "127.0.0.1", "server_port": 1},
+                {"type": "socks", "tag": &id_us, "server": "127.0.0.1", "server_port": 1},
+                {"type": "socks", "tag": &id_hk, "server": "127.0.0.1", "server_port": 1}
+            ]
+        });
+        let pair = Pair::parse(
+            &serde_json::to_vec(&policy_json).unwrap(),
+            &serde_json::to_vec(&dial_json).unwrap(),
+            "test",
+            "blacklist-full",
+        )
+        .unwrap();
+        let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let dns = super::super::dns::DnsRuntime::new();
+
+        // Mint a Fake-IP for an unhosted domain? Here hosts bypasses fake-ip; mint fake-ip for api.openai.com
+        // using a second policy without hosts entry so dns.answer allocates 198.18.0.1, then resolve via hosts/IP.
+        let mut fake_policy_json = policy_json.clone();
+        fake_policy_json["dns"]["hosts"] = json!({"api.openai.com": ["198.51.100.42"]});
+        // Allocate 198.18.0.1 for chatgpt.com via dns.answer on policy without chatgpt.com in hosts.
+        let mut mint_policy_json = policy_json.clone();
+        mint_policy_json["dns"]["hosts"] = json!({});
+        let mint_pair = Pair::parse(
+            &serde_json::to_vec(&mint_policy_json).unwrap(),
+            &serde_json::to_vec(&dial_json).unwrap(),
+            "test",
+            "blacklist-full",
+        )
+        .unwrap();
+        let q = super::super::dns_wire::query("chatgpt.com", 1).unwrap();
+        let a = dns
+            .answer(mint_pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &q)
+            .unwrap();
+        let fake_ip = super::super::dns_wire::validate(&q, &a).unwrap()[0];
+        let fake_target = Target {
+            host: Host::Ip(fake_ip),
+            port: 443,
+        };
+
+        let with_path = super::super::diagnostics::ProcessName::parse_tun_tag(
+            b"ChatGPT.exe\0C:\\Program Files\\OpenAI\\ChatGPT\\ChatGPT.exe",
+        )
+        .unwrap();
+        let name_only =
+            super::super::diagnostics::ProcessName::parse_tun_tag(b"ChatGPT.exe").unwrap();
+        let other = super::super::diagnostics::ProcessName::parse_tun_tag(b"chrome.exe").unwrap();
+
+        // 1. process_path match -> SG-01, display_target restored to chatgpt.com:443
+        let p1 = plan_resolved(
+            pair.policy(),
+            &dial,
+            "127.0.0.1:1".parse().unwrap(),
+            &dns,
+            fake_target.clone(),
+            Some(&with_path),
+        )
+        .unwrap();
+        assert_eq!(p1.route, Route::Node(id_sg));
+        assert_eq!(format_target(&p1.display_target), "chatgpt.com:443");
+
+        // 2. process_name match (case-insensitive) -> US-01, display_target restored to chatgpt.com:443
+        let p2 = plan_resolved(
+            pair.policy(),
+            &dial,
+            "127.0.0.1:1".parse().unwrap(),
+            &dns,
+            fake_target.clone(),
+            Some(&name_only),
+        )
+        .unwrap();
+        assert_eq!(p2.route, Route::Node(id_us));
+        assert_eq!(format_target(&p2.display_target), "chatgpt.com:443");
+
+        // 3. Other process / None -> falls back to proxy (HK-01), display_target still chatgpt.com:443
+        let p3 = plan_resolved(
+            pair.policy(),
+            &dial,
+            "127.0.0.1:1".parse().unwrap(),
+            &dns,
+            fake_target.clone(),
+            Some(&other),
+        )
+        .unwrap();
+        assert_eq!(p3.route, Route::Node(id_hk.clone()));
+        assert_eq!(format_target(&p3.display_target), "chatgpt.com:443");
+
+        let p4 = plan_resolved(
+            pair.policy(),
+            &dial,
+            "127.0.0.1:1".parse().unwrap(),
+            &dns,
+            fake_target,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p4.route, Route::Node(id_hk));
+        assert_eq!(format_target(&p4.display_target), "chatgpt.com:443");
     }
 }

@@ -306,29 +306,57 @@ static TRAFFIC_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Validated process basename attached exclusively on the authenticated
-/// loopback TUN ingress. Private constructor prevents unvalidated strings or
-/// non-TUN clients from forging process attribution.
+/// Validated process basename and optional full executable path attached
+/// exclusively on the authenticated loopback TUN ingress. Private constructor
+/// prevents unvalidated strings or non-TUN clients from forging process attribution.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProcessName(String);
+pub(super) struct ProcessName {
+    name: String,
+    path: Option<String>,
+}
 
 impl ProcessName {
     pub(super) fn parse_tun_tag(raw: &[u8]) -> Option<Self> {
-        if raw.is_empty() || raw.len() > 64 {
+        let (name_raw, path_raw) = match raw.iter().position(|b| *b == 0) {
+            Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
+            None => (raw, None),
+        };
+        if name_raw.is_empty() || name_raw.len() > 64 {
             return None;
         }
-        let s = std::str::from_utf8(raw).ok()?.trim();
-        if s.is_empty()
-            || s.chars()
+        let name = std::str::from_utf8(name_raw).ok()?.trim();
+        if name.is_empty()
+            || name
+                .chars()
                 .any(|c| c.is_control() || c == '/' || c == '\\' || c == '\0')
         {
             return None;
         }
-        Some(Self(s.to_owned()))
+        let path = path_raw.and_then(|p| {
+            if p.is_empty() || p.len() > 240 || p.contains(&0) {
+                return None;
+            }
+            let s = std::str::from_utf8(p).ok()?.trim();
+            if s.is_empty()
+                || s.chars().any(char::is_control)
+                || !(s.contains('/') || s.contains('\\'))
+            {
+                return None;
+            }
+            Some(s.to_owned())
+        });
+        Some(Self {
+            name: name.to_owned(),
+            path,
+        })
     }
 
     pub(super) fn as_str(&self) -> &str {
-        &self.0
+        &self.name
+    }
+
+    pub(super) fn path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 }
 
@@ -495,6 +523,21 @@ fn traffic_conn_tracks_bytes_and_closes_cleanly() {
                 && c["process"].is_null()));
     }
     let proc_name = ProcessName::parse_tun_tag(b"chrome.exe").expect("valid process tag");
+    assert_eq!(proc_name.as_str(), "chrome.exe");
+    assert_eq!(proc_name.path(), None);
+    let with_path = ProcessName::parse_tun_tag(
+        b"ChatGPT.exe\0C:\\Program Files\\OpenAI\\ChatGPT\\ChatGPT.exe",
+    )
+    .expect("valid name+path tag");
+    assert_eq!(with_path.as_str(), "ChatGPT.exe");
+    assert_eq!(
+        with_path.path(),
+        Some(r"C:\Program Files\OpenAI\ChatGPT\ChatGPT.exe")
+    );
+    let bad_path = ProcessName::parse_tun_tag(b"ChatGPT.exe\0not-a-path")
+        .expect("invalid path degrades to name-only");
+    assert_eq!(bad_path.as_str(), "ChatGPT.exe");
+    assert_eq!(bad_path.path(), None);
     assert!(ProcessName::parse_tun_tag(b"").is_none());
     assert!(ProcessName::parse_tun_tag(b"dir/chrome.exe").is_none());
     assert!(ProcessName::parse_tun_tag(b"dir\\chrome.exe").is_none());

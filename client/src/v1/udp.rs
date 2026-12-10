@@ -2,7 +2,7 @@
 mod contract;
 use super::{
     diagnostics::{ProcessName, TrafficConn},
-    forward::{format_route, format_target, outbound_auth, Host, IngressSource, Target},
+    forward::{format_route, format_target, outbound_auth, Host, IngressSource, PlannedRoute, Target},
     Dial, Route,
 };
 use contract::{Entry, Flow, Transport};
@@ -214,7 +214,7 @@ pub(super) fn associate(
     process: Option<ProcessName>,
     dial: &Dial,
     core: SocketAddr,
-    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+    choose: impl Fn(Target, Option<&ProcessName>) -> io::Result<PlannedRoute>,
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
@@ -267,7 +267,10 @@ pub(super) fn associate(
                     if let Ok(response) = answer(data) {
                         socket.send_to(&packet(&dest, &response)?, from)?;
                     }
-                } else if let Ok((route, target)) = choose(dest.clone()) {
+                } else if let Ok(planned) = choose(dest.clone(), process.as_ref()) {
+                    let route = planned.route;
+                    let target = planned.dial_target;
+                    let display_label = format_target(&planned.display_target);
                     let entry = flows.iter_mut().find(|f| {
                         f.route == route && f.flow.target == target && f.original == dest
                     });
@@ -289,7 +292,7 @@ pub(super) fn associate(
                             if flow.send(data).is_ok() {
                                 let len = data.len() as u64;
                                 let traffic = TrafficConn::start(
-                                    format_target(&dest),
+                                    display_label,
                                     format_route(&route),
                                     source.socks5_udp_label(),
                                     process.as_ref(),
