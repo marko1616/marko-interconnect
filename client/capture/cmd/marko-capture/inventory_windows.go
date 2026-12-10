@@ -373,10 +373,21 @@ func collectNativeInventory() (*topologyReport, error) {
 		}
 	}
 
-	aliasByIndex := make(map[uint32]string, len(ifRows))
+	presentAliasByIndex := make(map[uint32]string, len(ifRows))
+	upByIndex := make(map[uint32]bool, len(ifRows))
 	for i := range ifRows {
 		row := &ifRows[i]
-		aliasByIndex[row.InterfaceIndex] = windows.UTF16ToString(row.Alias[:])
+		if row.InterfaceIndex == 0 {
+			continue
+		}
+		if (row.InterfaceAndOperStatusFlags & (1 << 1)) != 0 {
+			continue
+		}
+		if row.OperStatus == ifOperStatusNotPresent {
+			continue
+		}
+		presentAliasByIndex[row.InterfaceIndex] = windows.UTF16ToString(row.Alias[:])
+		upByIndex[row.InterfaceIndex] = row.OperStatus == ifOperStatusUp
 	}
 
 	hasV4Addr := map[uint32]bool{}
@@ -384,12 +395,16 @@ func collectNativeInventory() (*topologyReport, error) {
 	collisionSet := map[string]bool{}
 	for i := range addrRows {
 		row := &addrRows[i]
+		name, present := presentAliasByIndex[row.InterfaceIndex]
+		if !present {
+			continue
+		}
 		ip := row.Address.addr()
 		if !ip.IsValid() {
 			continue
 		}
-		if topology.IsCollisionAddress(ip) {
-			if name := aliasByIndex[row.InterfaceIndex]; name != "" {
+		if upByIndex[row.InterfaceIndex] && topology.IsCollisionAddress(ip) {
+			if name != "" {
 				collisionSet[name] = true
 			}
 		}

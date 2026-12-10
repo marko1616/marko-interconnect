@@ -1451,15 +1451,46 @@ impl InterconnApp {
                     }
                 }
 
+                let stale_names: Vec<String> = top["stale"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let collision_names: Vec<String> = top["collision"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let stale_or_collision = !v["active_capture"].as_bool().unwrap_or(false)
-                    && (top["stale"].as_array().is_some_and(|a| !a.is_empty())
-                        || top["collision"].as_array().is_some_and(|a| !a.is_empty()));
+                    && (!stale_names.is_empty() || !collision_names.is_empty());
                 if stale_or_collision {
                     self.tun_capture = false;
+                    let mut reasons = Vec::new();
+                    if !stale_names.is_empty() {
+                        reasons.push(format!("stale=[{}]", stale_names.join(", ")));
+                    }
+                    if !collision_names.is_empty() {
+                        reasons.push(format!("collision=[{}]", collision_names.join(", ")));
+                    }
+                    let detail = reasons.join("; ");
+                    self.push_local_log(
+                        LogLevel::Warn,
+                        "gui",
+                        "inventory.tun_disabled",
+                        detail.clone(),
+                    );
                     self.banner = Some((
                         BannerKind::Warning,
                         "Stale Capture Adapter Detected".into(),
-                        "TUN capture was switched off to prevent route collision. Use Recover in Settings or run in proxy-only mode.".into(),
+                        format!(
+                            "TUN capture was switched off to prevent route collision ({detail}). Use Recover in Settings or run in proxy-only mode."
+                        ),
                     ));
                 } else if self.recovery_needed {
                     self.banner = Some((
@@ -1517,11 +1548,18 @@ impl InterconnApp {
                     })
                     .unwrap_or_default();
                 if ready_profiles.is_empty() {
+                    let any_pending = v["profiles"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|p| p["status"].as_str() == Some("pending")));
                     self.connected_preview = false;
                     self.banner = Some((
                         BannerKind::Warning,
                         "No Ready Profile".into(),
-                        "Server accepted credentials, but no profile is ready yet. Retry shortly.".into(),
+                        if any_pending {
+                            "Server accepted credentials, but profiles are still pending compilation. Retry shortly.".into()
+                        } else {
+                            "Server accepted credentials, but no Windows v1 profile is configured for this device (check platform=\"windows\" in server settings).".into()
+                        },
                     ));
                     return Task::none();
                 }

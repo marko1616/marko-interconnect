@@ -189,15 +189,17 @@ fn is_wg_adapter_name(name: &str) -> bool {
     !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn stray_sing_box_pids(ignore_pids: &[u32]) -> Vec<u32> {
+fn stray_runtime_pids(exe: &str, ignore_pids: &[u32]) -> Vec<u32> {
     marko_windows_selector_pipe::system::list_runtime_processes()
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| {
-            p.exe_name.eq_ignore_ascii_case("sing-box.exe") && !ignore_pids.contains(&p.pid)
-        })
+        .filter(|p| p.exe_name.eq_ignore_ascii_case(exe) && !ignore_pids.contains(&p.pid))
         .map(|p| p.pid)
         .collect()
+}
+
+fn stray_sing_box_pids(ignore_pids: &[u32]) -> Vec<u32> {
+    stray_runtime_pids("sing-box.exe", ignore_pids)
 }
 
 fn orphaned_down_wg_adapters(t: &Value) -> Vec<String> {
@@ -212,6 +214,22 @@ fn orphaned_down_wg_adapters(t: &Value) -> Vec<String> {
             let name = a["name"].as_str()?;
             let up = a["up"].as_bool().unwrap_or(false);
             (!up && is_wg_adapter_name(name)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+fn orphaned_down_capture_adapters(t: &Value) -> Vec<String> {
+    if !stray_runtime_pids("marko-capture.exe", &[]).is_empty() {
+        return Vec::new();
+    }
+    t["adapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let name = a["name"].as_str()?;
+            let up = a["up"].as_bool().unwrap_or(false);
+            (!up && super::super::is_owned_capture_adapter_name(name)).then(|| name.to_owned())
         })
         .collect()
 }
@@ -253,6 +271,9 @@ pub(super) fn recover_elevated(manifest: &str) -> Result<(), String> {
     for wg_adapter in orphaned_down_wg_adapters(&t_after) {
         let _ = remove_wintun_adapter(&wg_adapter);
     }
+    for cap_adapter in orphaned_down_capture_adapters(&t_after) {
+        let _ = remove_wintun_adapter(&cap_adapter);
+    }
     Ok(())
 }
 
@@ -279,7 +300,8 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }));
     }
     let orphan_wg = orphaned_down_wg_adapters(&t);
-    if !plan.needed && orphan_wg.is_empty() {
+    let orphan_cap = orphaned_down_capture_adapters(&t);
+    if !plan.needed && orphan_wg.is_empty() && orphan_cap.is_empty() {
         return Ok(json!({
             "cleaned": [],
             "remaining": [],
@@ -289,7 +311,7 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }));
     }
     let mut cleaned = Vec::new();
-    let mut need_uac = plan.requires_elevation || !orphan_wg.is_empty();
+    let mut need_uac = plan.requires_elevation || !orphan_wg.is_empty() || !orphan_cap.is_empty();
     for item in &plan.items {
         if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
             if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
@@ -343,6 +365,9 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }
         for wg_adapter in &orphan_wg {
             cleaned.push(format!("Cleaned orphaned WireGuard adapter {wg_adapter}"));
+        }
+        for cap_adapter in &orphan_cap {
+            cleaned.push(format!("Cleaned orphaned capture adapter {cap_adapter}"));
         }
     }
     // Re-verify before clearing data/runtime-state.json.
