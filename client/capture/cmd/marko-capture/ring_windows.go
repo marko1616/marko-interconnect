@@ -355,7 +355,14 @@ func uninstallWintunDeviceByGUID(targetGUID string) error {
 }
 
 func removeOwnedAdapter(name string) error {
-	if !isOwnedAdapterName(name) && !isWireGuardAdapterName(name) {
+	if isOwnedAdapterName(name) {
+		rep := removeOrphanCapture(name, "", "")
+		if !rep.OK {
+			return fmt.Errorf("[%s] %s", rep.Stage, rep.Error)
+		}
+		return nil
+	}
+	if !isWireGuardAdapterName(name) {
 		return fmt.Errorf("refusing to remove non-owned adapter name")
 	}
 	exe, err := os.Executable()

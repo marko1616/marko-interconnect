@@ -202,95 +202,340 @@ fn stray_sing_box_pids(ignore_pids: &[u32]) -> Vec<u32> {
     stray_runtime_pids("sing-box.exe", ignore_pids)
 }
 
-fn orphaned_down_wg_adapters(t: &Value) -> Vec<String> {
-    if !stray_sing_box_pids(&[]).is_empty() {
-        return Vec::new();
-    }
-    t["adapters"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let name = a["name"].as_str()?;
-            let up = a["up"].as_bool().unwrap_or(false);
-            (!up && is_wg_adapter_name(name)).then(|| name.to_owned())
-        })
-        .collect()
-}
-
-fn orphaned_down_capture_adapters(t: &Value) -> Vec<String> {
-    if !stray_runtime_pids("marko-capture.exe", &[]).is_empty() {
-        return Vec::new();
-    }
-    t["adapters"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            let name = a["name"].as_str()?;
-            let up = a["up"].as_bool().unwrap_or(false);
-            (!up && super::super::is_owned_capture_adapter_name(name)).then(|| name.to_owned())
-        })
-        .collect()
-}
-
 fn remove_wintun_adapter(name: &str) -> Result<(), String> {
     crate::v1::capture::Capture::remove_adapter(&payload("marko-capture.exe")?, name)
 }
 
-pub(super) fn recover_elevated(manifest: &str) -> Result<(), String> {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ElevatedRecoverRequest {
+    targets: Vec<super::super::OrphanTarget>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ElevatedRecoverResponse {
+    ok: bool,
+    stage: String,
+    error: String,
+    outcomes: Vec<super::super::OrphanOutcome>,
+}
+
+fn valid_recover_nonce(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn recover_ipc_paths(nonce: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir();
+    (
+        dir.join(format!("interconn-recover-req-{nonce}.json")),
+        dir.join(format!("interconn-recover-res-{nonce}.json")),
+    )
+}
+
+fn inspect_orphan_via_helper(name: &str, owned_record: &str) -> Result<String, String> {
+    let mut cmd = Command::new(payload("marko-capture.exe")?);
+    cmd.arg("--inspect-orphan").arg(name);
+    if !owned_record.is_empty() {
+        cmd.arg(owned_record);
+    }
+    let out = cmd
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("[inspect_orphan] Failed to run marko-capture.exe: {e}"))?;
+    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+        if v["ok"].as_bool() == Some(true) {
+            let id = v["instance_id"].as_str().unwrap_or("").trim();
+            if !id.is_empty() {
+                return Ok(id.to_owned());
+            }
+            return Err(format!(
+                "[inspect_orphan] Verified {name} returned empty PnP Instance ID"
+            ));
+        }
+        let stage = v["stage"].as_str().unwrap_or("verify");
+        let detail = v["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("orphan verification failed");
+        return Err(format!("[{stage}] {detail}"));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(format!(
+        "[inspect_orphan] Helper exited with {}: {}",
+        out.status,
+        if stderr.is_empty() {
+            "no diagnostic output"
+        } else {
+            &stderr
+        }
+    ))
+}
+
+fn remove_orphan_via_helper(target: &super::super::OrphanTarget) -> super::super::OrphanOutcome {
+    let exe = match payload("marko-capture.exe") {
+        Ok(p) => p,
+        Err(e) => {
+            return super::super::OrphanOutcome {
+                name: target.name.clone(),
+                instance_id: target.instance_id.clone(),
+                ok: false,
+                stage: "payload".into(),
+                code: "payload_missing".into(),
+                error: e,
+                need_reboot: false,
+                still_in_stale: false,
+            };
+        }
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--remove-orphan")
+        .arg(&target.name)
+        .arg(&target.instance_id);
+    if !target.owned_record.is_empty() {
+        cmd.arg(&target.owned_record);
+    }
+    let out = match cmd
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return super::super::OrphanOutcome {
+                name: target.name.clone(),
+                instance_id: target.instance_id.clone(),
+                ok: false,
+                stage: "spawn_remove_orphan".into(),
+                code: "spawn_failed".into(),
+                error: format!("Failed to execute marko-capture.exe --remove-orphan: {e}"),
+                need_reboot: false,
+                still_in_stale: false,
+            };
+        }
+    };
+    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+        return super::super::OrphanOutcome {
+            name: target.name.clone(),
+            instance_id: v["removed_instance_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&target.instance_id)
+                .to_owned(),
+            ok: v["ok"].as_bool().unwrap_or(false) && out.status.success(),
+            stage: v["stage"].as_str().unwrap_or("remove_orphan").to_owned(),
+            code: v["code"].as_str().unwrap_or("").to_owned(),
+            error: v["error"].as_str().unwrap_or("").to_owned(),
+            need_reboot: v["need_reboot"].as_bool().unwrap_or(false),
+            still_in_stale: v["still_in_stale"].as_bool().unwrap_or(false),
+        };
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    super::super::OrphanOutcome {
+        name: target.name.clone(),
+        instance_id: target.instance_id.clone(),
+        ok: false,
+        stage: "remove_orphan".into(),
+        code: "helper_failed".into(),
+        error: if stderr.is_empty() {
+            format!("marko-capture.exe --remove-orphan exited with {}", out.status)
+        } else {
+            stderr
+        },
+        need_reboot: false,
+        still_in_stale: false,
+    }
+}
+
+pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<(), String> {
     // Elevated one-shot cleanup: read-only on data/runtime-state.json; never writes user files.
-    let _payload = verify_payload(manifest)?;
-    let t = topology(&payload("marko-capture.exe")?)?;
-    let plan = build_recovery_plan(&t)?;
-    if !plan.foreign_ignored && plan.needed {
-        for item in &plan.items {
-            match item.kind {
-                RecoveryItemKind::TerminateOwnedProcess => {
-                    if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image)
+    // Never touches wg0 or other non-InterconnForward Wintun devices.
+    let res_path = nonce
+        .filter(|n| valid_recover_nonce(n))
+        .map(|n| recover_ipc_paths(n));
+    let mut response = ElevatedRecoverResponse::default();
+    let run_result: Result<(), String> = (|| {
+        let _payload = verify_payload(manifest)?;
+        let t = topology(&payload("marko-capture.exe")?)?;
+        let plan = build_recovery_plan(&t)?;
+
+        // 1. Stop verified owned leftover processes for this folder first.
+        if !plan.foreign_ignored && plan.needed {
+            for item in &plan.items {
+                if item.kind == RecoveryItemKind::TerminateOwnedProcess {
+                    if let (Some(pid), Some(ct), Some(img)) =
+                        (item.pid, item.create_time, &item.image)
                     {
                         marko_windows_selector_pipe::terminate_verified_process(pid, ct, img)
-                            .map_err(|e| format!("Failed to stop owned PID {pid}: {e}"))?;
+                            .map_err(|e| {
+                                response.stage = "terminate_owned_process".into();
+                                format!("Failed to stop owned PID {pid}: {e}")
+                            })?;
                     }
                 }
-                RecoveryItemKind::RemoveOwnedAdapter => {
-                    if let Some(adapter) = &item.adapter {
-                        if !super::super::is_owned_capture_adapter_name(adapter) {
-                            return Err("Refusing to remove non-owned adapter name".into());
-                        }
-                        remove_wintun_adapter(adapter).map_err(|e| {
-                            format!("Owned adapter cleanup failed for {adapter}: {e}")
-                        })?;
-                    }
-                }
-                _ => (),
             }
         }
+
+        // 2. Load exact pre-UAC verified orphan targets if provided via nonce.
+        let targets: Vec<super::super::OrphanTarget> = if let Some((ref req_path, _)) = res_path {
+            if req_path.exists() {
+                let raw = std::fs::read(req_path).map_err(|e| {
+                    response.stage = "read_request".into();
+                    format!("Failed to read recovery target list: {e}")
+                })?;
+                let req: ElevatedRecoverRequest = serde_json::from_slice(&raw).map_err(|e| {
+                    response.stage = "parse_request".into();
+                    format!("Invalid recovery target list: {e}")
+                })?;
+                req.targets
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if !targets.is_empty() {
+            // 3. Re-verify no live marko-capture.exe is holding a capture adapter after UAC.
+            let active_caps = stray_runtime_pids("marko-capture.exe", &[]);
+            if !active_caps.is_empty() {
+                let pids = active_caps
+                    .iter()
+                    .map(|p| format!("PID {p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for target in &targets {
+                    response.outcomes.push(super::super::OrphanOutcome {
+                        name: target.name.clone(),
+                        instance_id: target.instance_id.clone(),
+                        ok: false,
+                        stage: "post_uac_process_check".into(),
+                        code: "active_capture".into(),
+                        error: format!(
+                            "Active marko-capture.exe ({pids}) is still running after elevation; refusing to remove {} ({})",
+                            target.name, target.instance_id
+                        ),
+                        need_reboot: false,
+                        still_in_stale: true,
+                    });
+                }
+                response.stage = "post_uac_process_check".into();
+                return Err(format!(
+                    "Active marko-capture.exe ({pids}) is still running; refusing orphan adapter removal"
+                ));
+            }
+
+            // 4. Re-verify identity/state and remove each uniquely matched orphan via native API.
+            for target in &targets {
+                let outcome = remove_orphan_via_helper(target);
+                response.outcomes.push(outcome);
+            }
+        }
+
+        if let Some(failed) = response.outcomes.iter().find(|o| !o.ok || o.need_reboot || o.still_in_stale) {
+            response.stage = failed.stage.clone();
+            return Err(failed.error.clone());
+        }
+        response.ok = true;
+        response.stage = "completed".into();
+        Ok(())
+    })();
+
+    if let Err(ref e) = run_result {
+        response.ok = false;
+        if response.stage.is_empty() {
+            response.stage = "recover_elevated".into();
+        }
+        response.error = e.clone();
     }
-    let t_after = topology(&payload("marko-capture.exe")?)?;
-    for wg_adapter in orphaned_down_wg_adapters(&t_after) {
-        let _ = remove_wintun_adapter(&wg_adapter);
+    if let Some((_, ref out_path)) = res_path {
+        let _ = std::fs::write(out_path, serde_json::to_vec(&response).unwrap_or_default());
     }
-    for cap_adapter in orphaned_down_capture_adapters(&t_after) {
-        let _ = remove_wintun_adapter(&cap_adapter);
-    }
-    Ok(())
+    run_result
 }
 
 pub(super) fn recover(manifest: &str) -> Result<Value, String> {
     eprintln!("MARKO_STAGE:Verifying portable components for recovery");
     let _payload = verify_payload(manifest)?;
     let root = home()?;
+    let root_str = root.to_string_lossy().into_owned();
     let directory = root.join("data");
     std::fs::create_dir_all(&directory).map_err(error)?;
-    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true)
-        .truncate(false).open(directory.join("runtime.lock")).map_err(error)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("runtime.lock"))
+        .map_err(error)?;
     fs2::FileExt::try_lock_exclusive(&lock)
         .map_err(|e| format!("Cannot recover while the portable directory is in use: {e}"))?;
-    eprintln!("MARKO_STAGE:Inspecting this folder's runtime state and owned processes");
+    eprintln!("MARKO_STAGE:Inspecting this folder's runtime state and startup stale inventory");
     let t = topology(&payload("marko-capture.exe")?)?;
     let plan = build_recovery_plan(&t)?;
-    if plan.foreign_ignored {
+
+    // Cross-check with trusted owned runtime-state.json when it belongs to this folder.
+    let trusted_owned_adapter = read_runtime_state()
+        .filter(|st| {
+            super::super::norm_path(&st.root_dir) == super::super::norm_path(&root_str)
+                && !st.clean_exit
+        })
+        .and_then(|st| st.capture_adapter)
+        .unwrap_or_default();
+
+    // PIDs of owned marko-capture.exe processes that this recovery plan is already stopping.
+    let owned_stop_pids: Vec<u32> = plan
+        .items
+        .iter()
+        .filter(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess)
+        .filter_map(|x| x.pid)
+        .collect();
+    let other_active_captures = stray_runtime_pids("marko-capture.exe", &owned_stop_pids);
+
+    // Discover stale InterconnForward/MarkoForward orphan candidates directly from
+    // `--topology` `stale` (works even without runtime-state.json, and never touches wg0).
+    let stale_candidates = super::super::extract_stale_capture_candidates(&t);
+    let mut orphan_targets: Vec<super::super::OrphanTarget> = Vec::new();
+    let mut refusals: Vec<String> = Vec::new();
+
+    for (name, is_up) in &stale_candidates {
+        if !super::super::is_owned_capture_adapter_name(name) {
+            refusals.push(format!(
+                "[verify] Refusing to remove non-owned stale adapter '{name}'"
+            ));
+            continue;
+        }
+        if *is_up {
+            refusals.push(format!(
+                "[verify] Adapter '{name}' is currently Up; refusing to remove active interface"
+            ));
+            continue;
+        }
+        if !other_active_captures.is_empty() {
+            let pids = other_active_captures
+                .iter()
+                .map(|p| format!("PID {p}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            refusals.push(format!(
+                "[active_capture] Active marko-capture.exe ({pids}) is still running; refusing to remove '{name}'"
+            ));
+            continue;
+        }
+        match inspect_orphan_via_helper(name, &trusted_owned_adapter) {
+            Ok(instance_id) => orphan_targets.push(super::super::OrphanTarget {
+                name: name.clone(),
+                instance_id,
+                owned_record: trusted_owned_adapter.clone(),
+            }),
+            Err(reason) => refusals.push(reason),
+        }
+    }
+
+    if plan.foreign_ignored && orphan_targets.is_empty() && refusals.is_empty() {
         return Ok(json!({
             "cleaned": [],
             "remaining": [],
@@ -299,9 +544,19 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
             "summary": plan.summary,
         }));
     }
-    let orphan_wg = orphaned_down_wg_adapters(&t);
-    let orphan_cap = orphaned_down_capture_adapters(&t);
-    if !plan.needed && orphan_wg.is_empty() && orphan_cap.is_empty() {
+    if !plan.needed && orphan_targets.is_empty() {
+        if !refusals.is_empty() {
+            return Ok(json!({
+                "cleaned": [],
+                "remaining": refusals,
+                "preserved": plan.preserves,
+                "ready_to_start": false,
+                "summary": format!(
+                    "Found stale capture entry that could not be safely removed automatically: {}",
+                    refusals.join("; ")
+                ),
+            }));
+        }
         return Ok(json!({
             "cleaned": [],
             "remaining": [],
@@ -310,8 +565,9 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
             "summary": "Instance is already clean; nothing to recover. Ready to start.",
         }));
     }
+
     let mut cleaned = Vec::new();
-    let mut need_uac = plan.requires_elevation || !orphan_wg.is_empty() || !orphan_cap.is_empty();
+    let mut need_uac = plan.requires_elevation || !orphan_targets.is_empty();
     for item in &plan.items {
         if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
             if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
@@ -326,7 +582,7 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
                     }
                     Err(e) => {
                         return Err(format!(
-                            "Failed to stop leftover {} (PID {pid}): {e}",
+                            "[terminate_owned_process] Failed to stop leftover {} (PID {pid}): {e}",
                             item.role
                         ));
                     }
@@ -334,46 +590,85 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
             }
         }
     }
+
+    let mut elevated_outcomes: Vec<super::super::OrphanOutcome> = Vec::new();
+    let mut elevated_error: Option<String> = None;
+
     if need_uac {
-        eprintln!("MARKO_STAGE:Requesting UAC to clean elevated owned process or capture adapter");
+        eprintln!("MARKO_STAGE:Requesting UAC to remove verified orphaned capture device or stop elevated process");
+        let mut nonce_bytes = [0u8; 16];
+        getrandom::getrandom(&mut nonce_bytes).map_err(error)?;
+        let nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let (req_path, res_path) = recover_ipc_paths(&nonce);
+        let req_body = serde_json::to_vec(&ElevatedRecoverRequest {
+            targets: orphan_targets.clone(),
+        })
+        .map_err(error)?;
+        std::fs::write(&req_path, req_body)
+            .map_err(|e| format!("[prepare_uac] Failed to write recovery target list: {e}"))?;
+
         let exe = std::env::current_exe().map_err(error)?;
-        let code = marko_windows_selector_pipe::elevate(&exe, "--portable-recover").map_err(|e| {
+        let arg = format!("--portable-recover {nonce}");
+        let code_res = marko_windows_selector_pipe::elevate(&exe, &arg);
+
+        let parsed_res: Option<ElevatedRecoverResponse> = std::fs::read(&res_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let _ = std::fs::remove_file(&req_path);
+        let _ = std::fs::remove_file(&res_path);
+
+        let code = code_res.map_err(|e| {
             if e.raw_os_error() == Some(1223) {
-                "Administrator approval was canceled; owned elevated leftover was not cleaned yet. Click Recover to retry.".into()
+                "[uac_canceled] Administrator approval was canceled (ERROR_CANCELLED / 1223); no device was removed. Click Recover to retry.".into()
             } else {
-                format!("Failed to launch elevated recovery helper: {e}")
+                format!("[uac_launch] Failed to launch elevated recovery helper: {e}")
             }
         })?;
-        if code != 0 {
-            return Err(format!(
-                "Elevated recovery helper exited with code {code}; owned leftover may still be active."
+
+        if let Some(resp) = parsed_res {
+            elevated_outcomes = resp.outcomes;
+            if !resp.ok && !resp.error.is_empty() {
+                elevated_error = Some(format!("[{}] {}", resp.stage, resp.error));
+            }
+        } else if code != 0 {
+            elevated_error = Some(format!(
+                "[elevated_recover] Elevated recovery helper exited with code {code} without structured result"
             ));
         }
-        for item in &plan.items {
-            if item.kind == RecoveryItemKind::TerminateOwnedProcess && item.requires_elevation {
-                if let Some(pid) = item.pid {
-                    cleaned.push(format!(
-                        "Stopped elevated leftover {} (PID {pid})",
-                        item.role
-                    ));
-                }
-            } else if item.kind == RecoveryItemKind::RemoveOwnedAdapter {
-                if let Some(adapter) = &item.adapter {
-                    cleaned.push(format!("Removed owned capture adapter {adapter}"));
+
+        if code == 0 {
+            for item in &plan.items {
+                if item.kind == RecoveryItemKind::TerminateOwnedProcess && item.requires_elevation {
+                    if let Some(pid) = item.pid {
+                        cleaned.push(format!(
+                            "Stopped elevated leftover {} (PID {pid})",
+                            item.role
+                        ));
+                    }
                 }
             }
         }
-        for wg_adapter in &orphan_wg {
-            cleaned.push(format!("Cleaned orphaned WireGuard adapter {wg_adapter}"));
-        }
-        for cap_adapter in &orphan_cap {
-            cleaned.push(format!("Cleaned orphaned capture adapter {cap_adapter}"));
-        }
     }
-    // Re-verify before clearing data/runtime-state.json.
+
+    // Re-run the exact same TUN startup inventory check before declaring success or clearing state.
     let t_after = topology(&payload("marko-capture.exe")?)?;
+    let post_stale: Vec<String> = t_after["stale"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let eval = super::super::evaluate_orphan_recovery(
+        &orphan_targets,
+        &elevated_outcomes,
+        &post_stale,
+    );
+    cleaned.extend(eval.cleaned);
+
     let after = build_recovery_plan(&t_after)?;
-    let remaining: Vec<String> = after
+    let mut remaining: Vec<String> = after
         .items
         .iter()
         .filter(|x| {
@@ -384,29 +679,58 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         })
         .map(|x| x.label.clone())
         .collect();
-    if !remaining.is_empty() {
+    for f in eval.failures {
+        if !remaining.contains(&f) {
+            remaining.push(f);
+        }
+    }
+    for r in refusals {
+        if !remaining.contains(&r) {
+            remaining.push(r);
+        }
+    }
+    if let Some(err_msg) = elevated_error {
+        if remaining.is_empty() {
+            remaining.push(err_msg);
+        }
+    }
+
+    if !remaining.is_empty() || eval.need_reboot {
+        let summary = if eval.need_reboot {
+            format!(
+                "Orphaned TUN device was uninstalled, but Windows requires a reboot before TUN can start (not auto-rebooted). Details: {}",
+                remaining.join("; ")
+            )
+        } else {
+            format!(
+                "Recovery did not clear all blocking items; crash marker was kept. {}",
+                remaining.join("; ")
+            )
+        };
         return Ok(json!({
             "cleaned": cleaned,
             "remaining": remaining,
             "preserved": plan.preserves,
+            "need_reboot": eval.need_reboot,
             "ready_to_start": false,
-            "summary": "Some owned resources are still active; crash marker was kept so you can retry Recover.",
+            "summary": summary,
         }));
     }
+
     let state_path = home()?.join("data/runtime-state.json");
     if let Some(current) = files::read(&state_path).map_err(error)? {
-        if plan.run_id.as_deref() != Some(current.run_id.as_str()) {
-            return Err("Recovery receipt changed during cleanup; kept the new record".into());
+        if plan.run_id.as_deref() == Some(current.run_id.as_str()) {
+            std::fs::remove_file(&state_path).map_err(error)?;
+            cleaned.push("Cleared data/runtime-state.json crash marker".into());
         }
-        std::fs::remove_file(&state_path).map_err(error)?;
-        cleaned.push("Cleared data/runtime-state.json crash marker".into());
     }
     Ok(json!({
         "cleaned": cleaned,
         "remaining": [],
         "preserved": plan.preserves,
+        "need_reboot": false,
         "ready_to_start": true,
-        "summary": "Recovery succeeded. Owned leftovers and crash marker were cleared; preferences and credentials were preserved. Ready to start.",
+        "summary": "Recovery succeeded. Verified orphaned capture device(s) no longer appear in startup stale inventory; preferences, credentials, and WireGuard were preserved. Ready to start.",
     }))
 }
 

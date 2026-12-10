@@ -118,6 +118,32 @@ func main() {
 		}
 		return
 	}
+	if (len(os.Args) == 3 || len(os.Args) == 4) && os.Args[1] == "--inspect-orphan" {
+		owned := ""
+		if len(os.Args) == 4 {
+			owned = os.Args[3]
+		}
+		rep := inspectOrphanCapture(os.Args[2], owned)
+		_ = json.NewEncoder(os.Stdout).Encode(rep)
+		if !rep.OK {
+			fmt.Fprintln(os.Stderr, rep.Error)
+			os.Exit(1)
+		}
+		return
+	}
+	if (len(os.Args) == 4 || len(os.Args) == 5) && os.Args[1] == "--remove-orphan" {
+		owned := ""
+		if len(os.Args) == 5 {
+			owned = os.Args[4]
+		}
+		rep := removeOrphanCapture(os.Args[2], os.Args[3], owned)
+		_ = json.NewEncoder(os.Stdout).Encode(rep)
+		if !rep.OK {
+			fmt.Fprintln(os.Stderr, rep.Error)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(bufio.NewReaderSize(os.Stdin, 65536)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

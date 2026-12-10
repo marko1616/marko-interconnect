@@ -581,7 +581,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
         };
     }
     if args.get(1).map(String::as_str) == Some("--portable-recover") {
-        return portable::recover_elevated(manifest);
+        return portable::recover_elevated(args.get(2).map(String::as_str), manifest);
     }
     if args.get(1).map(String::as_str) == Some("--portable-kill") {
         let csv = args.get(2).ok_or("missing PID list for --portable-kill")?;

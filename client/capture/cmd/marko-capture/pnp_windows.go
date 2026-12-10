@@ -1,0 +1,351 @@
+//go:build with_gvisor && windows
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"marko.local/capture/topology"
+)
+
+const (
+	dnStarted    uint32 = 0x00000008
+	crSuccess    uint32 = 0x00000000
+	crNoSuchNode uint32 = 0x0000000D
+)
+
+var (
+	modCfgMgr32            = windows.NewLazySystemDLL("cfgmgr32.dll")
+	procCMGetDevNodeStatus = modCfgMgr32.NewProc("CM_Get_DevNode_Status")
+
+	modNewDev             = windows.NewLazySystemDLL("newdev.dll")
+	procDiUninstallDevice = modNewDev.NewProc("DiUninstallDevice")
+
+	// DEVPKEY_Wintun_Name = {3361C968-2F2E-4660-B47E-699CDC4C32B9}, 3
+	devpkeyWintunName = windows.DEVPROPKEY{
+		FmtID: windows.DEVPROPGUID{
+			Data1: 0x3361c968,
+			Data2: 0x2f2e,
+			Data3: 0x4660,
+			Data4: [8]byte{0xb4, 0x7e, 0x69, 0x9c, 0xdc, 0x4c, 0x32, 0xb9},
+		},
+		PID: 3,
+	}
+
+	// DEVPKEY_Device_DeviceDesc = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 2
+	devpkeyDeviceDesc = windows.DEVPROPKEY{
+		FmtID: windows.DEVPROPGUID{
+			Data1: 0xa45c254e,
+			Data2: 0xdf1c,
+			Data3: 0x4efd,
+			Data4: [8]byte{0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0},
+		},
+		PID: 2,
+	}
+)
+
+type orphanInspectReport struct {
+	OK          bool   `json:"ok"`
+	Stage       string `json:"stage"`
+	Code        string `json:"code,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Name        string `json:"name,omitempty"`
+	InstanceID  string `json:"instance_id,omitempty"`
+	Description string `json:"description,omitempty"`
+	Present     bool   `json:"present"`
+	Started     bool   `json:"started"`
+}
+
+type orphanRemoveReport struct {
+	OK                bool   `json:"ok"`
+	Stage             string `json:"stage"`
+	Code              string `json:"code,omitempty"`
+	Error             string `json:"error,omitempty"`
+	Name              string `json:"name,omitempty"`
+	RemovedInstanceID string `json:"removed_instance_id,omitempty"`
+	NeedReboot        bool   `json:"need_reboot"`
+	StillInStale      bool   `json:"still_in_stale"`
+}
+
+func queryDevNodeState(devInst windows.DEVINST) (present bool, started bool, cr uint32) {
+	if err := procCMGetDevNodeStatus.Find(); err != nil {
+		return false, false, crNoSuchNode
+	}
+	var status, problem uint32
+	r, _, _ := syscall.SyscallN(
+		procCMGetDevNodeStatus.Addr(),
+		uintptr(unsafe.Pointer(&status)),
+		uintptr(unsafe.Pointer(&problem)),
+		uintptr(devInst),
+		0,
+	)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(&problem)
+	code := uint32(r)
+	if code == crSuccess {
+		return true, (status & dnStarted) != 0, 0
+	}
+	return false, false, code
+}
+
+func readDeviceStringProp(devInfo windows.DevInfo, devData *windows.DevInfoData, key *windows.DEVPROPKEY) string {
+	val, err := windows.SetupDiGetDeviceProperty(devInfo, devData, key)
+	if err != nil {
+		return ""
+	}
+	s, _ := val.(string)
+	return strings.TrimSpace(s)
+}
+
+func readDeviceDesc(devInfo windows.DevInfo, devData *windows.DevInfoData) string {
+	if s := readDeviceStringProp(devInfo, devData, &devpkeyDeviceDesc); s != "" {
+		return s
+	}
+	val, err := windows.SetupDiGetDeviceRegistryProperty(devInfo, devData, windows.SPDRP_DEVICEDESC)
+	if err != nil {
+		return ""
+	}
+	s, _ := val.(string)
+	return strings.TrimSpace(s)
+}
+
+// enumerateWintunPnPDevices enumerates all Net-class SWD\WINTUN\* devices,
+// explicitly INCLUDING non-present / disconnected devices (flags=0, no DIGCF_PRESENT).
+func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
+	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "SWD", 0, 0, 0, "")
+	if err != nil {
+		return nil, fmt.Errorf("SetupDiGetClassDevsEx(Net, SWD, all): %w", err)
+	}
+	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
+
+	out := make([]topology.PnPDevice, 0)
+	for i := 0; ; i++ {
+		devData, err := windows.SetupDiEnumDeviceInfo(devInfo, i)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+				break
+			}
+			return nil, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
+		}
+		instanceID, err := windows.SetupDiGetDeviceInstanceId(devInfo, devData)
+		if err != nil || !topology.IsSWDWintunInstanceID(instanceID) {
+			continue
+		}
+		present, started, cr := queryDevNodeState(devData.DevInst)
+		out = append(out, topology.PnPDevice{
+			InstanceID:   instanceID,
+			WintunName:   readDeviceStringProp(devInfo, devData, &devpkeyWintunName),
+			Description:  readDeviceDesc(devInfo, devData),
+			Present:      present,
+			Started:      started,
+			DevNodeError: cr,
+		})
+	}
+	return out, nil
+}
+
+func topologyFlagsFor(inv *topologyReport, name string) (inStale bool, isUp bool) {
+	for _, s := range inv.Stale {
+		if s == name {
+			inStale = true
+			break
+		}
+	}
+	for _, a := range inv.Adapters {
+		if a.Name == name && a.Up {
+			isUp = true
+			break
+		}
+	}
+	return inStale, isUp
+}
+
+func inspectOrphanCapture(name, ownedRecord string) orphanInspectReport {
+	inv, err := collectNativeInventory()
+	if err != nil {
+		return orphanInspectReport{OK: false, Stage: "topology", Code: "inventory_failed", Error: err.Error(), Name: name}
+	}
+	devices, err := enumerateWintunPnPDevices()
+	if err != nil {
+		return orphanInspectReport{OK: false, Stage: "pnp_enum", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
+	}
+	inStale, isUp := topologyFlagsFor(inv, name)
+	selected, err := topology.SelectOrphanForRemoval(devices, topology.OrphanCheck{
+		TargetName:         name,
+		OwnedRecordAdapter: ownedRecord,
+		TopologyAdapterUp:  isUp,
+		InTopologyStale:    inStale,
+	})
+	if err != nil {
+		return orphanInspectReport{
+			OK:    false,
+			Stage: "verify",
+			Code:  topology.OrphanErrorCode(err),
+			Error: err.Error(),
+			Name:  name,
+		}
+	}
+	return orphanInspectReport{
+		OK:          true,
+		Stage:       "verified",
+		Name:        name,
+		InstanceID:  selected.InstanceID,
+		Description: selected.Description,
+		Present:     selected.Present,
+		Started:     selected.Started,
+	}
+}
+
+// uninstallSinglePnPDevice removes one verified SWD\WINTUN\* device instance via
+// native newdev.dll DiUninstallDevice(Flags=0): no driver delete, no force,
+// no subtree removal, no auto-reboot.
+func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
+	if err := procDiUninstallDevice.Find(); err != nil {
+		return false, fmt.Errorf("newdev.dll DiUninstallDevice unavailable: %w", err)
+	}
+	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "SWD", 0, 0, 0, "")
+	if err != nil {
+		return false, fmt.Errorf("SetupDiGetClassDevsEx(Net, SWD, all): %w", err)
+	}
+	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
+
+	var matchedData *windows.DevInfoData
+	matchCount := 0
+	for i := 0; ; i++ {
+		devData, err := windows.SetupDiEnumDeviceInfo(devInfo, i)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+				break
+			}
+			return false, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
+		}
+		instanceID, err := windows.SetupDiGetDeviceInstanceId(devInfo, devData)
+		if err != nil || !strings.EqualFold(instanceID, expected.InstanceID) {
+			continue
+		}
+		// Final pre-uninstall re-verification on the exact devData handle.
+		wName := readDeviceStringProp(devInfo, devData, &devpkeyWintunName)
+		desc := readDeviceDesc(devInfo, devData)
+		_, started, _ := queryDevNodeState(devData.DevInst)
+		if wName != expected.WintunName || desc != expected.Description || started {
+			return false, fmt.Errorf("device %s state/identity changed immediately before uninstall (name=%q desc=%q started=%v)", instanceID, wName, desc, started)
+		}
+		matchedData = devData
+		matchCount++
+	}
+	if matchCount == 0 {
+		return false, fmt.Errorf("verified PnP device %s disappeared before uninstall", expected.InstanceID)
+	}
+	if matchCount > 1 {
+		return false, fmt.Errorf("ambiguous PnP handle count (%d) for %s; refusing uninstall", matchCount, expected.InstanceID)
+	}
+
+	var needReboot uint32
+	r1, _, callErr := syscall.SyscallN(
+		procDiUninstallDevice.Addr(),
+		0,
+		uintptr(devInfo),
+		uintptr(unsafe.Pointer(matchedData)),
+		0, // Flags = 0: single device, no force, no driver delete, no subtree
+		uintptr(unsafe.Pointer(&needReboot)),
+	)
+	runtime.KeepAlive(matchedData)
+	runtime.KeepAlive(&needReboot)
+	if r1 == 0 {
+		return false, fmt.Errorf("DiUninstallDevice(%s): %w", expected.InstanceID, callErr)
+	}
+	return needReboot != 0, nil
+}
+
+func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRemoveReport {
+	inv, err := collectNativeInventory()
+	if err != nil {
+		return orphanRemoveReport{OK: false, Stage: "post_uac_topology", Code: "inventory_failed", Error: err.Error(), Name: name}
+	}
+	devices, err := enumerateWintunPnPDevices()
+	if err != nil {
+		return orphanRemoveReport{OK: false, Stage: "post_uac_pnp_enum", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
+	}
+	inStale, isUp := topologyFlagsFor(inv, name)
+	selected, err := topology.SelectOrphanForRemoval(devices, topology.OrphanCheck{
+		TargetName:         name,
+		ExpectedInstanceID: expectedInstanceID,
+		OwnedRecordAdapter: ownedRecord,
+		TopologyAdapterUp:  isUp,
+		InTopologyStale:    inStale,
+	})
+	if err != nil {
+		return orphanRemoveReport{
+			OK:    false,
+			Stage: "post_uac_verify",
+			Code:  topology.OrphanErrorCode(err),
+			Error: err.Error(),
+			Name:  name,
+		}
+	}
+
+	needReboot, err := uninstallSinglePnPDevice(selected)
+	if err != nil {
+		return orphanRemoveReport{
+			OK:                false,
+			Stage:             "uninstall",
+			Code:              "uninstall_failed",
+			Error:             err.Error(),
+			Name:              name,
+			RemovedInstanceID: selected.InstanceID,
+		}
+	}
+
+	// Re-run the exact same startup inventory check openRing uses.
+	afterInv, err := collectNativeInventory()
+	if err != nil {
+		return orphanRemoveReport{
+			OK:                false,
+			Stage:             "post_remove_verify",
+			Code:              "post_inventory_failed",
+			Error:             fmt.Sprintf("PnP device %s was uninstalled, but post-removal topology check failed: %v", selected.InstanceID, err),
+			Name:              name,
+			RemovedInstanceID: selected.InstanceID,
+			NeedReboot:        needReboot,
+		}
+	}
+	stillStale, _ := topologyFlagsFor(afterInv, name)
+	if needReboot {
+		return orphanRemoveReport{
+			OK:                false,
+			Stage:             "reboot_required",
+			Code:              "reboot_required",
+			Error:             fmt.Sprintf("PnP device %s was uninstalled, but Windows reports a reboot is required (not auto-rebooted)", selected.InstanceID),
+			Name:              name,
+			RemovedInstanceID: selected.InstanceID,
+			NeedReboot:        true,
+			StillInStale:      stillStale,
+		}
+	}
+	if stillStale {
+		return orphanRemoveReport{
+			OK:                false,
+			Stage:             "post_remove_verify",
+			Code:              "still_in_stale",
+			Error:             fmt.Sprintf("PnP device %s was removed, but TUN is still blocked: %s still appears in startup stale inventory", selected.InstanceID, name),
+			Name:              name,
+			RemovedInstanceID: selected.InstanceID,
+			NeedReboot:        false,
+			StillInStale:      true,
+		}
+	}
+	return orphanRemoveReport{
+		OK:                true,
+		Stage:             "removed",
+		Name:              name,
+		RemovedInstanceID: selected.InstanceID,
+		NeedReboot:        false,
+		StillInStale:      false,
+	}
+}

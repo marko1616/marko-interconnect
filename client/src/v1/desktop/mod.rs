@@ -289,6 +289,129 @@ impl RuntimeState {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct OrphanTarget {
+    pub name: String,
+    pub instance_id: String,
+    #[serde(default)]
+    pub owned_record: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct OrphanOutcome {
+    pub name: String,
+    #[serde(default)]
+    pub instance_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub need_reboot: bool,
+    #[serde(default)]
+    pub still_in_stale: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct OrphanRecoveryEvaluation {
+    pub cleaned: Vec<String>,
+    pub failures: Vec<String>,
+    pub need_reboot: bool,
+}
+
+/// Extracts unique stale capture candidates directly from `--topology`'s `stale` list
+/// (the same list that gates TUN startup), paired with whether the adapter is currently `Up`.
+pub(super) fn extract_stale_capture_candidates(topology: &serde_json::Value) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let Some(stale) = topology["stale"].as_array() else {
+        return out;
+    };
+    let adapters = topology["adapters"].as_array();
+    for entry in stale {
+        let Some(name) = entry.as_str() else {
+            continue;
+        };
+        if name.is_empty() || out.iter().any(|(existing, _): &(String, bool)| existing == name) {
+            continue;
+        }
+        let is_up = adapters
+            .and_then(|arr| arr.iter().find(|a| a["name"].as_str() == Some(name)))
+            .and_then(|a| a["up"].as_bool())
+            .unwrap_or(false);
+        out.push((name.to_owned(), is_up));
+    }
+    out
+}
+
+/// Evaluates elevated orphan removal outcomes against an independent post-removal `--topology`
+/// `stale` list. Never reports success if a target failed, needs reboot, or still blocks TUN.
+pub(super) fn evaluate_orphan_recovery(
+    targets: &[OrphanTarget],
+    outcomes: &[OrphanOutcome],
+    post_stale: &[String],
+) -> OrphanRecoveryEvaluation {
+    let mut eval = OrphanRecoveryEvaluation::default();
+    for target in targets {
+        let Some(outcome) = outcomes.iter().find(|o| o.name == target.name) else {
+            eval.failures.push(format!(
+                "[elevated_recover] Missing removal result for {} ({}); status unverified",
+                target.name, target.instance_id
+            ));
+            continue;
+        };
+        let inst = if outcome.instance_id.is_empty() {
+            target.instance_id.as_str()
+        } else {
+            outcome.instance_id.as_str()
+        };
+        if outcome.need_reboot {
+            eval.need_reboot = true;
+            let detail = if outcome.error.is_empty() {
+                format!(
+                    "PnP device {inst} for {} was removed, but Windows requires a reboot before TUN can start (not auto-rebooted)",
+                    target.name
+                )
+            } else {
+                outcome.error.clone()
+            };
+            eval.failures.push(format!("[reboot_required] {detail}"));
+            continue;
+        }
+        if !outcome.ok {
+            let stage = if outcome.stage.is_empty() {
+                "remove_orphan"
+            } else {
+                outcome.stage.as_str()
+            };
+            let detail = if outcome.error.is_empty() {
+                format!("failed to remove {} ({inst})", target.name)
+            } else {
+                outcome.error.clone()
+            };
+            eval.failures.push(format!("[{stage}] {detail}"));
+            continue;
+        }
+        let still_blocked =
+            outcome.still_in_stale || post_stale.iter().any(|s| s == &target.name);
+        if still_blocked {
+            eval.failures.push(format!(
+                "[post_remove_verify] PnP device {inst} was removed, but TUN is still blocked: {} still appears in startup stale inventory",
+                target.name
+            ));
+            continue;
+        }
+        eval.cleaned.push(format!(
+            "Removed orphaned capture device {} ({inst})",
+            target.name
+        ));
+    }
+    eval
+}
+
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -736,4 +859,86 @@ fn recovery_plan_targets_only_owned_instance_and_ignores_foreign_copy_and_reused
         &["wg0".into(), "vEthernet (Bridge)".into()],
     );
     assert!(!clean.needed && clean.items.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn orphan_recovery_evaluation_never_reports_false_success() {
+    let target_name = "Interconn-9425bbf9d7cdceace9f8f6fba561e9ca";
+    let target_id = r"SWD\WINTUN\{2D896F41-6B22-484F-BD7B-DDB3C5363316}";
+
+    // 1. Stale extraction reads startup `stale`, deduplicates, and ignores wg0.
+    let top = serde_json::json!({
+        "stale": [target_name, target_name],
+        "adapters": [
+            {"name": "wg0", "up": true},
+            {"name": target_name, "up": false}
+        ]
+    });
+    let candidates = extract_stale_capture_candidates(&top);
+    assert_eq!(candidates, vec![(target_name.to_owned(), false)]);
+
+    let targets = vec![OrphanTarget {
+        name: target_name.into(),
+        instance_id: target_id.into(),
+        owned_record: String::new(),
+    }];
+
+    // 2. Success only when PnP uninstalled, no reboot required, and absent from post-removal stale.
+    let ok_out = vec![OrphanOutcome {
+        name: target_name.into(),
+        instance_id: target_id.into(),
+        ok: true,
+        stage: "removed".into(),
+        code: String::new(),
+        error: String::new(),
+        need_reboot: false,
+        still_in_stale: false,
+    }];
+    let eval_ok = evaluate_orphan_recovery(&targets, &ok_out, &[]);
+    assert_eq!(eval_ok.cleaned.len(), 1);
+    assert!(eval_ok.failures.is_empty() && !eval_ok.need_reboot);
+
+    // 3. PnP removed OK, BUT still present in post-removal stale -> explicit blocked error!
+    let eval_blocked = evaluate_orphan_recovery(&targets, &ok_out, &[target_name.into()]);
+    assert!(eval_blocked.cleaned.is_empty());
+    assert_eq!(eval_blocked.failures.len(), 1);
+    assert!(eval_blocked.failures[0].contains("TUN is still blocked"));
+
+    // 4. Reboot required is never swallowed or marked cleaned.
+    let reboot_out = vec![OrphanOutcome {
+        name: target_name.into(),
+        instance_id: target_id.into(),
+        ok: false,
+        stage: "reboot_required".into(),
+        code: "reboot_required".into(),
+        error: "Windows reports a reboot is required".into(),
+        need_reboot: true,
+        still_in_stale: false,
+    }];
+    let eval_reboot = evaluate_orphan_recovery(&targets, &reboot_out, &[]);
+    assert!(eval_reboot.cleaned.is_empty() && eval_reboot.need_reboot);
+    assert_eq!(eval_reboot.failures.len(), 1);
+    assert!(eval_reboot.failures[0].contains("reboot_required"));
+
+    // 5. Post-UAC identity change / refusal preserves stage and raw error.
+    let changed_out = vec![OrphanOutcome {
+        name: target_name.into(),
+        instance_id: target_id.into(),
+        ok: false,
+        stage: "post_uac_verify".into(),
+        code: "identity_changed".into(),
+        error: "PnP device identity changed after elevation".into(),
+        need_reboot: false,
+        still_in_stale: true,
+    }];
+    let eval_changed = evaluate_orphan_recovery(&targets, &changed_out, &[target_name.into()]);
+    assert!(eval_changed.cleaned.is_empty());
+    assert_eq!(eval_changed.failures.len(), 1);
+    assert!(eval_changed.failures[0].contains("[post_uac_verify]"));
+
+    // 6. Missing outcome from elevated helper is an explicit failure.
+    let eval_missing = evaluate_orphan_recovery(&targets, &[], &[]);
+    assert!(eval_missing.cleaned.is_empty());
+    assert_eq!(eval_missing.failures.len(), 1);
 }
