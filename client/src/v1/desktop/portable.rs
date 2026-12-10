@@ -182,46 +182,76 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     Ok(guards)
 }
 
+fn is_wg_adapter_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("wg") else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn stray_sing_box_pids(ignore_pids: &[u32]) -> Vec<u32> {
+    marko_windows_selector_pipe::system::list_runtime_processes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p.exe_name.eq_ignore_ascii_case("sing-box.exe") && !ignore_pids.contains(&p.pid)
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
+fn orphaned_down_wg_adapters(t: &Value) -> Vec<String> {
+    if !stray_sing_box_pids(&[]).is_empty() {
+        return Vec::new();
+    }
+    t["adapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let name = a["name"].as_str()?;
+            let up = a["up"].as_bool().unwrap_or(false);
+            (!up && is_wg_adapter_name(name)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+fn remove_wintun_adapter(name: &str) -> Result<(), String> {
+    crate::v1::capture::Capture::remove_adapter(&payload("marko-capture.exe")?, name)
+}
+
 pub(super) fn recover_elevated(manifest: &str) -> Result<(), String> {
     // Elevated one-shot cleanup: read-only on data/runtime-state.json; never writes user files.
     let _payload = verify_payload(manifest)?;
     let t = topology(&payload("marko-capture.exe")?)?;
     let plan = build_recovery_plan(&t)?;
-    if plan.foreign_ignored || !plan.needed {
-        return Ok(());
-    }
-    for item in &plan.items {
-        match item.kind {
-            RecoveryItemKind::TerminateOwnedProcess => {
-                if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image)
-                {
-                    marko_windows_selector_pipe::terminate_verified_process(pid, ct, img)
-                        .map_err(|e| format!("Failed to stop owned PID {pid}: {e}"))?;
-                }
-            }
-            RecoveryItemKind::RemoveOwnedAdapter => {
-                if let Some(adapter) = &item.adapter {
-                    if !super::super::is_owned_capture_adapter_name(adapter) {
-                        return Err("Refusing to remove non-owned adapter name".into());
-                    }
-                    let out = Command::new(payload("marko-capture.exe")?)
-                        .args(["--remove-adapter", adapter])
-                        .creation_flags(0x08000000)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                        .map_err(|e| format!("Failed to run owned adapter cleanup: {e}"))?;
-                    if !out.status.success() {
-                        return Err(format!(
-                            "Owned adapter cleanup failed for {adapter}: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ));
+    if !plan.foreign_ignored && plan.needed {
+        for item in &plan.items {
+            match item.kind {
+                RecoveryItemKind::TerminateOwnedProcess => {
+                    if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image)
+                    {
+                        marko_windows_selector_pipe::terminate_verified_process(pid, ct, img)
+                            .map_err(|e| format!("Failed to stop owned PID {pid}: {e}"))?;
                     }
                 }
+                RecoveryItemKind::RemoveOwnedAdapter => {
+                    if let Some(adapter) = &item.adapter {
+                        if !super::super::is_owned_capture_adapter_name(adapter) {
+                            return Err("Refusing to remove non-owned adapter name".into());
+                        }
+                        remove_wintun_adapter(adapter).map_err(|e| {
+                            format!("Owned adapter cleanup failed for {adapter}: {e}")
+                        })?;
+                    }
+                }
+                _ => (),
             }
-            _ => (),
         }
+    }
+    let t_after = topology(&payload("marko-capture.exe")?)?;
+    for wg_adapter in orphaned_down_wg_adapters(&t_after) {
+        let _ = remove_wintun_adapter(&wg_adapter);
     }
     Ok(())
 }
@@ -248,7 +278,8 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
             "summary": plan.summary,
         }));
     }
-    if !plan.needed {
+    let orphan_wg = orphaned_down_wg_adapters(&t);
+    if !plan.needed && orphan_wg.is_empty() {
         return Ok(json!({
             "cleaned": [],
             "remaining": [],
@@ -258,7 +289,7 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }));
     }
     let mut cleaned = Vec::new();
-    let mut need_uac = plan.requires_elevation;
+    let mut need_uac = plan.requires_elevation || !orphan_wg.is_empty();
     for item in &plan.items {
         if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
             if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
@@ -309,6 +340,9 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
                     cleaned.push(format!("Removed owned capture adapter {adapter}"));
                 }
             }
+        }
+        for wg_adapter in &orphan_wg {
+            cleaned.push(format!("Cleaned orphaned WireGuard adapter {wg_adapter}"));
         }
     }
     // Re-verify before clearing data/runtime-state.json.
@@ -635,6 +669,7 @@ struct Broker {
     receipts: Arc<RunReceipts>,
     forward: Option<Owned>,
     wg: Option<Owned>,
+    wg_adapters: Vec<String>,
     wg_receipt: Arc<Mutex<Option<Vec<u8>>>>,
     live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
@@ -667,6 +702,23 @@ impl Broker {
             let mut live = self.live.lock().map_err(error)?;
             live.wg = None;
             self.receipts.write(&live)?;
+        }
+        let adapters: Vec<String> = self.wg_adapters.drain(..).collect();
+        if !adapters.is_empty()
+            && marko_windows_selector_pipe::system::is_administrator().unwrap_or(false)
+        {
+            for name in adapters {
+                if is_wg_adapter_name(&name) {
+                    if let Err(e) = remove_wintun_adapter(&name) {
+                        diagnostics::event(
+                            "WARN",
+                            "wg",
+                            "adapter.cleanup_failed",
+                            format!("Could not remove Wintun adapter {name} after stop: {e}"),
+                        );
+                    }
+                }
+            }
         }
         res
     }
@@ -725,25 +777,75 @@ impl Broker {
         // WireGuard is isolated from Forward profiles; never block WG startup on
         // Forward policy/dial validation or Forward DoH probes.
         crate::v1::egress::bind_config(&mut config, b.name()).map_err(error)?;
-        let t = topology(&payload("marko-capture.exe")?)?;
+        let mut t = topology(&payload("marko-capture.exe")?)?;
+        let mut endpoint_names = Vec::new();
+        let own_core_pid: Vec<u32> = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|l| l.core.as_ref().map(|c| c.pid))
+            .into_iter()
+            .collect();
         for ep in config["endpoints"]
             .as_array()
             .ok_or("WG endpoints missing")?
         {
+            if let Some(ep_name) = ep["name"].as_str() {
+                endpoint_names.push(ep_name.to_owned());
+            }
             if let Some(existing) = t["adapters"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|a| a["name"] == ep["name"]))
             {
-                let name = existing["name"].as_str().unwrap_or("wg0");
+                let name = existing["name"].as_str().unwrap_or("wg0").to_owned();
                 let idx = existing["index"].as_u64().unwrap_or(0);
-                let state = if existing["up"].as_bool().unwrap_or(false) {
-                    "up"
+                let is_up = existing["up"].as_bool().unwrap_or(false);
+                if is_up {
+                    return Err(format!(
+                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, up); another WireGuard instance is actively holding it. Use Settings -> Debug to inspect/kill stray processes or run Recover."
+                    ));
+                }
+                let stray_sb = stray_sing_box_pids(&own_core_pid);
+                if !stray_sb.is_empty() {
+                    let pids = stray_sb
+                        .iter()
+                        .map(|p| format!("PID {p}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down) and stray sing-box.exe ({pids}) is still running. Use Settings -> Debug to kill it or run Recover."
+                    ));
+                }
+                if is_wg_adapter_name(&name) {
+                    diagnostics::event(
+                        "INFO",
+                        "wg",
+                        "adapter.orphan_cleanup",
+                        format!("Removing orphaned down WireGuard adapter '{name}' (ifIndex={idx}) before startup"),
+                    );
+                    if let Err(e) = remove_wintun_adapter(&name) {
+                        diagnostics::event(
+                            "WARN",
+                            "wg",
+                            "adapter.cleanup_failed",
+                            format!("Orphaned WireGuard adapter '{name}' cleanup returned: {e}"),
+                        );
+                    }
+                    t = topology(&payload("marko-capture.exe")?)?;
+                    if let Some(still) = t["adapters"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|a| a["name"] == name))
+                    {
+                        let still_idx = still["index"].as_u64().unwrap_or(idx);
+                        return Err(format!(
+                            "WireGuard adapter '{name}' (ifIndex={still_idx}, down) still exists after Wintun cleanup; it may belong to another WireGuard driver/service or require removing the adapter in Device Manager."
+                        ));
+                    }
                 } else {
-                    "down"
-                };
-                return Err(format!(
-                    "WireGuard adapter '{name}' already exists (ifIndex={idx}, {state}); a leaked sing-box.exe or another WireGuard instance may still hold it. Use Settings -> Debug to inspect/kill stray processes or run Recover."
-                ));
+                    return Err(format!(
+                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down); use Settings -> Debug to inspect/kill stray processes or run Recover."
+                    ));
+                }
             }
         }
         let receipt = b.wg_status(&config).map_err(error)?;
@@ -752,6 +854,7 @@ impl Broker {
         let exe = payload("sing-box.exe")?;
         let exe_for_receipt = exe.clone();
         let receipts = self.receipts.clone();
+        self.wg_adapters = endpoint_names;
         self.wg = Some(spawn(move |stop, ready| {
             struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
             impl Drop for Clear {
@@ -1321,6 +1424,7 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         receipts: Arc::new(RunReceipts { files: files.clone(), root_dir: root.to_string_lossy().into_owned(), nonce: nonce.into(), broker: broker_receipt }),
         forward: None,
         wg: None,
+        wg_adapters: Vec::new(),
         wg_receipt: Arc::new(Mutex::new(None)),
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,

@@ -346,9 +346,10 @@ pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
     let allowed: &[&str] = match value["op"].as_str() {
         Some("configure") => &["op", "preferences", "proxy_password"],
         Some("select") => &["op", "group", "member"],
+        Some("set_capture_retries") => &["op", "retries"],
         Some(
             "status" | "topology" | "start" | "stop_forward" | "start_wg" | "stop_wg" | "stop_all"
-            | "nodes" | "proxy_access",
+            | "restart_capture" | "nodes" | "proxy_access",
         ) => &["op"],
         _ => return Err("unknown control operation"),
     };
@@ -386,6 +387,10 @@ mod tests {
             assert!(parse_request(x.as_bytes()).is_err());
         }
         assert!(parse_request(br#"{"op":"stop_forward"}"#).is_ok());
+        assert!(parse_request(br#"{"op":"restart_capture"}"#).is_ok());
+        assert!(parse_request(br#"{"op":"set_capture_retries","retries":3}"#).is_ok());
+        assert!(parse_request(br#"{"op":"restart_capture","extra":1}"#).is_err());
+        assert!(parse_request(br#"{"op":"set_capture_retries","retries":3,"extra":1}"#).is_err());
         let p = Preferences {
             profile: "blacklist-full".into(),
             mode: Mode::Capture,

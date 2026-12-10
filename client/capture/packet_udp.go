@@ -65,6 +65,11 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 		}
 		client := gonet.NewUDPConn(&wait, endpoint)
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					note(1, 0, "udp_flow_panic", netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprint(r), 0)
+				}
+			}()
 			defer func() { <-slots }()
 			defer client.Close()
 			if managedDNS {

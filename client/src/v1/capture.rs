@@ -119,6 +119,31 @@ impl Capture {
     pub(super) fn adapter_name(&self) -> Option<&str> {
         self.adapter_name.as_deref()
     }
+    pub(super) fn remove_adapter(exe: &Path, adapter: &str) -> Result<(), String> {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--remove-adapter", adapter])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run adapter cleanup for {adapter}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if detail.is_empty() {
+                format!("adapter cleanup for {adapter} exited with {}", out.status)
+            } else {
+                format!("adapter cleanup for {adapter}: {detail}")
+            })
+        }
+    }
     pub(super) fn check(&mut self) -> Result<(), CaptureFailure> {
         match self.child.try_wait() {
             Ok(None) => Ok(()),

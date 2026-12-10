@@ -21,6 +21,7 @@ const (
 	ifMaxPhysAddressLength = 32
 	iaosfHardwareInterface = 1 << 0
 	ifOperStatusUp         = 1
+	ifOperStatusNotPresent = 6
 )
 
 // Layouts match Windows netioapi.h on amd64 (verified against WireGuard winipcfg types_64.go).
@@ -330,28 +331,40 @@ func collectNativeInventory() (*topologyReport, error) {
 		return nil, fmt.Errorf("GetIfTable2: %w", syscall.Errno(r))
 	}
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(ifTbl)))
-	ifRows := unsafe.Slice(&ifTbl.Table[0], int(ifTbl.NumEntries))
+	var ifRows []mibIfRow2
+	if ifTbl != nil && ifTbl.NumEntries > 0 {
+		ifRows = unsafe.Slice(&ifTbl.Table[0], int(ifTbl.NumEntries))
+	}
 
 	var addrTbl *mibUnicastIPAddressTable
 	if r, _, _ := procGetUnicastIPAddressTable.Call(uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&addrTbl))); r != 0 {
 		return nil, fmt.Errorf("GetUnicastIpAddressTable: %w", syscall.Errno(r))
 	}
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(addrTbl)))
-	addrRows := unsafe.Slice(&addrTbl.Table[0], int(addrTbl.NumEntries))
+	var addrRows []mibUnicastIPAddressRow
+	if addrTbl != nil && addrTbl.NumEntries > 0 {
+		addrRows = unsafe.Slice(&addrTbl.Table[0], int(addrTbl.NumEntries))
+	}
 
 	var routeTbl *mibIPforwardTable2
 	if r, _, _ := procGetIPForwardTable2.Call(uintptr(windows.AF_UNSPEC), uintptr(unsafe.Pointer(&routeTbl))); r != 0 {
 		return nil, fmt.Errorf("GetIpForwardTable2: %w", syscall.Errno(r))
 	}
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(routeTbl)))
-	routeRows := unsafe.Slice(&routeTbl.Table[0], int(routeTbl.NumEntries))
+	var routeRows []mibIPforwardRow2
+	if routeTbl != nil && routeTbl.NumEntries > 0 {
+		routeRows = unsafe.Slice(&routeTbl.Table[0], int(routeTbl.NumEntries))
+	}
 
 	var stackTbl *mibIfStackTable
 	if r, _, _ := procGetIfStackTable.Call(uintptr(unsafe.Pointer(&stackTbl))); r != 0 {
 		return nil, fmt.Errorf("GetIfStackTable: %w", syscall.Errno(r))
 	}
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(stackTbl)))
-	stackRows := unsafe.Slice(&stackTbl.Table[0], int(stackTbl.NumEntries))
+	var stackRows []mibIfStackRow
+	if stackTbl != nil && stackTbl.NumEntries > 0 {
+		stackRows = unsafe.Slice(&stackTbl.Table[0], int(stackTbl.NumEntries))
+	}
 
 	lowerByHigher := map[uint32][]uint32{}
 	for _, s := range stackRows {
@@ -411,8 +424,12 @@ func collectNativeInventory() (*topologyReport, error) {
 		name := windows.UTF16ToString(row.Alias[:])
 		guid := row.InterfaceGUID.String()
 		comp := components[strings.ToLower(guid)]
-		// Skip NDIS filter pseudo-interfaces (same as MSFT_NetAdapter).
+		// Skip NDIS filter pseudo-interfaces and non-present phantom entries
+		// (matching MSFT_NetAdapter / Get-NetAdapter visibility).
 		if (row.InterfaceAndOperStatusFlags & (1 << 1)) != 0 {
+			continue
+		}
+		if row.OperStatus == ifOperStatusNotPresent {
 			continue
 		}
 		if topology.IsStaleAdapter(name) {

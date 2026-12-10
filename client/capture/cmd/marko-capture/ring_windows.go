@@ -224,8 +224,20 @@ func isOwnedAdapterName(name string) bool {
 	return true
 }
 
+func isWireGuardAdapterName(name string) bool {
+	if len(name) < 3 || len(name) > 6 || !strings.HasPrefix(name, "wg") {
+		return false
+	}
+	for i := 2; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func removeOwnedAdapter(name string) error {
-	if !isOwnedAdapterName(name) {
+	if !isOwnedAdapterName(name) && !isWireGuardAdapterName(name) {
 		return fmt.Errorf("refusing to remove non-owned adapter name")
 	}
 	exe, err := os.Executable()

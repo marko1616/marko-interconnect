@@ -62,7 +62,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		link.Close()
 		return nil, err
 	}
-	f := tcp.NewForwarder(st, 0, 32, func(r *tcp.ForwarderRequest) {
+	f := tcp.NewForwarder(st, 0, 1024, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		dest, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
 		if !ok {
@@ -95,6 +95,11 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		r.Complete(false)
 		client := gonet.NewTCPConn(&wait, endpoint)
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					note(1, flow, "tcp_flow_panic", target, started, fmt.Sprint(r), 0)
+				}
+			}()
 			defer client.Close()
 			flowDialer := cd
 			if auth != nil && source.IsValid() {

@@ -9,14 +9,17 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
-	"github.com/sagernet/sing/common/winiphlpapi"
 	"golang.org/x/sys/windows"
 )
 
 const (
 	pidCacheTTL     = 2 * time.Second
 	pidCacheMaxSize = 256
+
+	tcpTableOwnerPidConnections = 4
+	udpTableOwnerPid            = 1
 )
 
 type pidCacheEntry struct {
@@ -25,6 +28,10 @@ type pidCacheEntry struct {
 }
 
 var (
+	modIphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTcpTable = modIphlpapi.NewProc("GetExtendedTcpTable")
+	procGetExtendedUdpTable = modIphlpapi.NewProc("GetExtendedUdpTable")
+
 	processTableOnce  sync.Once
 	processTableReady bool
 
@@ -34,7 +41,11 @@ var (
 
 func ensureProcessTable() bool {
 	processTableOnce.Do(func() {
-		if err := winiphlpapi.LoadExtendedTable(); err != nil {
+		if err := procGetExtendedTcpTable.Find(); err != nil {
+			fmt.Fprintf(os.Stderr, "tun_event utc=%s flow=0 event=process_table_unavailable err=%v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
+			return
+		}
+		if err := procGetExtendedUdpTable.Find(); err != nil {
 			fmt.Fprintf(os.Stderr, "tun_event utc=%s flow=0 event=process_table_unavailable err=%v\n", time.Now().UTC().Format(time.RFC3339Nano), err)
 			return
 		}
@@ -43,12 +54,88 @@ func ensureProcessTable() bool {
 	return processTableReady
 }
 
-func lookupProcessName(network string, source netip.AddrPort) string {
+func fetchExtendedTable(proc *windows.LazyProc, family uint32, tableClass uint32) ([]byte, bool) {
+	var size uint32
+	r, _, _ := proc.Call(
+		0,
+		uintptr(unsafe.Pointer(&size)),
+		0,
+		uintptr(family),
+		uintptr(tableClass),
+		0,
+	)
+	if syscall.Errno(r) != windows.ERROR_INSUFFICIENT_BUFFER || size < 4 {
+		return nil, false
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		if size < 4 || size > 64*1024*1024 {
+			return nil, false
+		}
+		buf := make([]byte, size)
+		r, _, _ = proc.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+			0,
+			uintptr(family),
+			uintptr(tableClass),
+			0,
+		)
+		if r == 0 {
+			return buf, true
+		}
+		if syscall.Errno(r) != windows.ERROR_INSUFFICIENT_BUFFER {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func findPidInTable(network string, source netip.AddrPort) (uint32, bool) {
+	isV4 := source.Addr().Is4()
+	switch network {
+	case "tcp":
+		if isV4 {
+			buf, ok := fetchExtendedTable(procGetExtendedTcpTable, windows.AF_INET, tcpTableOwnerPidConnections)
+			if !ok {
+				return 0, false
+			}
+			return matchTcp4Pid(buf, source)
+		}
+		buf, ok := fetchExtendedTable(procGetExtendedTcpTable, windows.AF_INET6, tcpTableOwnerPidConnections)
+		if !ok {
+			return 0, false
+		}
+		return matchTcp6Pid(buf, source)
+	case "udp":
+		if isV4 {
+			buf, ok := fetchExtendedTable(procGetExtendedUdpTable, windows.AF_INET, udpTableOwnerPid)
+			if !ok {
+				return 0, false
+			}
+			return matchUdp4Pid(buf, source)
+		}
+		buf, ok := fetchExtendedTable(procGetExtendedUdpTable, windows.AF_INET6, udpTableOwnerPid)
+		if !ok {
+			return 0, false
+		}
+		return matchUdp6Pid(buf, source)
+	default:
+		return 0, false
+	}
+}
+
+func lookupProcessName(network string, source netip.AddrPort) (name string) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "tun_event utc=%s flow=0 event=process_lookup_panic err=%v\n", time.Now().UTC().Format(time.RFC3339Nano), r)
+			name = ""
+		}
+	}()
 	if !source.IsValid() || !ensureProcessTable() {
 		return ""
 	}
-	pid, err := winiphlpapi.FindPid(network, source)
-	if err != nil {
+	pid, ok := findPidInTable(network, source)
+	if !ok {
 		return ""
 	}
 	return resolvePidName(pid)

@@ -110,6 +110,7 @@ fn read_stderr(input: impl Read, keys: &[String], stage: &'static str, archive: 
     let mut saved = Lines::default();
     let mut reader = BufReader::new(input);
     let mut dropping = false;
+    let mut capture_stderr_events = 0usize;
     loop {
         let mut b = Vec::new();
         match reader.by_ref().take(8193).read_until(b'\n', &mut b) {
@@ -135,6 +136,18 @@ fn read_stderr(input: impl Read, keys: &[String], stage: &'static str, archive: 
         } else {
             let target = if stage == "capture" { capture_buffer() } else { buffer() };
             if let Ok(mut log) = target.lock() { log.append(&s, 8192, 8192, true); }
+            if stage == "capture" && capture_stderr_events < 16 {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    capture_stderr_events += 1;
+                    event(
+                        "ERROR",
+                        "capture",
+                        "stderr",
+                        trimmed.chars().take(256).collect(),
+                    );
+                }
+            }
         }
     }
     saved

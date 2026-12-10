@@ -1174,8 +1174,27 @@ pub(super) fn supervise_bound_with_options(
                 }
                 Err(e) => {
                     let Some(control) = &capture_control else { return Err("capture helper exited"); };
+                    let stale_adapter = capture
+                        .as_ref()
+                        .and_then(|c| c.adapter_name().map(str::to_owned));
                     capture_failed(control, e.to_string());
                     capture.take(); // reap old helper before clearing its receipt
+                    if let (Some(helper), Some(adapter)) = (capture_exe, stale_adapter) {
+                        match super::capture::Capture::remove_adapter(helper, &adapter) {
+                            Ok(()) => super::diagnostics::event(
+                                "INFO",
+                                "capture",
+                                "adapter.cleaned",
+                                format!("Removed stale capture adapter {adapter} before retry"),
+                            ),
+                            Err(cleanup_err) => super::diagnostics::event(
+                                "WARN",
+                                "capture",
+                                "adapter.cleanup_failed",
+                                cleanup_err,
+                            ),
+                        }
+                    }
                     publish_capture(&on_runtime, core.0.id(), None);
                     retry_at = Instant::now() + Duration::from_secs(2);
                 }
