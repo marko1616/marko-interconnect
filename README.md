@@ -57,3 +57,4 @@ Verify readiness by checking `/healthz` for `"ready": true`. Never commit `priva
 - [Server Configuration (v2)](docs/server-v2.md) — subscriptions, rename rules, country & custom selectors, routing policies, DNS, and WireGuard networks.
 - [Profile API Reference (`/v1/profiles`)](docs/v1-profiles.md) — Windows v1 policy/dial/WireGuard endpoints and Android SFA URLs.
 - [Architecture & Engineering Contracts](docs/architecture.md) — module boundaries, Rust type contracts, and test commands.
+- [Known Undefined Behavior (UB)](docs/undefined-behavior.md) — archived out-of-scope edge cases and routing workarounds.
