@@ -21,6 +21,8 @@ ureq = { version = "=2.9.7", default-features = false, features = ["tls"] }
 url = "=2.4.1"
 
 rustls = "=0.22.4"
+# Same version rustls already links; used for QUIC Initial key derivation.
+ring = "=0.17.14"
 webpki-roots = "=0.26.11"
 
 file-rotate = "=0.8.0"
