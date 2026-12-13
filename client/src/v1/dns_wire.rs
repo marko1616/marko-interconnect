@@ -132,7 +132,77 @@ pub(super) fn query(domain: &str, kind: u16) -> io::Result<Vec<u8>> {
     Question::request(&b)?;
     Ok(b)
 }
-pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> {
+/// One resource record located inside a reply buffer.
+struct Record<'a> {
+    owner: String,
+    kind: u16,
+    class: u16,
+    ttl: u32,
+    ttl_at: usize,
+    data: &'a [u8],
+    data_at: usize,
+    section: Section,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Answer,
+    Authority,
+    Additional,
+}
+const KIND_CNAME: u16 = 5;
+const KIND_SOA: u16 = 6;
+const KIND_OPT: u16 = 41;
+/// Walks every record after the question; the records must exactly fill the reply.
+fn records(reply: &[u8], mut pos: usize) -> io::Result<Vec<Record<'_>>> {
+    let counts = [word(reply, 6)?, word(reply, 8)?, word(reply, 10)?];
+    let sections = [Section::Answer, Section::Authority, Section::Additional];
+    let mut out = Vec::new();
+    for (section, count) in sections.into_iter().zip(counts) {
+        for _ in 0..count {
+            let owner = name(reply, &mut pos)?;
+            let kind = word(reply, pos)?;
+            let class = word(reply, pos + 2)?;
+            let ttl_at = pos + 4;
+            let ttl = u32::from_be_bytes(
+                reply
+                    .get(ttl_at..ttl_at + 4)
+                    .ok_or_else(invalid)?
+                    .try_into()
+                    .unwrap(),
+            );
+            let length = word(reply, pos + 8)? as usize;
+            let data_at = pos + 10;
+            let data = reply.get(data_at..data_at + length).ok_or_else(invalid)?;
+            out.push(Record {
+                owner,
+                kind,
+                class,
+                ttl,
+                ttl_at,
+                data,
+                data_at,
+                section,
+            });
+            pos = data_at + length;
+        }
+    }
+    if pos != reply.len() {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+/// How long a validated reply may be reused (RFC 2308 §5 for negative answers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lifetime {
+    Positive(u32),
+    Negative(u32),
+}
+/// A validated reply: addresses on the question's CNAME chain, each with its TTL.
+pub(super) struct Answer {
+    pub addresses: Vec<(IpAddr, u32)>,
+    pub lifetime: Option<Lifetime>,
+}
+pub(super) fn inspect(request: &[u8], reply: &[u8]) -> io::Result<Answer> {
     let q = Question::request(request)?;
     let r = Question::parse(reply)?;
     if request[..2] != reply[..2]
@@ -146,43 +216,19 @@ pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> 
     if code != 0 && code != 3 {
         return Err(invalid());
     }
-    let mut pos = r.end;
-    let mut records = Vec::new();
+    let all = records(reply, r.end)?;
+    let answers: Vec<_> = all
+        .iter()
+        .filter(|rr| rr.section == Section::Answer && rr.class == 1)
+        .collect();
     let mut aliases = std::collections::BTreeMap::new();
-    for index in
-        0..(word(reply, 6)? as usize + word(reply, 8)? as usize + word(reply, 10)? as usize)
-    {
-        let owner = name(reply, &mut pos)?;
-        let kind = word(reply, pos)?;
-        let class = word(reply, pos + 2)?;
-        let length = word(reply, pos + 8)? as usize;
-        pos += 10;
-        let data = reply.get(pos..pos + length).ok_or_else(invalid)?;
-        if index < word(reply, 6)? as usize && class == 1 {
-            match (kind, length) {
-                (1, 4) => records.push((
-                    owner,
-                    IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(data).unwrap())),
-                )),
-                (28, 16) => records.push((
-                    owner,
-                    IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).unwrap())),
-                )),
-                (5, _) => {
-                    let mut at = pos;
-                    let alias = name(reply, &mut at)?;
-                    if at != pos + length {
-                        return Err(invalid());
-                    }
-                    aliases.insert(owner, alias);
-                }
-                _ => (),
-            }
+    for rr in answers.iter().filter(|rr| rr.kind == KIND_CNAME) {
+        let mut at = rr.data_at;
+        let alias = name(reply, &mut at)?;
+        if at != rr.data_at + rr.data.len() {
+            return Err(invalid());
         }
-        pos += length;
-    }
-    if pos != reply.len() {
-        return Err(invalid());
+        aliases.insert(rr.owner.clone(), alias);
     }
     let mut accepted = std::collections::BTreeSet::from([q.name.clone()]);
     let mut current = q.name;
@@ -196,17 +242,58 @@ pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> 
             break;
         }
     }
-    Ok(records
-        .into_iter()
-        .filter(|(name, ip)| {
-            accepted.contains(name)
-                && matches!((q.kind, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_)))
+    let addresses = answers
+        .iter()
+        .filter(|rr| accepted.contains(&rr.owner))
+        .filter_map(|rr| {
+            match (q.kind, rr.kind, rr.data.len()) {
+                (1, 1, 4) => Some(IpAddr::V4(Ipv4Addr::from(
+                    <[u8; 4]>::try_from(rr.data).unwrap(),
+                ))),
+                (28, 28, 16) => Some(IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(rr.data).unwrap(),
+                ))),
+                _ => None,
+            }
+            .map(|ip| (ip, rr.ttl))
         })
-        .map(|(_, ip)| ip)
+        .collect();
+    let lifetime = match answers.iter().map(|rr| rr.ttl).min() {
+        Some(ttl) => Some(Lifetime::Positive(ttl)),
+        None => all
+            .iter()
+            .filter(|rr| rr.section == Section::Authority && rr.kind == KIND_SOA)
+            .map(|rr| rr.ttl)
+            .min()
+            .map(Lifetime::Negative),
+    };
+    Ok(Answer {
+        addresses,
+        lifetime,
+    })
+}
+pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> {
+    Ok(inspect(request, reply)?
+        .addresses
+        .into_iter()
+        .map(|(ip, _)| ip)
         .collect())
 }
+/// Re-issues a stored reply for a new request: its transaction ID, TTLs reduced by `elapsed`.
+pub(super) fn aged(reply: &[u8], request: &[u8], elapsed: u32) -> io::Result<Vec<u8>> {
+    let question = Question::parse(reply)?;
+    let mut out = reply.to_vec();
+    out[..2].copy_from_slice(request.get(..2).ok_or_else(invalid)?);
+    for rr in records(reply, question.end)? {
+        if rr.kind != KIND_OPT {
+            out[rr.ttl_at..rr.ttl_at + 4]
+                .copy_from_slice(&rr.ttl.saturating_sub(elapsed).to_be_bytes());
+        }
+    }
+    Ok(out)
+}
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[test]
     fn wire_rejects_spoofs_cycles_and_truncation() {
@@ -224,5 +311,82 @@ mod tests {
         cycle[12] = 0xc0;
         cycle[13] = 12;
         assert!(Question::request(&cycle).is_err());
+    }
+    /// Hand-built reply: CNAME chain, A records with distinct TTLs, an OPT record.
+    pub(in crate::v1) fn reply_with(
+        q: &[u8],
+        answers: &[(u16, u32, &[u8])],
+        soa_ttl: Option<u32>,
+    ) -> Vec<u8> {
+        let mut b = q.to_vec();
+        b[2] = 0x81;
+        b[3] = 0x80;
+        b[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
+        b[8..10].copy_from_slice(&u16::from(soa_ttl.is_some()).to_be_bytes());
+        b[10..12].copy_from_slice(&1u16.to_be_bytes());
+        for (kind, ttl, data) in answers {
+            b.extend([0xc0, 0x0c]);
+            b.extend(kind.to_be_bytes());
+            b.extend([0, 1]);
+            b.extend(ttl.to_be_bytes());
+            b.extend((data.len() as u16).to_be_bytes());
+            b.extend(*data);
+        }
+        if let Some(ttl) = soa_ttl {
+            b.extend([0xc0, 0x0c, 0, 6, 0, 1]);
+            b.extend(ttl.to_be_bytes());
+            b.extend([0, 22, 0, 0]);
+            b.extend([0u8; 20]);
+        }
+        b.extend([0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 0]); // OPT, DO bit in "TTL"
+        b
+    }
+    #[test]
+    fn inspect_reports_record_ttls_and_lifetimes() {
+        let q = query("example.invalid", 1).unwrap();
+        let a = reply_with(
+            &q,
+            &[(1, 300, &[192, 0, 2, 1]), (1, 60, &[192, 0, 2, 2])],
+            None,
+        );
+        let answer = inspect(&q, &a).unwrap();
+        assert_eq!(
+            answer.addresses,
+            vec![
+                ("192.0.2.1".parse().unwrap(), 300),
+                ("192.0.2.2".parse().unwrap(), 60)
+            ]
+        );
+        assert_eq!(answer.lifetime, Some(Lifetime::Positive(60)));
+        let empty = reply_with(&q, &[], Some(900));
+        assert_eq!(
+            inspect(&q, &empty).unwrap().lifetime,
+            Some(Lifetime::Negative(900))
+        );
+        assert_eq!(
+            inspect(&q, &reply_with(&q, &[], None)).unwrap().lifetime,
+            None
+        );
+    }
+    #[test]
+    fn aged_reply_rewrites_id_and_ttls_but_not_opt() {
+        let q = query("example.invalid", 1).unwrap();
+        let a = reply_with(
+            &q,
+            &[(1, 300, &[192, 0, 2, 1]), (1, 5, &[192, 0, 2, 2])],
+            None,
+        );
+        let mut next = query("example.invalid", 1).unwrap();
+        next[..2].copy_from_slice(&[a[0] ^ 0xff, a[1]]);
+        let reissued = aged(&a, &next, 10).unwrap();
+        let answer = inspect(&next, &reissued).unwrap();
+        assert_eq!(
+            answer.addresses.iter().map(|x| x.1).collect::<Vec<_>>(),
+            vec![290, 0]
+        );
+        assert_eq!(
+            reissued[reissued.len() - 6..reissued.len() - 2],
+            [0, 0, 0x80, 0]
+        );
     }
 }

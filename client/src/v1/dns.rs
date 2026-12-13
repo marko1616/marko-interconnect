@@ -1,107 +1,111 @@
 //! Forward-runtime DNS. Only numeric, authenticated TLS DoH; no OS resolver API.
+//!
+//! Layers: [`fake_ip`] mints and restores FakeIPs, [`doh`] performs one uncached
+//! exchange, [`cache`] reuses validated replies within their TTL (partitioned by
+//! upstream and exit), and [`reverse`] remembers which name each real address was
+//! handed out for, so later IP-only flows can be routed and displayed by name.
+mod cache;
 mod contract;
+mod doh;
+mod fake_ip;
+mod reverse;
+mod ttl_map;
+
 use super::{
     dns_wire::{self, Question},
-    forward::{self, Host, Target},
+    forward::{Host, Target},
     Context, Decision, Dial, Dns, Policy, Route,
 };
-pub(super) use contract::DnsRuntime;
-use contract::Maps;
+use cache::{Answered, Key, ResponseCache};
+pub(in crate::v1) use contract::DnsRuntime;
+use contract::{Upstream, Via};
+pub(super) use fake_ip::contains;
+use fake_ip::{FakeIpTable, Lookup};
+use reverse::ReverseMap;
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    io,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
+    time::Instant,
 };
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
+
+impl Upstream {
+    /// The DoH endpoint and transport a query must use. Reject and private routes cannot resolve.
+    fn select(policy: &Policy, dns: Dns, route: &Route) -> io::Result<Self> {
+        let (server, path) = policy.doh(dns, route).ok_or_else(denied)?;
+        if path.bytes().any(|b| b <= 32 || b >= 127) {
+            return Err(invalid());
+        }
+        let via = match (dns, route) {
+            (_, Route::Reject | Route::PrivateNetwork(_)) => return Err(denied()),
+            (Dns::Bootstrap, _) | (_, Route::Direct) => Via::Direct,
+            (_, Route::Node(id)) => Via::Node(id.clone()),
+        };
+        Ok(Self {
+            server,
+            path: path.to_owned(),
+            via,
+        })
+    }
+}
+
 impl DnsRuntime {
-    #[cfg(test)]
-    pub(super) fn for_test(tls: Arc<rustls::ClientConfig>, port: u16) -> Self {
+    fn with_trust(tls: Arc<rustls::ClientConfig>, port: u16) -> Self {
         Self {
-            maps: Mutex::new(Maps::default()),
+            fake: Mutex::new(FakeIpTable::default()),
+            cache: Mutex::new(ResponseCache::new()),
+            reverse: Mutex::new(ReverseMap::new()),
             tls,
             port,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn for_test(tls: Arc<rustls::ClientConfig>, port: u16) -> Self {
+        Self::with_trust(tls, port)
     }
     pub fn new() -> Self {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        Self {
-            maps: Mutex::new(Maps::default()),
-            tls: Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            ),
-            port: 443,
-        }
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self::with_trust(Arc::new(tls), 443)
     }
+
+    /// FakeIP -> domain. Unmapped addresses inside a FakeIP pool are refused, never dialed.
     pub fn restore(&self, policy: &Policy, mut target: Target) -> io::Result<Target> {
-        if let Host::Ip(ip) = &mut target.host {
-            *ip = ip.to_canonical();
-        }
-        if let Host::Ip(ip) = &target.host {
-            let maps = self.maps.lock().map_err(|_| invalid())?;
-            if let Some(name) = maps.reverse.get(ip) {
-                return Ok(Target {
-                    host: Host::Domain(name.clone()),
-                    port: target.port,
-                });
-            }
-            if maps
-                .pools
-                .iter()
-                .chain(policy.fake_pools().iter())
-                .any(|pool| contains(*pool, *ip))
-            {
+        let Host::Ip(ip) = &mut target.host else {
+            return Ok(target);
+        };
+        *ip = ip.to_canonical();
+        let fake = self.fake.lock().map_err(|_| invalid())?;
+        match fake.lookup(*ip, &policy.fake_pools()) {
+            Lookup::Real => Ok(target),
+            Lookup::Domain(name) => Ok(Target {
+                host: Host::Domain(name.to_owned()),
+                port: target.port,
+            }),
+            Lookup::Stale => {
                 super::diagnostics::forward_event(super::diagnostics::ForwardEvent::MissingFakeIp);
-                return Err(denied());
+                Err(denied())
             }
         }
-        Ok(target)
     }
-    fn fake(&self, policy: &Policy, name: &str, v6: bool) -> io::Result<IpAddr> {
-        let mut maps = self.maps.lock().map_err(|_| invalid())?;
-        let key = (name.to_owned(), v6);
-        if let Some(ip) = maps.forward.get(&key) {
-            return Ok(*ip);
-        }
-        if maps.forward.len() >= 65536 {
-            return Err(denied());
-        }
-        let pool = policy.fake_pools()[usize::from(v6)];
-        if !maps.pools.contains(&pool) {
-            maps.pools.push(pool);
-        }
-        for n in 1..=65536 {
-            let ip = match pool.0 {
-                IpAddr::V4(a) => IpAddr::V4(Ipv4Addr::from(
-                    (u32::from(a) & (!0u32 << (32 - pool.1)))
-                        .checked_add(n)
-                        .ok_or_else(invalid)?,
-                )),
-                IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from(
-                    (u128::from(a) & (!0u128 << (128 - pool.1)))
-                        .checked_add(n as u128)
-                        .ok_or_else(invalid)?,
-                )),
-            };
-            if !contains(pool, ip) {
-                break;
-            }
-            if !maps.reverse.contains_key(&ip) {
-                maps.reverse.insert(ip, name.into());
-                maps.forward.insert(key, ip);
-                return Ok(ip);
-            }
-        }
-        Err(denied())
+
+    /// Name a real address was most recently resolved for on behalf of an application.
+    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
+        self.reverse.lock().ok()?.lookup(ip, Instant::now())
     }
+
+    /// One uncached exchange; used where freshness is the point (uplink probes).
     pub fn exchange(
         &self,
         policy: &Policy,
@@ -112,70 +116,56 @@ impl DnsRuntime {
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
         Question::request(query)?;
-        let (ip, path) = policy.doh(dns, route).ok_or_else(denied)?;
-        if path.bytes().any(|b| b <= 32 || b >= 127) {
-            return Err(invalid());
-        }
-        // Bootstrap is explicitly physical direct, not a proxy fallback. Private/reject cannot dial.
-        let transport = match (dns, route) {
-            (_, Route::Reject | Route::PrivateNetwork(_)) => return Err(denied()),
-            (Dns::Bootstrap, _) | (_, Route::Direct) => Route::Direct,
-            (_, Route::Node(id)) => Route::Node(id.clone()),
-        };
-        let stream = forward::connect(
-            (
-                transport,
-                Target {
-                    host: Host::Ip(ip),
-                    port: self.port,
-                },
-            ),
-            dial,
-            core,
-        )?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-        let conn = rustls::ClientConnection::new(
-            Arc::clone(&self.tls),
-            rustls::pki_types::ServerName::IpAddress(ip.into()),
-        )
-        .map_err(|_| invalid())?;
-        // A peer that drips TLS or HTTP bytes cannot keep a worker alive indefinitely.
-        let watchdog_socket = stream.try_clone()?;
-        let (finish, wait) = std::sync::mpsc::channel::<()>();
-        let watchdog = std::thread::spawn(move || {
-            if matches!(
-                wait.recv_timeout(std::time::Duration::from_secs(10)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = watchdog_socket.shutdown(std::net::Shutdown::Both);
-            }
-        });
-        struct Deadline(
-            Option<std::sync::mpsc::Sender<()>>,
-            Option<std::thread::JoinHandle<()>>,
-        );
-        impl Drop for Deadline {
-            fn drop(&mut self) {
-                drop(self.0.take());
-                if let Some(thread) = self.1.take() {
-                    let _ = thread.join();
-                }
-            }
-        }
-        let _deadline = Deadline(Some(finish), Some(watchdog));
-        let mut tls = rustls::StreamOwned::new(conn, stream);
-        let host = match ip {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        write!(tls,"POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",query.len())?;
-        tls.write_all(query)?;
-        tls.flush()?;
-        let response = http_body(&mut tls)?;
-        dns_wire::validate(query, &response)?;
-        Ok(response)
+        let upstream = Upstream::select(policy, dns, route)?;
+        doh::exchange(&self.tls, self.port, &upstream, dial, core, query)
     }
+
+    fn lookup(
+        &self,
+        policy: &Policy,
+        dial: &Dial,
+        core: SocketAddr,
+        dns: Dns,
+        route: &Route,
+        query: &[u8],
+    ) -> io::Result<Answered> {
+        let question = Question::request(query)?;
+        let upstream = Upstream::select(policy, dns, route)?;
+        let key = Key::new(upstream.clone(), &question);
+        self.cached(key, query, || {
+            doh::exchange(&self.tls, self.port, &upstream, dial, core, query)
+        })
+    }
+
+    /// Serves `request` from cache or `fetch`, storing validated replies by TTL.
+    fn cached(
+        &self,
+        key: Key,
+        request: &[u8],
+        fetch: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<Answered> {
+        let now = Instant::now();
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .map_err(|_| invalid())?
+            .get(&key, request, now)
+        {
+            return Ok(hit);
+        }
+        let reply = fetch()?;
+        let answer = dns_wire::inspect(request, &reply)?;
+        self.cache
+            .lock()
+            .map_err(|_| invalid())?
+            .put(key, &reply, &answer, now);
+        Ok(Answered {
+            reply,
+            addresses: answer.addresses,
+        })
+    }
+
+    /// Resolve a name for dialing or second-pass routing (internal; not remembered).
     pub fn resolve(
         &self,
         policy: &Policy,
@@ -190,13 +180,16 @@ impl DnsRuntime {
         }
         for kind in [1, 28] {
             let query = dns_wire::query(domain, kind)?;
-            let response = self.exchange(policy, dial, core, dns, route, &query)?;
-            if let Some(ip) = dns_wire::validate(&query, &response)?.into_iter().next() {
-                return Ok(ip);
+            let answered = self.lookup(policy, dial, core, dns, route, &query)?;
+            if let Some((ip, _)) = answered.addresses.first() {
+                return Ok(*ip);
             }
         }
         Err(io::ErrorKind::NotFound.into())
     }
+
+    /// Answer an application query: hosts, FakeIP, or (cached) DoH whose real
+    /// addresses are remembered for later IP-only flows.
     pub fn answer(
         &self,
         policy: &Policy,
@@ -221,113 +214,97 @@ impl DnsRuntime {
             return Ok(q.response(request, &[], 5));
         }
         if matches!(q.kind, 1 | 28) && matches!(route, Route::Node(_)) {
-            return Ok(q.response(request, &[self.fake(policy, &q.name, q.kind == 28)?], 0));
+            let pool = policy.fake_pools()[usize::from(q.kind == 28)];
+            let ip =
+                self.fake
+                    .lock()
+                    .map_err(|_| invalid())?
+                    .allocate(pool, &q.name, q.kind == 28)?;
+            return Ok(q.response(request, &[ip], 0));
         }
-        self.exchange(policy, dial, core, dns, &route, request)
+        let answered = self.lookup(policy, dial, core, dns, &route, request)?;
+        self.remember(&q.name, &answered.addresses);
+        Ok(answered.reply)
     }
-}
-pub(super) fn contains(pool: (IpAddr, u32), ip: IpAddr) -> bool {
-    match (pool.0, ip) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros() >= pool.1,
-        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros() >= pool.1,
-        _ => false,
+
+    #[cfg(test)]
+    pub(super) fn seed_reverse(&self, name: &str, ip: IpAddr) {
+        self.remember(name, &[(ip, 300)]);
     }
-}
-fn http_body(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut reader = BufReader::new(stream);
-    let mut header = Vec::new();
-    while header.len() < 8192 && !header.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        reader.read_exact(&mut b)?;
-        header.push(b[0]);
-    }
-    let header = std::str::from_utf8(&header).map_err(|_| invalid())?;
-    if !header.ends_with("\r\n\r\n") {
-        return Err(invalid());
-    }
-    let mut lines = header.split("\r\n");
-    if !lines
-        .next()
-        .is_some_and(|s| s.starts_with("HTTP/1.1 200 ") || s.starts_with("HTTP/1.0 200 "))
-    {
-        return Err(invalid());
-    }
-    let mut length = None;
-    let mut chunked = false;
-    let mut content = false;
-    for line in lines.filter(|l| !l.is_empty()) {
-        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        let value = value.trim();
-        if key.eq_ignore_ascii_case("content-length") {
-            if length.is_some() {
-                return Err(invalid());
-            }
-            length = Some(value.parse::<usize>().map_err(|_| invalid())?);
-        }
-        if key.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked || !value.eq_ignore_ascii_case("chunked") {
-                return Err(invalid());
-            }
-            chunked = true;
-        }
-        if key.eq_ignore_ascii_case("content-type") {
-            content = value.split(';').next() == Some("application/dns-message");
+
+    fn remember(&self, name: &str, addresses: &[(IpAddr, u32)]) {
+        if let Ok(mut reverse) = self.reverse.lock() {
+            reverse.remember(name, addresses, Instant::now());
         }
     }
-    if !content || (chunked && length.is_some()) {
-        return Err(invalid());
-    }
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let mut line = String::new();
-            reader.by_ref().take(128).read_line(&mut line)?;
-            if !line.ends_with("\r\n") {
-                return Err(invalid());
-            }
-            let n = usize::from_str_radix(line.trim(), 16).map_err(|_| invalid())?;
-            if n == 0 {
-                let mut end = [0; 2];
-                reader.read_exact(&mut end)?;
-                if end != *b"\r\n" {
-                    return Err(invalid());
-                }
-                break;
-            }
-            if n > 65535 - body.len() {
-                return Err(invalid());
-            }
-            let old = body.len();
-            body.resize(old + n, 0);
-            reader.read_exact(&mut body[old..])?;
-            let mut end = [0; 2];
-            reader.read_exact(&mut end)?;
-            if end != *b"\r\n" {
-                return Err(invalid());
-            }
-        }
-    } else {
-        let n = length.ok_or_else(invalid)?;
-        if n > 65535 {
-            return Err(invalid());
-        }
-        body.resize(n, 0);
-        reader.read_exact(&mut body)?;
-    }
-    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn http_framing_rejects_redirects_ambiguity_and_overflow() {
-        let cases=["HTTP/1.1 302 Found\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 65536\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n"];
-        for case in cases {
-            assert!(http_body(&mut case.as_bytes()).is_err());
+    use crate::v1::dns_wire::tests::reply_with;
+    use std::cell::Cell;
+
+    fn upstream() -> Upstream {
+        Upstream {
+            server: "192.0.2.53".parse().unwrap(),
+            path: "/dns-query".into(),
+            via: Via::Direct,
         }
-        let good=b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n";
-        assert_eq!(http_body(&mut &good[..]).unwrap(), b"ping");
-        let _ = DnsRuntime::new();
+    }
+
+    #[test]
+    fn repeated_queries_reuse_one_upstream_exchange() {
+        let dns = DnsRuntime::new();
+        let fetches = Cell::new(0);
+        let ask = |name: &str| {
+            let q = dns_wire::query(name, 1).unwrap();
+            let key = Key::new(upstream(), &Question::request(&q).unwrap());
+            let answered = dns
+                .cached(key, &q, || {
+                    fetches.set(fetches.get() + 1);
+                    Ok(reply_with(&q, &[(1, 300, &[198, 51, 100, 7])], None))
+                })
+                .unwrap();
+            (q, answered)
+        };
+        let (_, first) = ask("cdn.example");
+        let (q2, second) = ask("cdn.example");
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(first.addresses, second.addresses);
+        assert_eq!(
+            second.reply[..2],
+            q2[..2],
+            "cached reply carries the new transaction ID"
+        );
+        ask("other.example");
+        assert_eq!(fetches.get(), 2);
+    }
+
+    #[test]
+    fn invalid_or_failed_replies_are_not_cached() {
+        let dns = DnsRuntime::new();
+        let q = dns_wire::query("bad.example", 1).unwrap();
+        let key = || Key::new(upstream(), &Question::request(&q).unwrap());
+        assert!(dns
+            .cached(key(), &q, || Err(io::ErrorKind::TimedOut.into()))
+            .is_err());
+        assert!(dns.cached(key(), &q, || Ok(b"junk".to_vec())).is_err());
+        let fresh = Cell::new(false);
+        dns.cached(key(), &q, || {
+            fresh.set(true);
+            Ok(reply_with(&q, &[(1, 30, &[192, 0, 2, 1])], None))
+        })
+        .unwrap();
+        assert!(fresh.get());
+    }
+
+    #[test]
+    fn remembered_answers_feed_reverse_lookup_only() {
+        let dns = DnsRuntime::new();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        assert_eq!(dns.reverse_lookup(ip), None);
+        dns.remember("video.example", &[(ip, 120)]);
+        assert_eq!(dns.reverse_lookup(ip).as_deref(), Some("video.example"));
     }
 }
