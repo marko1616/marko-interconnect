@@ -1,4 +1,9 @@
-use super::{Context, Decision, Dial, Pair, Policy, Route};
+use super::{
+    flow::{FlowHints, Planner},
+    Dial, Pair, Route,
+};
+#[cfg(test)]
+use super::{flow::PlannedRoute, Context, Decision, Policy};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
@@ -150,129 +155,6 @@ fn plan(policy: &Policy, dest: Target) -> io::Result<(Route, Target)> {
         return Err(io::ErrorKind::PermissionDenied.into());
     };
     Ok((route, dest))
-}
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct PlannedRoute {
-    pub route: Route,
-    pub dial_target: Target,
-    pub display_target: Target,
-}
-
-impl PlannedRoute {
-    #[cfg(test)]
-    pub(super) fn same(route: Route, target: Target) -> Self {
-        Self {
-            route,
-            dial_target: target.clone(),
-            display_target: target,
-        }
-    }
-}
-
-pub(super) fn plan_resolved(
-    policy: &Policy,
-    dial: &Dial,
-    core: SocketAddr,
-    dns: &super::dns::DnsRuntime,
-    dest: Target,
-    process: Option<&super::diagnostics::ProcessName>,
-) -> io::Result<PlannedRoute> {
-    let mut dest = dns.restore(policy, dest)?;
-    let display_target = dest.clone();
-    let process_name = process.map(|p| p.as_str());
-    let process_path = process.and_then(|p| p.path());
-    let (domain, ip) = match &dest.host {
-        Host::Ip(ip) => (None, Some(*ip)),
-        Host::Domain(d) => (
-            Some(d.clone()),
-            policy.hosts(d).and_then(|v| v.first()).copied(),
-        ),
-    };
-    let owned = || dial.wg_check.as_ref().is_some_and(|check| check(policy));
-    let decision = policy.decide(
-        Context {
-            domain: domain.as_deref(),
-            ip,
-            process_name,
-            process_path,
-        },
-        ip.is_some_and(|ip| policy.private_address(ip)) && owned(),
-    );
-    let (route, address) = match decision {
-        Decision::Route {
-            route,
-            dns: mode,
-            address,
-        } => {
-            let address = if address.is_none() && matches!(route, Route::Direct | Route::Node(_)) {
-                Some(dns.resolve(
-                    policy,
-                    dial,
-                    core,
-                    mode,
-                    &route,
-                    domain.as_deref().ok_or_else(invalid)?,
-                )?)
-            } else {
-                address
-            };
-            (route, address)
-        }
-        Decision::Resolve { route, dns: mode } => {
-            let ip = dns.resolve(
-                policy,
-                dial,
-                core,
-                mode,
-                &route,
-                domain.as_deref().ok_or_else(invalid)?,
-            )?;
-            let Decision::Route { route, .. } = policy.decide(
-                Context {
-                    domain: domain.as_deref(),
-                    ip: Some(ip),
-                    process_name,
-                    process_path,
-                },
-                policy.private_address(ip) && owned(),
-            ) else {
-                return Err(invalid());
-            };
-            (route, Some(ip))
-        }
-    };
-    if let Some(ip) = address {
-        if matches!(route, Route::PrivateNetwork(_)) && policy.private_address(ip) && owned() && dial.credentials("owned-wg").is_some() {
-            dest.host = Host::Ip(ip);
-            return Ok(PlannedRoute {
-                route: Route::Node("owned-wg".into()),
-                dial_target: dest,
-                display_target,
-            });
-        }
-        if policy.private_address(ip)
-            || policy
-                .fake_pools()
-                .iter()
-                .any(|(base, bits)| match (*base, ip) {
-                    (IpAddr::V4(a), IpAddr::V4(b)) => {
-                        (u32::from(a) ^ u32::from(b)).leading_zeros() >= *bits
-                    }
-                    (IpAddr::V6(a), IpAddr::V6(b)) => {
-                        (u128::from(a) ^ u128::from(b)).leading_zeros() >= *bits
-                    }
-                    _ => false,
-                })
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        dest.host = Host::Ip(ip);
-    }
-    Ok(PlannedRoute {
-        route,
-        dial_target: dest,
-        display_target,
-    })
 }
 pub(super) fn connect(
     (route, dest): (Route, Target),
@@ -502,17 +384,21 @@ impl IngressAuth {
 
 #[cfg(test)]
 fn http_connect(
-    stream: TcpStream,
+    mut stream: TcpStream,
     auth: Option<&IngressAuth>,
     open: impl FnOnce(Target) -> io::Result<TcpStream>,
 ) -> io::Result<()> {
-    http_connect_cancel(
-        stream,
-        auth,
-        |dest| open(dest).map(|s| (s, "test".into())),
-        || Ok(()),
-        &std::sync::atomic::AtomicBool::new(false),
-    )
+    let dest = http_connect_request(&mut stream, auth)?;
+    match open(dest) {
+        Ok(egress) => {
+            Reply::HttpConnect.succeed(&mut stream)?;
+            relay(stream, egress)
+        }
+        Err(e) => {
+            Reply::HttpConnect.fail(&mut stream)?;
+            Err(e)
+        }
+    }
 }
 struct Permit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Permit {
@@ -523,17 +409,12 @@ impl Permit {
     }
 }
 impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1,std::sync::atomic::Ordering::Relaxed); } }
-fn http_connect_cancel<G>(
-    mut stream: TcpStream,
-    auth: Option<&IngressAuth>,
-    open: impl FnOnce(Target) -> io::Result<(TcpStream, String)>,
-    promote: impl FnOnce() -> io::Result<G>,
-    stop: &std::sync::atomic::AtomicBool,
-) -> io::Result<()> {
+/// Parses an HTTP CONNECT request head and enforces proxy authentication (407 on failure).
+fn http_connect_request(stream: &mut TcpStream, auth: Option<&IngressAuth>) -> io::Result<Target> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut header = Vec::with_capacity(1024);
     while header.len() < 8192 && !header.ends_with(b"\r\n\r\n") {
-        header.push(read_n::<1>(&mut stream)?[0]);
+        header.push(read_n::<1>(stream)?[0]);
     }
     if !header.ends_with(b"\r\n\r\n") {
         return Err(invalid());
@@ -593,21 +474,33 @@ fn http_connect_cancel<G>(
     } else {
         return Err(invalid());
     };
-    let target_obj = Target { host, port };
-    let dest_label = format_target(&target_obj);
-    let (egress, route_label) = match open(target_obj) {
-        Ok(res) => res,
-        Err(err) => {
-            stream.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            )?;
-            return Err(err);
-        }
-    };
-    let _session = promote()?;
-    stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    let traffic = super::diagnostics::TrafficConn::start(dest_label, route_label, "http", None);
-    relay_cancellable(stream, egress, stop, Some(traffic))
+    Ok(Target { host, port })
+}
+
+/// How the ingress protocol reports whether the upstream could be opened.
+#[derive(Clone, Copy)]
+enum Reply {
+    Socks5,
+    HttpConnect,
+}
+
+impl Reply {
+    fn succeed(self, stream: &mut TcpStream) -> io::Result<()> {
+        let bytes: &[u8] = match self {
+            Self::Socks5 => &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            Self::HttpConnect => b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        };
+        stream.write_all(bytes)
+    }
+    fn fail(self, stream: &mut TcpStream) -> io::Result<()> {
+        let bytes: &[u8] = match self {
+            Self::Socks5 => &FAILURE,
+            Self::HttpConnect => {
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            }
+        };
+        stream.write_all(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -652,29 +545,32 @@ pub(super) fn handle_with_dns(
     choose: impl Fn(Target) -> io::Result<(Route, Target)>,
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
+    let planner = super::flow::FnPlanner::new(
+        |dest, _| {
+            let (route, target) = choose(dest)?;
+            Ok(PlannedRoute::same(route, target))
+        },
+        answer,
+    );
     handle_with_dns_cancel(
         stream,
         IngressSource::Mixed,
         dial,
         core,
         auth,
-        |dest, _| {
-            let (route, target) = choose(dest)?;
-            Ok(PlannedRoute::same(route, target))
-        },
-        answer,
+        &planner,
         || Ok(()),
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_with_dns_cancel<G>(
     mut stream: TcpStream,
     source: IngressSource,
     dial: &Dial,
     core: SocketAddr,
     auth: Option<&IngressAuth>,
-    choose: impl Fn(Target, Option<&super::diagnostics::ProcessName>) -> io::Result<PlannedRoute>,
-    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    planner: &impl Planner,
     promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
@@ -685,19 +581,10 @@ pub(super) fn handle_with_dns_cancel<G>(
     if stream.peek(&mut first)? != 1 {
         return Err(invalid());
     }
+    let session = TcpSession { dial, core, planner, stop };
     if first[0] == b'C' {
-        return http_connect_cancel(
-            stream,
-            auth,
-            |dest| {
-                let planned = choose(dest, None)?;
-                let route_label = format_route(&planned.route);
-                let s = connect((planned.route, planned.dial_target), dial, core)?;
-                Ok((s, route_label))
-            },
-            promote,
-            stop,
-        );
+        let dest = http_connect_request(&mut stream, auth)?;
+        return session.serve(stream, Reply::HttpConnect, "http", dest, None, promote);
     }
     let [5, n] = read_n(&mut stream)? else {
         return Err(invalid());
@@ -744,17 +631,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     let dest = target(&mut stream, kind)?;
     if command == 3 {
         let _session = promote()?;
-        return super::udp::associate(
-            stream,
-            dest,
-            source,
-            tun_process,
-            dial,
-            core,
-            choose,
-            answer,
-            stop,
-        );
+        return super::udp::associate(stream, dest, source, tun_process, dial, core, planner, stop);
     }
     if dest.port == 0 {
         return Err(invalid());
@@ -772,45 +649,98 @@ pub(super) fn handle_with_dns_cancel<G>(
             }
             let mut query = vec![0; size];
             stream.read_exact(&mut query)?;
-            let reply = answer(&query).or_else(|_| {
+            let reply = planner.answer(&query).or_else(|_| {
                 super::dns_wire::Question::request(&query).map(|q| q.response(&query, &[], 2))
             })?;
             stream.write_all(&(reply.len() as u16).to_be_bytes())?;
             stream.write_all(&reply)?;
         }
     }
-    use super::diagnostics::{forward_event, ForwardEvent, TrafficConn};
-    let (egress, route_label, dest_label) = match choose(dest, tun_process.as_ref())
-        .inspect_err(|_| forward_event(ForwardEvent::Plan))
-        .and_then(|planned| {
-            let rejected = matches!(planned.route, Route::Reject);
-            let route_label = format_route(&planned.route);
-            let dest_label = format_target(&planned.display_target);
-            connect((planned.route, planned.dial_target), dial, core)
-                .inspect_err(|_| {
-                    forward_event(if rejected {
-                        ForwardEvent::Rejected
-                    } else {
-                        ForwardEvent::Connect
+    session.serve(stream, Reply::Socks5, source.socks5_label(), dest, tun_process, promote)
+}
+
+/// One proxied TCP stream after its ingress handshake.
+struct TcpSession<'a, P> {
+    dial: &'a Dial,
+    core: SocketAddr,
+    planner: &'a P,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<P: Planner> TcpSession<'_, P> {
+    /// Restore, optionally sniff, plan, dial and relay. An IP destination is answered
+    /// optimistically so the client sends its first bytes; those bytes name the host
+    /// for routing and are then replayed upstream unchanged.
+    fn serve<G>(
+        &self,
+        mut stream: TcpStream,
+        reply: Reply,
+        inbound: &'static str,
+        dest: Target,
+        process: Option<super::diagnostics::ProcessName>,
+        promote: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<()> {
+        use super::diagnostics::{forward_event, record_up, ForwardEvent, TrafficConn};
+        let dest = match self.planner.restore(dest) {
+            Ok(dest) => dest,
+            Err(e) => {
+                forward_event(ForwardEvent::Plan);
+                reply.fail(&mut stream)?;
+                return Err(e);
+            }
+        };
+        let sniffing = super::flow::sniffable(&dest);
+        let (prelude, sniffed) = if sniffing {
+            reply.succeed(&mut stream)?;
+            super::flow::read_prelude(&mut stream, super::flow::SNIFF_WAIT)?
+        } else {
+            (Vec::new(), None)
+        };
+        let hints = FlowHints {
+            process: process.as_ref(),
+            sniffed: sniffed.as_ref(),
+        };
+        let opened = self
+            .planner
+            .plan(dest, hints)
+            .inspect_err(|_| forward_event(ForwardEvent::Plan))
+            .and_then(|planned| {
+                let rejected = matches!(planned.route, Route::Reject);
+                let labels = (format_route(&planned.route), planned.label());
+                connect((planned.route, planned.dial_target), self.dial, self.core)
+                    .inspect_err(|_| {
+                        forward_event(if rejected {
+                            ForwardEvent::Rejected
+                        } else {
+                            ForwardEvent::Connect
+                        })
                     })
-                })
-                .map(|s| (s, route_label, dest_label))
-        }) {
-        Ok(res) => res,
-        Err(e) => {
-            stream.write_all(&FAILURE)?;
-            return Err(e);
+                    .map(|egress| (egress, labels))
+            });
+        let (mut egress, (route_label, dest_label)) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                if !sniffing {
+                    reply.fail(&mut stream)?;
+                }
+                return Err(e);
+            }
+        };
+        let _session = promote()?;
+        if !sniffing {
+            reply.succeed(&mut stream)?;
         }
-    };
-    let _session = promote()?;
-    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-    let traffic = TrafficConn::start(
-        dest_label,
-        route_label,
-        source.socks5_label(),
-        tun_process.as_ref(),
-    );
-    relay_cancellable(stream, egress, stop, Some(traffic))
+        let traffic = TrafficConn::start(dest_label, route_label, inbound, process.as_ref());
+        if !prelude.is_empty() {
+            egress.write_all(&prelude)?;
+            let n = prelude.len() as u64;
+            traffic
+                .up_counter()
+                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            record_up(n);
+        }
+        relay_cancellable(stream, egress, self.stop, Some(traffic))
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1347,25 +1277,19 @@ pub(super) fn supervise_bound_with_options(
                                 IngressSource::Mixed => mixed_auth.as_ref().as_ref(),
                                 IngressSource::Tun => tun_auth.as_deref(),
                             };
+                            let router = super::flow::Router {
+                                selection: &state.0,
+                                dial: &state.1,
+                                core: addr,
+                                dns: &dns,
+                            };
                             let result = handle_with_dns_cancel(
                                 stream,
                                 source,
                                 &state.1,
                                 addr,
                                 effective_auth,
-                                |dest, proc_info| {
-                                    plan_resolved(
-                                        &state.0.inspect(Clone::clone)?,
-                                        &state.1,
-                                        addr,
-                                        &dns,
-                                        dest,
-                                        proc_info,
-                                    )
-                                },
-                                |query| {
-                                    dns.answer(&state.0.inspect(Clone::clone)?, &state.1, addr, query)
-                                },
+                                &router,
                                 move || { let relay = Permit::take(&established,512)?; drop(handshake); Ok(relay) },
                                 &stop,
                             );
@@ -1396,6 +1320,7 @@ fn accept_with_capacity(listener: &TcpListener, full: bool) -> io::Result<Option
 }
 #[cfg(test)]
 mod tests {
+    use super::super::flow::plan_resolved;
     use super::*;
     use std::net::TcpListener;
 
@@ -1628,7 +1553,7 @@ mod tests {
         let cfg=dial.config();
         let wg=cfg["outbounds"].as_array().unwrap().iter().find(|v| v["tag"]=="owned-wg").unwrap();
         assert_eq!(wg["bind_interface"],"wg0");
-        let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}, None).map(|r| r.route);
+        let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}, FlowHints::default()).map(|r| r.route);
         assert_eq!(planning("10.77.0.1").unwrap(),Route::Node("owned-wg".into()));
         assert_ne!(planning("192.0.2.1").unwrap(),Route::Node("owned-wg".into()));
         live.store(false,std::sync::atomic::Ordering::Relaxed);
@@ -1955,8 +1880,10 @@ mod tests {
                     &dial,
                     SocketAddr::from(([127, 0, 0, 1], 1)),
                     Some(&auth),
-                    |dest, _| Ok(PlannedRoute::same(Route::Direct, dest)),
-                    |_| Err(io::ErrorKind::PermissionDenied.into()),
+                    &super::super::flow::FnPlanner::new(
+                        |dest, _| Ok(PlannedRoute::same(Route::Direct, dest)),
+                        |_| Err(io::ErrorKind::PermissionDenied.into()),
+                    ),
                     || Ok(()),
                     &stop,
                 );
@@ -2117,7 +2044,7 @@ mod tests {
             "127.0.0.1:1".parse().unwrap(),
             &dns,
             fake_target.clone(),
-            Some(&with_path),
+            FlowHints { process: Some(&with_path), sniffed: None },
         )
         .unwrap();
         assert_eq!(p1.route, Route::Node(id_sg));
@@ -2130,7 +2057,7 @@ mod tests {
             "127.0.0.1:1".parse().unwrap(),
             &dns,
             fake_target.clone(),
-            Some(&name_only),
+            FlowHints { process: Some(&name_only), sniffed: None },
         )
         .unwrap();
         assert_eq!(p2.route, Route::Node(id_us));
@@ -2143,7 +2070,7 @@ mod tests {
             "127.0.0.1:1".parse().unwrap(),
             &dns,
             fake_target.clone(),
-            Some(&other),
+            FlowHints { process: Some(&other), sniffed: None },
         )
         .unwrap();
         assert_eq!(p3.route, Route::Node(id_hk.clone()));
@@ -2155,10 +2082,188 @@ mod tests {
             "127.0.0.1:1".parse().unwrap(),
             &dns,
             fake_target,
-            None,
+            FlowHints::default(),
         )
         .unwrap();
         assert_eq!(p4.route, Route::Node(id_hk));
         assert_eq!(format_target(&p4.display_target), "chatgpt.com:443");
+    }
+
+    /// Planner that records the sniffed name and routes everything direct.
+    fn recording_planner(
+        seen: &std::sync::Mutex<Vec<Option<String>>>,
+    ) -> impl Planner + '_ {
+        super::super::flow::FnPlanner::new(
+            move |dest, hints: FlowHints<'_>| {
+                seen.lock()
+                    .unwrap()
+                    .push(hints.sniffed.map(|s| format!("{}:{}", s.protocol().label(), s.host())));
+                Ok(PlannedRoute::same(Route::Direct, dest))
+            },
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+    }
+
+    fn socks_connect(proxy: SocketAddr, dest: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(proxy).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        assert_eq!(read_n::<2>(&mut client).unwrap(), [5, 0]);
+        let IpAddr::V4(ip) = dest.ip() else { panic!() };
+        let mut request = vec![5, 1, 0, 1];
+        request.extend(ip.octets());
+        request.extend(dest.port().to_be_bytes());
+        client.write_all(&request).unwrap();
+        assert_eq!(read_n::<10>(&mut client).unwrap()[1], 0);
+        client
+    }
+
+    #[test]
+    fn tcp_ip_flow_is_sniffed_and_prelude_replayed_unchanged() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let planner = recording_planner(&seen);
+        let (pair, _) = fixture(None);
+        let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = ingress.local_addr().unwrap();
+        let hello = super::super::sniff::tests::tls_records(
+            &super::super::sniff::tests::client_hello(Some("tls.sniffed.example"), &[]),
+            700,
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut peer, _) = upstream.accept().unwrap();
+                peer.set_read_timeout(Some(WAIT)).unwrap();
+                let mut got = vec![0; hello.len()];
+                peer.read_exact(&mut got).unwrap();
+                assert_eq!(got, hello);
+                peer.write_all(b"pong").unwrap();
+            });
+            scope.spawn(|| {
+                let (stream, _) = ingress.accept().unwrap();
+                handle_with_dns_cancel(
+                    stream,
+                    IngressSource::Mixed,
+                    &dial,
+                    "127.0.0.1:1".parse().unwrap(),
+                    None,
+                    &planner,
+                    || Ok(()),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            });
+            let mut client = socks_connect(proxy, destination);
+            client.write_all(&hello).unwrap();
+            assert_eq!(read_n::<4>(&mut client).unwrap(), *b"pong");
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![Some("tls:tls.sniffed.example".to_owned())]);
+    }
+
+    #[test]
+    fn silent_client_falls_back_to_ip_routing_after_the_sniff_wait() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let planner = recording_planner(&seen);
+        let (pair, _) = fixture(None);
+        let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = ingress.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Server-first protocol: greet without waiting for the client.
+                let (mut peer, _) = upstream.accept().unwrap();
+                peer.write_all(b"SSH-2.0-test\r\n").unwrap();
+            });
+            scope.spawn(|| {
+                let (stream, _) = ingress.accept().unwrap();
+                let _ = handle_with_dns_cancel(
+                    stream,
+                    IngressSource::Tun,
+                    &dial,
+                    "127.0.0.1:1".parse().unwrap(),
+                    None,
+                    &planner,
+                    || Ok(()),
+                    &AtomicBool::new(false),
+                );
+            });
+            let started = Instant::now();
+            let mut client = socks_connect(proxy, destination);
+            assert_eq!(&read_n::<14>(&mut client).unwrap(), b"SSH-2.0-test\r\n");
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn quic_hello_split_across_datagrams_is_held_then_delivered_in_order() {
+        use super::super::sniff::quic_tests::{crypto, protect_v1};
+        let seen = std::sync::Mutex::new(Vec::new());
+        let planner = recording_planner(&seen);
+        let (pair, _) = fixture(None);
+        let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        echo.set_read_timeout(Some(WAIT)).unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = ingress.local_addr().unwrap();
+        let hello = super::super::sniff::tests::client_hello(
+            Some("quic.sniffed.example"),
+            &[(0x0033, &[0u8; 1400][..])],
+        );
+        let (a, b) = hello.split_at(1000);
+        let first = protect_v1(&[7; 8], 0, &crypto(0, a));
+        let second = protect_v1(&[7; 8], 1, &crypto(1000, b));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buf = [0u8; 2048];
+                for expected in [&first, &second] {
+                    let (n, from) = echo.recv_from(&mut buf).unwrap();
+                    assert_eq!(&buf[..n], expected.as_slice());
+                    echo.send_to(&buf[..n], from).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                let (stream, _) = ingress.accept().unwrap();
+                let _ = handle_with_dns_cancel(
+                    stream,
+                    IngressSource::Tun,
+                    &dial,
+                    "127.0.0.1:1".parse().unwrap(),
+                    None,
+                    &planner,
+                    || Ok(()),
+                    &stop,
+                );
+            });
+            let mut control = TcpStream::connect(proxy).unwrap();
+            control.set_read_timeout(Some(WAIT)).unwrap();
+            control.write_all(&[5, 1, 0]).unwrap();
+            assert_eq!(read_n::<2>(&mut control).unwrap(), [5, 0]);
+            control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let rep = read_n::<10>(&mut control).unwrap();
+            let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([rep[8], rep[9]])));
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(WAIT)).unwrap();
+            let to = Target { host: Host::Ip(echo_addr.ip()), port: echo_addr.port() };
+            for datagram in [&first, &second] {
+                udp.send_to(&super::super::udp::packet(&to, datagram).unwrap(), relay).unwrap();
+            }
+            let mut recv = [0u8; 2048];
+            for expected in [&first, &second] {
+                let n = udp.recv(&mut recv).unwrap();
+                assert_eq!(super::super::udp::unpack(&recv[..n]).unwrap().1, expected.as_slice());
+            }
+            stop.store(true, Ordering::Relaxed);
+            drop(control);
+        });
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].as_deref(), Some("quic:quic.sniffed.example"));
+        assert!(seen.iter().all(|s| s == &seen[0]), "{seen:?}");
     }
 }

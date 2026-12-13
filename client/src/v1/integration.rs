@@ -2,6 +2,7 @@
 use super::{
     dns::DnsRuntime,
     dns_wire::{self, Question},
+    flow,
     forward::{self, Host, Target},
     selection::Selection,
     udp, *,
@@ -309,23 +310,21 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     let dns_copy = dns.clone();
     let dial_copy = dial.clone();
     let ingress = Listener::start(move |s| {
-        let _ = forward::handle_with_dns(
+        let router = flow::Router {
+            selection: &state_copy,
+            dial: &dial_copy,
+            core: addr,
+            dns: &dns_copy,
+        };
+        let _ = forward::handle_with_dns_cancel(
             s,
+            forward::IngressSource::Mixed,
             &dial_copy,
             addr,
             None,
-            |t| {
-                forward::plan_resolved(
-                    &state_copy.inspect(Clone::clone)?,
-                    &dial_copy,
-                    addr,
-                    &dns_copy,
-                    t,
-                    None,
-                )
-                .map(|p| (p.route, p.dial_target))
-            },
-            |q| dns_copy.answer(&state_copy.inspect(Clone::clone)?, &dial_copy, addr, q),
+            &router,
+            || Ok(()),
+            &AtomicBool::new(false),
         );
     });
     // FakeIP query is local; hosts bypass fake map and all resolver I/O.
@@ -532,7 +531,7 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     let bad = source.ready_pair("device-1", "blacklist-full").unwrap();
     assert!(forward::start_core(&bad, &exe).is_err());
     tcp_ping(ingress.addr, "fixed.example.invalid", tcp.addr.port());
-    let denied = forward::plan_resolved(
+    let denied = flow::plan_resolved(
         &p,
         &dial,
         addr,
@@ -541,7 +540,7 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
             host: Host::Ip("10.77.0.1".parse().unwrap()),
             port: echo_addr.port(),
         },
-        None,
+        flow::FlowHints::default(),
     )
     .unwrap();
     assert!(matches!(denied.route, Route::Reject));

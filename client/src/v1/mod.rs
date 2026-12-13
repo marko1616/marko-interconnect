@@ -27,6 +27,8 @@ mod dns_wire;
 #[cfg(any(windows, test))]
 mod sniff;
 #[cfg(any(windows, test))]
+mod flow;
+#[cfg(any(windows, test))]
 mod udp;
 
 #[cfg(test)]

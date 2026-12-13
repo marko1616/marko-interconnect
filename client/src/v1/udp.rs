@@ -2,7 +2,9 @@
 mod contract;
 use super::{
     diagnostics::{ProcessName, TrafficConn},
-    forward::{format_route, format_target, outbound_auth, Host, IngressSource, PlannedRoute, Target},
+    flow::{self, FlowHints, Planner},
+    forward::{format_route, outbound_auth, Host, IngressSource, Target},
+    sniff::{Progress, QuicSniffer, Sniffed},
     Dial, Route,
 };
 use contract::{Entry, Flow, Transport};
@@ -207,6 +209,214 @@ pub(super) fn exchange(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// Datagrams held back while the first packets of a new flow are sniffed.
+struct Pending {
+    original: Target,
+    sniffer: QuicSniffer,
+    queued: Vec<Vec<u8>>,
+    deadline: Instant,
+}
+
+const MAX_FLOWS: usize = 32;
+const MAX_PENDING: usize = 8;
+const IDLE_FLOW: Duration = Duration::from_secs(60);
+
+/// One SOCKS UDP association. Flows are keyed by (route, dial target, requested
+/// destination) and never shared across nodes or destinations.
+struct Association<'a, P> {
+    socket: UdpSocket,
+    peer: IpAddr,
+    endpoint: Option<SocketAddr>,
+    flows: Vec<Entry>,
+    pending: Vec<Pending>,
+    source: IngressSource,
+    process: Option<ProcessName>,
+    planner: &'a P,
+    dial: &'a Dial,
+    core: SocketAddr,
+}
+
+enum Admission {
+    Ready(Option<Sniffed>),
+    Held,
+}
+
+impl<P: Planner> Association<'_, P> {
+    fn on_datagram(&mut self, dest: Target, data: &[u8]) -> io::Result<()> {
+        if dest.port == 53 {
+            if let (Ok(response), Some(peer)) = (self.planner.answer(data), self.endpoint) {
+                self.socket.send_to(&packet(&dest, &response)?, peer)?;
+            }
+            return Ok(());
+        }
+        if let Some(i) = self.pending.iter().position(|p| p.original == dest) {
+            let pending = &mut self.pending[i];
+            pending.queued.push(data.to_vec());
+            match pending.sniffer.push(data) {
+                Progress::NeedMore => (),
+                decided => {
+                    let pending = self.pending.swap_remove(i);
+                    self.release(pending, found(decided));
+                }
+            }
+            return Ok(());
+        }
+        // Later datagrams of a known destination reuse the hint its flow was opened with.
+        let known = self.flows.iter().find(|f| f.original == dest).map(|f| f.sniffed.clone());
+        let sniffed = match known {
+            Some(hint) => hint,
+            None => match self.admit(&dest, data) {
+                Admission::Ready(hint) => hint,
+                Admission::Held => return Ok(()),
+            },
+        };
+        self.deliver(dest, sniffed, &[data]);
+        Ok(())
+    }
+
+    /// First datagram towards a destination: decide whether to hold it for QUIC sniffing.
+    fn admit(&mut self, dest: &Target, data: &[u8]) -> Admission {
+        let sniffable = self
+            .planner
+            .restore(dest.clone())
+            .is_ok_and(|restored| flow::sniffable(&restored));
+        if !sniffable || self.pending.len() >= MAX_PENDING {
+            return Admission::Ready(None);
+        }
+        let mut sniffer = QuicSniffer::default();
+        match sniffer.push(data) {
+            Progress::NeedMore => {
+                self.pending.push(Pending {
+                    original: dest.clone(),
+                    sniffer,
+                    queued: vec![data.to_vec()],
+                    deadline: Instant::now() + flow::SNIFF_WAIT,
+                });
+                Admission::Held
+            }
+            decided => Admission::Ready(found(decided)),
+        }
+    }
+
+    fn release(&mut self, pending: Pending, sniffed: Option<Sniffed>) {
+        let queued: Vec<&[u8]> = pending.queued.iter().map(Vec::as_slice).collect();
+        self.deliver(pending.original.clone(), sniffed, &queued);
+    }
+
+    /// Sniffing that runs out of time routes with whatever is known.
+    fn expire_pending(&mut self, now: Instant) {
+        while let Some(i) = self.pending.iter().position(|p| p.deadline <= now) {
+            let pending = self.pending.swap_remove(i);
+            self.release(pending, None);
+        }
+    }
+
+    fn deliver(&mut self, dest: Target, sniffed: Option<Sniffed>, datagrams: &[&[u8]]) {
+        let hints = FlowHints {
+            process: self.process.as_ref(),
+            sniffed: sniffed.as_ref(),
+        };
+        let Ok(planned) = self.planner.plan(dest.clone(), hints) else {
+            return;
+        };
+        let existing = self.flows.iter().position(|f| {
+            f.route == planned.route && f.flow.target == planned.dial_target && f.original == dest
+        });
+        let index = match existing {
+            Some(i) => i,
+            None => {
+                if self.flows.len() >= MAX_FLOWS {
+                    return;
+                }
+                let Ok(flow) = Flow::open(&planned.route, planned.dial_target.clone(), self.dial, self.core)
+                else {
+                    return;
+                };
+                let traffic = TrafficConn::start(
+                    planned.label(),
+                    format_route(&planned.route),
+                    self.source.socks5_udp_label(),
+                    self.process.as_ref(),
+                );
+                self.flows.push(Entry {
+                    route: planned.route,
+                    original: dest,
+                    sniffed,
+                    flow,
+                    used: Instant::now(),
+                    traffic,
+                });
+                self.flows.len() - 1
+            }
+        };
+        let entry = &mut self.flows[index];
+        for data in datagrams {
+            entry.used = Instant::now();
+            if entry.flow.send(data).is_err() {
+                entry.traffic.mark_error();
+                entry.used = Instant::now() - IDLE_FLOW - Duration::from_secs(1);
+                return;
+            }
+            let len = data.len() as u64;
+            entry
+                .traffic
+                .up_counter()
+                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            super::diagnostics::record_up(len);
+        }
+    }
+
+    /// Relays upstream replies back to the client; returns whether anything arrived.
+    fn pump_replies(&mut self) -> bool {
+        let (socket, endpoint) = (&self.socket, self.endpoint);
+        let mut active = false;
+        self.flows.retain_mut(|entry| {
+            if entry.used.elapsed() > IDLE_FLOW {
+                return false;
+            }
+            match entry.flow.recv() {
+                Ok(Some(data)) => {
+                    entry.used = Instant::now();
+                    active = true;
+                    let sent = endpoint.zip(packet(&entry.original, &data).ok()).map(
+                        |(peer, packet)| socket.send_to(&packet, peer).is_ok(),
+                    );
+                    match sent {
+                        Some(true) => {
+                            let len = data.len() as u64;
+                            entry
+                                .traffic
+                                .down_counter()
+                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                            super::diagnostics::record_down(len);
+                            true
+                        }
+                        Some(false) => {
+                            entry.traffic.mark_error();
+                            false
+                        }
+                        None => false,
+                    }
+                }
+                Ok(None) => true,
+                Err(_) => {
+                    entry.traffic.mark_error();
+                    false
+                }
+            }
+        });
+        active
+    }
+}
+
+fn found(progress: Progress) -> Option<Sniffed> {
+    match progress {
+        Progress::Found(sniffed) => Some(sniffed),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn associate(
     mut control: TcpStream,
     requested: Target,
@@ -214,8 +424,7 @@ pub(super) fn associate(
     process: Option<ProcessName>,
     dial: &Dial,
     core: SocketAddr,
-    choose: impl Fn(Target, Option<&ProcessName>) -> io::Result<PlannedRoute>,
-    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    planner: &impl Planner,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     let peer = control.peer_addr()?.ip();
@@ -237,8 +446,18 @@ pub(super) fn associate(
     control.write_all(&reply)?;
     control.set_nonblocking(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(10)))?;
-    let mut flows: Vec<Entry> = Vec::new();
-    let mut endpoint = None;
+    let mut association = Association {
+        socket,
+        peer,
+        endpoint: None,
+        flows: Vec::new(),
+        pending: Vec::new(),
+        source,
+        process,
+        planner,
+        dial,
+        core,
+    };
     let mut last = Instant::now();
     let mut buffer = vec![0; 65535];
     while last.elapsed() < Duration::from_secs(300)
@@ -250,111 +469,28 @@ pub(super) fn associate(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
             Err(e) => return Err(e),
         };
-        match socket.recv_from(&mut buffer) {
+        match association.socket.recv_from(&mut buffer) {
             Ok((n, from)) => {
-                if from.ip() != peer
+                if from.ip() != association.peer
                     || (requested.port != 0 && requested.port != from.port())
-                    || endpoint.is_some_and(|e| e != from)
+                    || association.endpoint.is_some_and(|e| e != from)
                 {
                     continue;
                 }
                 let Ok((dest, data)) = unpack(&buffer[..n]) else {
                     continue;
                 };
-                endpoint = Some(from);
+                association.endpoint = Some(from);
                 last = Instant::now();
-                if dest.port == 53 {
-                    if let Ok(response) = answer(data) {
-                        socket.send_to(&packet(&dest, &response)?, from)?;
-                    }
-                } else if let Ok(planned) = choose(dest.clone(), process.as_ref()) {
-                    let route = planned.route;
-                    let target = planned.dial_target;
-                    let display_label = format_target(&planned.display_target);
-                    let entry = flows.iter_mut().find(|f| {
-                        f.route == route && f.flow.target == target && f.original == dest
-                    });
-                    if let Some(entry) = entry {
-                        entry.used = Instant::now();
-                        if entry.flow.send(data).is_ok() {
-                            let len = data.len() as u64;
-                            entry
-                                .traffic
-                                .up_counter()
-                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                            super::diagnostics::record_up(len);
-                        } else {
-                            entry.traffic.mark_error();
-                            entry.used = Instant::now() - Duration::from_secs(61);
-                        }
-                    } else if flows.len() < 32 {
-                        if let Ok(flow) = Flow::open(&route, target, dial, core) {
-                            if flow.send(data).is_ok() {
-                                let len = data.len() as u64;
-                                let traffic = TrafficConn::start(
-                                    display_label,
-                                    format_route(&route),
-                                    source.socks5_udp_label(),
-                                    process.as_ref(),
-                                );
-                                traffic
-                                    .up_counter()
-                                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                                super::diagnostics::record_up(len);
-                                flows.push(Entry {
-                                    route,
-                                    original: dest,
-                                    flow,
-                                    used: Instant::now(),
-                                    traffic,
-                                });
-                            }
-                        }
-                    }
-                }
+                association.on_datagram(dest, data)?;
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                ()
-            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => (),
             Err(e) => return Err(e),
         }
-        flows.retain_mut(|entry| {
-            if entry.used.elapsed() > Duration::from_secs(60) {
-                return false;
-            }
-            match entry.flow.recv() {
-                Ok(Some(data)) => {
-                    entry.used = Instant::now();
-                    last = Instant::now();
-                    if let (Some(peer), Ok(packet)) = (endpoint, packet(&entry.original, &data)) {
-                        if socket.send_to(&packet, peer).is_ok() {
-                            let len = data.len() as u64;
-                            entry
-                                .traffic
-                                .down_counter()
-                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                            super::diagnostics::record_down(len);
-                            true
-                        } else {
-                            entry.traffic.mark_error();
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                }
-                Ok(None) => true,
-                Err(_) => {
-                    entry.traffic.mark_error();
-                    false
-                }
-            }
-        });
+        association.expire_pending(Instant::now());
+        if association.pump_replies() {
+            last = Instant::now();
+        }
     }
     Ok(())
 }
