@@ -26,7 +26,7 @@ use std::{
 };
 use url::Url;
 
-pub(super) const PERIOD: Duration = Duration::from_secs(60);
+pub(super) const DEFAULT_PERIOD_SECS: u64 = super::desktop::DEFAULT_REFRESH_INTERVAL_SECS;
 
 pub(super) use super::desktop::RefreshRoute;
 
@@ -50,6 +50,7 @@ pub(super) enum Trigger {
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct RefreshStatus {
     pub route: RefreshRoute,
+    pub interval_secs: u64,
     pub outcome: Outcome,
     pub revision: String,
     pub detail: String,
@@ -58,8 +59,13 @@ pub(super) struct RefreshStatus {
     pub in_progress: bool,
 }
 
+struct WakeState {
+    manual: bool,
+    interval_secs: u64,
+}
+
 pub(super) struct RefreshControl {
-    wake: Mutex<bool>,
+    wake: Mutex<WakeState>,
     signal: Condvar,
     status: Mutex<RefreshStatus>,
 }
@@ -71,12 +77,16 @@ fn now_ms() -> u64 {
 }
 
 impl RefreshControl {
-    pub(super) fn new(route: RefreshRoute, revision: Option<String>) -> Arc<Self> {
+    pub(super) fn new(route: RefreshRoute, interval_secs: u64, revision: Option<String>) -> Arc<Self> {
         Arc::new(Self {
-            wake: Mutex::new(false),
+            wake: Mutex::new(WakeState {
+                manual: false,
+                interval_secs,
+            }),
             signal: Condvar::new(),
             status: Mutex::new(RefreshStatus {
                 route,
+                interval_secs,
                 outcome: Outcome::Idle,
                 revision: revision.unwrap_or_default(),
                 detail: String::new(),
@@ -87,14 +97,20 @@ impl RefreshControl {
         })
     }
 
-    /// Re-arms the control for a new runtime (route preference, starting revision).
-    pub(super) fn reset(&self, route: RefreshRoute, revision: Option<String>) {
+    /// Re-arms the control for a new runtime (route preference, interval, starting revision).
+    pub(super) fn reset(&self, route: RefreshRoute, interval_secs: u64, revision: Option<String>) {
         if let Ok(mut s) = self.status.lock() {
             s.route = route;
+            s.interval_secs = interval_secs;
             s.revision = revision.unwrap_or_default();
             s.outcome = Outcome::Idle;
             s.detail.clear();
             s.in_progress = false;
+        }
+        if let Ok(mut w) = self.wake.lock() {
+            w.manual = false;
+            w.interval_secs = interval_secs;
+            self.signal.notify_all();
         }
     }
 
@@ -105,30 +121,75 @@ impl RefreshControl {
         }
     }
 
-    /// Manual Reload: wake the worker now instead of at the next period.
-    pub(super) fn request(&self) {
-        if let Ok(mut wake) = self.wake.lock() {
-            *wake = true;
+    /// Updates the periodic refresh interval (`0` = manual only) and wakes any sleeper
+    /// immediately so shorter intervals or re-enabled timers take effect without restart.
+    pub(super) fn set_interval(&self, interval_secs: u64) {
+        if let Ok(mut s) = self.status.lock() {
+            s.interval_secs = interval_secs;
+        }
+        if let Ok(mut w) = self.wake.lock() {
+            w.interval_secs = interval_secs;
             self.signal.notify_all();
         }
     }
 
-    /// Sleeps until `period` elapses or Reload is requested. `None` once `stop` is set.
-    pub(super) fn wait(&self, period: Duration, stop: &AtomicBool) -> Option<Trigger> {
+    /// Current periodic interval, or `None` when set to manual-only (`0`).
+    pub(super) fn interval(&self) -> Option<Duration> {
+        let secs = self.wake.lock().map(|w| w.interval_secs).unwrap_or(DEFAULT_PERIOD_SECS);
+        (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    /// Manual Reload: wake the worker now instead of at the next period.
+    pub(super) fn request(&self) {
+        if let Ok(mut wake) = self.wake.lock() {
+            wake.manual = true;
+            self.signal.notify_all();
+        }
+    }
+
+    /// Sleeps until the current configured interval elapses or Reload is requested.
+    /// When `interval_secs == 0`, blocks (in short slices for `stop`) until manual Reload
+    /// or until a non-zero interval is configured. `None` once `stop` is set.
+    pub(super) fn wait_next(&self, stop: &AtomicBool) -> Option<Trigger> {
+        let started = Instant::now();
+        let mut wake = self.wake.lock().ok()?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if std::mem::take(&mut wake.manual) {
+                return Some(Trigger::Manual);
+            }
+            let slice = if wake.interval_secs == 0 {
+                Duration::from_millis(500)
+            } else {
+                let period = Duration::from_secs(wake.interval_secs);
+                let elapsed = started.elapsed();
+                if elapsed >= period {
+                    return Some(Trigger::Timer);
+                }
+                period.saturating_sub(elapsed).min(Duration::from_millis(500))
+            };
+            // Short slices so a stop request or interval update is honoured promptly.
+            wake = self.signal.wait_timeout(wake, slice).ok()?.0;
+        }
+    }
+
+    /// Sleeps for at most `period`, returning early on manual Reload or `stop`.
+    pub(super) fn wait_slice(&self, period: Duration, stop: &AtomicBool) -> Option<Trigger> {
         let deadline = Instant::now() + period;
         let mut wake = self.wake.lock().ok()?;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if std::mem::take(&mut *wake) {
+            if std::mem::take(&mut wake.manual) {
                 return Some(Trigger::Manual);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Some(Trigger::Timer);
             }
-            // Short slices so a stop request is honoured promptly.
             wake = self
                 .signal
                 .wait_timeout(wake, left.min(Duration::from_millis(500)))
@@ -427,24 +488,50 @@ mod tests {
 
     #[test]
     fn wait_returns_on_reload_timer_and_stop() {
-        let control = RefreshControl::new(RefreshRoute::Uplink, None);
+        let control = RefreshControl::new(RefreshRoute::Uplink, DEFAULT_PERIOD_SECS, None);
         let stop = AtomicBool::new(false);
         control.request();
-        assert_eq!(control.wait(Duration::from_secs(30), &stop), Some(Trigger::Manual));
-        assert_eq!(control.wait(Duration::from_millis(20), &stop), Some(Trigger::Timer));
+        assert_eq!(control.wait_slice(Duration::from_secs(30), &stop), Some(Trigger::Manual));
+        assert_eq!(control.wait_slice(Duration::from_millis(20), &stop), Some(Trigger::Timer));
         stop.store(true, Ordering::Relaxed);
-        assert_eq!(control.wait(Duration::from_secs(30), &stop), None);
+        assert_eq!(control.wait_slice(Duration::from_secs(30), &stop), None);
+    }
+
+    #[test]
+    fn dynamic_interval_supports_manual_only_and_live_shortening() {
+        let control = RefreshControl::new(RefreshRoute::Uplink, 0, None);
+        assert_eq!(control.interval(), None);
+        let stop = AtomicBool::new(false);
+        // Manual-only (0) still wakes promptly on manual Reload.
+        let c1 = Arc::clone(&control);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| control.wait_next(&stop));
+            std::thread::sleep(Duration::from_millis(30));
+            c1.request();
+            assert_eq!(h.join().unwrap(), Some(Trigger::Manual));
+        });
+        // Live update from manual-only (0) to 1s fires timer without restart.
+        let c2 = Arc::clone(&control);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| control.wait_next(&stop));
+            std::thread::sleep(Duration::from_millis(30));
+            c2.set_interval(1);
+            assert_eq!(c2.interval(), Some(Duration::from_secs(1)));
+            assert_eq!(c2.snapshot().unwrap().interval_secs, 1);
+            assert_eq!(h.join().unwrap(), Some(Trigger::Timer));
+        });
     }
 
     #[test]
     fn pipe_ops_trigger_reload_and_report_status_only() {
-        let control = RefreshControl::new(RefreshRoute::System, Some("abc".into()));
+        let control = RefreshControl::new(RefreshRoute::System, 300, Some("abc".into()));
         assert_eq!(control.dispatch(br#"{"op":"reload"}"#).as_deref(), Some(&b"ok"[..]));
         control.record(Outcome::Applied, Some("def"), "applied");
         let status: serde_json::Value =
             serde_json::from_slice(&control.dispatch(br#"{"op":"refresh_status"}"#).unwrap()).unwrap();
         assert_eq!(status["revision"], "def");
         assert_eq!(status["route"], "system");
+        assert_eq!(status["interval_secs"], 300);
         assert_eq!(status["outcome"], "applied");
         assert!(control.dispatch(br#"{"op":"view"}"#).is_none());
         assert!(control.dispatch(br#"{"op":"reload","x":1}"#).is_none());

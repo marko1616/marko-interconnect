@@ -473,9 +473,41 @@ impl std::fmt::Display for RefreshRouteChoice {
     }
 }
 
+pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
+pub const MIN_REFRESH_INTERVAL_SECS: u64 = 10;
+pub const MAX_REFRESH_INTERVAL_SECS: u64 = 86_400;
+
+pub fn validate_refresh_interval_input(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_REFRESH_INTERVAL_SECS);
+    }
+    let secs = trimmed
+        .parse::<u64>()
+        .map_err(|_| "Refresh interval must be a whole number of seconds (0 for manual only, or 10-86400).".to_owned())?;
+    if secs == 0 || (MIN_REFRESH_INTERVAL_SECS..=MAX_REFRESH_INTERVAL_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err("Refresh interval must be 0 (manual only) or between 10 and 86400 seconds.".into())
+    }
+}
+
+pub fn format_interval_short(secs: u64) -> String {
+    if secs == 0 {
+        "Manual".into()
+    } else if secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshState {
     pub route: String,
+    pub interval_secs: u64,
     pub outcome: String,
     pub revision: String,
     pub detail: String,
@@ -493,6 +525,10 @@ impl RefreshState {
                 .and_then(Value::as_str)
                 .unwrap_or("uplink")
                 .to_owned(),
+            interval_secs: obj
+                .get("interval_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECS),
             outcome: obj
                 .get("outcome")
                 .and_then(Value::as_str)
@@ -535,6 +571,7 @@ impl RefreshState {
         }
         parts.push(self.outcome_label().to_owned());
         parts.push(RefreshRouteChoice::from_key(&self.route).short_label().to_owned());
+        parts.push(format_interval_short(self.interval_secs));
         let ts = if self.last_attempt_ms > 0 {
             self.last_attempt_ms
         } else {
@@ -565,8 +602,14 @@ pub struct DraftSettings {
     pub renderer: String,
     #[serde(default)]
     pub refresh_route: String,
+    #[serde(default = "default_refresh_interval_secs")]
+    pub refresh_interval_secs: u64,
     #[serde(default)]
     pub mixed: DraftMixed,
+}
+
+fn default_refresh_interval_secs() -> u64 {
+    DEFAULT_REFRESH_INTERVAL_SECS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -615,6 +658,7 @@ impl Default for DraftSettings {
             mono_font: "jetbrains".into(),
             renderer: "auto".into(),
             refresh_route: "uplink".into(),
+            refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
             mixed: DraftMixed::default(),
         }
     }
@@ -628,8 +672,19 @@ fn refresh_route_and_state_round_trip() {
     }
     assert_eq!(RefreshRouteChoice::from_key(""), RefreshRouteChoice::Uplink);
     assert_eq!(RefreshRouteChoice::from_key("unknown"), RefreshRouteChoice::Uplink);
+    assert_eq!(validate_refresh_interval_input("").unwrap(), 60);
+    assert_eq!(validate_refresh_interval_input("0").unwrap(), 0);
+    assert_eq!(validate_refresh_interval_input("300").unwrap(), 300);
+    assert!(validate_refresh_interval_input("5").is_err());
+    assert!(validate_refresh_interval_input("999999").is_err());
+    assert!(validate_refresh_interval_input("abc").is_err());
+    assert_eq!(format_interval_short(0), "Manual");
+    assert_eq!(format_interval_short(30), "30s");
+    assert_eq!(format_interval_short(300), "5m");
+    assert_eq!(format_interval_short(3600), "1h");
     let st = RefreshState::parse(&serde_json::json!({
         "route": "system",
+        "interval_secs": 300,
         "outcome": "offline_fallback",
         "revision": "0123456789ab",
         "detail": "publisher unreachable",
@@ -643,6 +698,7 @@ fn refresh_route_and_state_round_trip() {
     assert!(line.contains("rev 0123456789ab"), "{line}");
     assert!(line.contains("Offline cache"), "{line}");
     assert!(line.contains("System / Policy"), "{line}");
+    assert!(line.contains("5m"), "{line}");
     assert!(line.contains("01:01:01 UTC"), "{line}");
     assert!(RefreshState::parse(&serde_json::Value::Null).is_none());
 }

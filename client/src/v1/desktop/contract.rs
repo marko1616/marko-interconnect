@@ -54,6 +54,10 @@ pub struct Preferences {
     /// Path of background config refresh requests (see `v1::refresh`).
     #[serde(default)]
     pub refresh_route: RefreshRoute,
+    /// Background config refresh interval in seconds (`0` = manual only,
+    /// non-zero must be `10..=86400`; default `60`).
+    #[serde(default = "super::default_refresh_interval")]
+    pub refresh_interval_secs: u64,
 }
 
 #[derive(Deserialize)]

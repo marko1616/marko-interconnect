@@ -272,7 +272,7 @@ impl WgSupervisor {
         commands: &mpsc::Receiver<WgCommand>,
         mut tick: impl FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut next_check = Instant::now() + refresh::PERIOD;
+        let mut last_check = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if self.engine.exited() {
                 return Err("WireGuard engine exited".into());
@@ -291,10 +291,16 @@ impl WgSupervisor {
                 }
                 Err(mpsc::TryRecvError::Disconnected) | Err(mpsc::TryRecvError::Empty) => (),
             }
-            if self.control.wait(Duration::from_millis(100), stop).is_some_and(|t| t == refresh::Trigger::Manual)
-                || Instant::now() >= next_check
-            {
-                next_check = Instant::now() + refresh::PERIOD;
+            let manual = self
+                .control
+                .wait_slice(Duration::from_millis(100), stop)
+                .is_some_and(|t| t == refresh::Trigger::Manual);
+            let timer_due = self
+                .control
+                .interval()
+                .is_some_and(|period| last_check.elapsed() >= period);
+            if manual || timer_due {
+                last_check = Instant::now();
                 self.refresh();
             }
         }
@@ -504,7 +510,11 @@ mod tests {
         let source = Source::new("https://publisher.invalid", "tok".into())
             .unwrap()
             .via(transport.clone());
-        let control = RefreshControl::new(RefreshRoute::System, Some(revision(&initial)));
+        let control = RefreshControl::new(
+            RefreshRoute::System,
+            refresh::DEFAULT_PERIOD_SECS,
+            Some(revision(&initial)),
+        );
         let published = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let pub_clone = Arc::clone(&published);
         let mut sup = WgSupervisor {

@@ -1218,7 +1218,11 @@ impl Broker {
         let helper = payload("marko-capture.exe")?;
         let receipts = self.receipts.clone();
         let control = self.wg_refresh.clone();
-        control.reset(i.preferences.refresh_route, Some(crate::v1::wg::revision(&config)));
+        control.reset(
+            i.preferences.refresh_route,
+            i.preferences.refresh_interval_secs,
+            Some(crate::v1::wg::revision(&config)),
+        );
         let link = self.core_link.clone();
         let (commands, inbox) = mpsc::channel();
         self.wg_commands = Some(commands);
@@ -1362,6 +1366,7 @@ impl Broker {
         let profile = i.preferences.profile.clone();
         self.refresh.reset(
             i.preferences.refresh_route,
+            i.preferences.refresh_interval_secs,
             Some(origin.revision().to_owned()),
         );
         if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
@@ -1465,6 +1470,7 @@ impl Broker {
                 "tun_capture": i.preferences.tun_enabled(),
                 "mixed": i.preferences.mixed,
                 "refresh_route": i.preferences.refresh_route,
+                "refresh_interval_secs": i.preferences.refresh_interval_secs,
                 "base": i.base
             }
         }));
@@ -1706,7 +1712,7 @@ impl Broker {
                     .refresh
                     .snapshot()
                     .is_some_and(|s| s.outcome == crate::v1::refresh::Outcome::RestartRequired);
-                let only_refresh_route = !restart_needed
+                let only_refresh_settings = !restart_needed
                     && new_pw_enc.is_none()
                     && old.profile == preferences.profile
                     && old.uplink == preferences.uplink
@@ -1714,12 +1720,18 @@ impl Broker {
                     && old.mode == preferences.mode
                     && old.tun_enabled() == preferences.tun_enabled()
                     && old.mixed == preferences.mixed;
-                if only_refresh_route {
-                    self.installation.as_mut().unwrap().preferences.refresh_route = preferences.refresh_route;
+                if only_refresh_settings {
+                    {
+                        let inst = self.installation.as_mut().unwrap();
+                        inst.preferences.refresh_route = preferences.refresh_route;
+                        inst.preferences.refresh_interval_secs = preferences.refresh_interval_secs;
+                    }
                     self.refresh.set_route(preferences.refresh_route);
+                    self.refresh.set_interval(preferences.refresh_interval_secs);
                     self.wg_refresh.set_route(preferences.refresh_route);
+                    self.wg_refresh.set_interval(preferences.refresh_interval_secs);
                     self.persist()?;
-                    return Ok(json!("Updated background refresh route without restarting Forward or WireGuard"));
+                    return Ok(json!("Updated background refresh settings without restarting Forward or WireGuard"));
                 }
                 let i = self.i()?;
                 let base_source = source(i)?;
@@ -1755,6 +1767,7 @@ impl Broker {
                 let result = (|| {
                     if was_w {
                         self.wg_refresh.set_route(preferences.refresh_route);
+                        self.wg_refresh.set_interval(preferences.refresh_interval_secs);
                         if changed {
                             self.rebind_wg()?;
                             wg_rebound = true;
@@ -1778,6 +1791,7 @@ impl Broker {
                     let restored = (|| {
                         if was_w {
                             self.wg_refresh.set_route(old.refresh_route);
+                            self.wg_refresh.set_interval(old.refresh_interval_secs);
                             if wg_rebound {
                                 if self.rebind_wg().is_err() {
                                     self.stop_wg()?;
@@ -1931,8 +1945,16 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,
         capture_control: Arc::new(crate::v1::capture::CaptureControl::default()),
-        refresh: crate::v1::refresh::RefreshControl::new(Default::default(), None),
-        wg_refresh: crate::v1::refresh::RefreshControl::new(Default::default(), None),
+        refresh: crate::v1::refresh::RefreshControl::new(
+            Default::default(),
+            crate::v1::refresh::DEFAULT_PERIOD_SECS,
+            None,
+        ),
+        wg_refresh: crate::v1::refresh::RefreshControl::new(
+            Default::default(),
+            crate::v1::refresh::DEFAULT_PERIOD_SECS,
+            None,
+        ),
         core_link: crate::v1::refresh::core_link(),
         wg_commands: None,
     };

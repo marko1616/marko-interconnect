@@ -110,6 +110,7 @@ mod tests {
             uplink: "Bridge".into(),
             mixed: super::super::MixedListenerConfig::default(),
             refresh_route: Default::default(),
+            refresh_interval_secs: super::super::DEFAULT_REFRESH_INTERVAL_SECS,
         }
     }
     #[test]

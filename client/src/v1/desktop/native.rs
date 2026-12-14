@@ -235,6 +235,7 @@ pub fn service_run(
                 ready()?;
                 let control = crate::v1::refresh::RefreshControl::new(
                     i.preferences.refresh_route,
+                    i.preferences.refresh_interval_secs,
                     Some(crate::v1::wg::revision(&config)),
                 );
                 let control_pipe = Arc::clone(&control);
@@ -310,7 +311,11 @@ pub fn service_run(
         let helper = b.as_ref().map(|b| b.helper().to_owned());
         let password = crypto(&i.password, false).map_err(|_| "local credential unavailable")?;
         let pipe = marko_windows_selector_pipe::Pipe::new(&i.operator_sid)?;
-        let control = crate::v1::refresh::RefreshControl::new(i.preferences.refresh_route, Some(origin.revision().to_owned()));
+        let control = crate::v1::refresh::RefreshControl::new(
+            i.preferences.refresh_route,
+            i.preferences.refresh_interval_secs,
+            Some(origin.revision().to_owned()),
+        );
         if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
             control.record(crate::v1::refresh::Outcome::OfflineFallback, None, reason.clone());
         }

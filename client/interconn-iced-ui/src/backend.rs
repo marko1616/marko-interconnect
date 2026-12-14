@@ -102,6 +102,11 @@ pub fn load_draft(exe: &Path) -> DraftSettings {
             d.refresh_route = s.to_owned();
         }
     }
+    if let Some(secs) = v["refresh_interval_secs"].as_u64() {
+        if secs == 0 || (10..=86_400).contains(&secs) {
+            d.refresh_interval_secs = secs;
+        }
+    }
     d.tun_capture = v["tun_capture"]
         .as_bool()
         .unwrap_or_else(|| v["mode"].as_str() == Some("capture"));
@@ -155,6 +160,7 @@ pub fn save_draft(exe: &Path, draft: &DraftSettings) -> Result<(), String> {
             "mono_font": draft.mono_font,
             "renderer": draft.renderer,
             "refresh_route": draft.refresh_route,
+            "refresh_interval_secs": draft.refresh_interval_secs,
             "mixed": {
                 "listen_addr": draft.mixed.listen_addr.trim(),
                 "port": draft.mixed.port,

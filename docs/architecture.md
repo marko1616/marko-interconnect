@@ -50,7 +50,7 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
   - **TUN Capture** (`marko-capture.exe`) connects to Forward over a dedicated loopback TCP+UDP bridge with a per-session ephemeral 48-hex secret. If TUN exits, Forward's mixed proxy and WireGuard stay up.
   - **WireGuard** runs a native Go `wireguard-go` engine embedded in `marko-capture.exe --wg` (driven over JSONL stdin/stdout), creating an `InterconnWG` Wintun adapter (`wg0`) with incremental `winipcfg` address/route/MTU updates and `BindSocketToInterface4/6` uplink pinning. Peer, endpoint, AllowedIP, and uplink changes apply in place via UAPI `IpcSet` without tearing down `wg0`, and DDNS peer hosts are re-resolved over an uplink-bound bootstrap DoH dialer (updating endpoints only when DNS moves, preserving roaming). Stopping Forward keeps WireGuard connected.
 - **TUN-safe hot-reload, offline cache, and selectable refresh route (`refresh.rs`, `forward.rs`)**:
-  - Background 60 s refresh and manual `Reload` run even while TUN capture is active:
+  - Background refresh (configurable `refresh_interval_secs`: default `60`, valid `0` for manual-only or `10..=86400`, hot-updated without restart) and manual `Reload` run even while TUN capture is active:
     - Policy/rule/node changes with the same `dial_identity` swap in place in memory without restarting `sing-box` or TUN.
     - `dial_identity` changes stage and probe a candidate `sing-box` core off the traffic path, then swap atomically without restarting `marko-capture.exe`, Wintun, or OS routes.
     - `private_prefixes` changes while TUN is active refuse silent route drift, emit `restart_required`, and keep existing TUN routes until the user restarts/applies Forward.

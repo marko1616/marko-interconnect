@@ -28,6 +28,22 @@ impl Default for MixedListenerConfig {
     }
 }
 
+pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
+pub const MIN_REFRESH_INTERVAL_SECS: u64 = 10;
+pub const MAX_REFRESH_INTERVAL_SECS: u64 = 86_400;
+
+fn default_refresh_interval() -> u64 {
+    DEFAULT_REFRESH_INTERVAL_SECS
+}
+
+pub fn validate_refresh_interval_secs(secs: u64) -> Result<u64, &'static str> {
+    if secs == 0 || (MIN_REFRESH_INTERVAL_SECS..=MAX_REFRESH_INTERVAL_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err("refresh interval must be 0 (manual only) or between 10 and 86400 seconds")
+    }
+}
+
 fn legacy_mixed() -> MixedListenerConfig {
     MixedListenerConfig { port: 0, auth_required: true, ..Default::default() }
 }
@@ -98,6 +114,7 @@ impl Preferences {
     }
     pub fn normalized(mut self, default_user: &str) -> Result<Self, &'static str> {
         let v = VerifiedMixedListener::validate(&self.mixed, default_user)?;
+        self.refresh_interval_secs = validate_refresh_interval_secs(self.refresh_interval_secs)?;
         let tun = self.tun_enabled();
         self.tun_capture = Some(tun);
         self.mode = if tun { Mode::Capture } else { Mode::Proxy };
@@ -521,6 +538,7 @@ mod tests {
             uplink: "tun0".into(),
             mixed: MixedListenerConfig::default(),
             refresh_route: Default::default(),
+            refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
         };
         assert!(VerifiedPreferences::validate(p, &["vEthernet (Bridge)".into()]).is_err());
     }
@@ -663,6 +681,7 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
                 uplink: name.clone(),
                 mixed: MixedListenerConfig::default(),
                 refresh_route: Default::default(),
+                refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
             },
             &candidates
         )
@@ -676,6 +695,7 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
             uplink: "tun0".into(),
             mixed: MixedListenerConfig::default(),
             refresh_route: Default::default(),
+            refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
         },
         &candidates
     )
@@ -953,12 +973,28 @@ fn preferences_refresh_route_defaults_and_reload_request_parses() {
     )
     .unwrap();
     assert_eq!(legacy.refresh_route, RefreshRoute::Uplink);
+    assert_eq!(legacy.refresh_interval_secs, DEFAULT_REFRESH_INTERVAL_SECS);
 
     let sys: Preferences = serde_json::from_str(
-        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_route":"system"}"#,
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_route":"system","refresh_interval_secs":300}"#,
     )
     .unwrap();
     assert_eq!(sys.refresh_route, RefreshRoute::System);
+    assert_eq!(sys.refresh_interval_secs, 300);
+    assert!(sys.normalized("interconn").is_ok());
+
+    let manual: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_interval_secs":0}"#,
+    )
+    .unwrap();
+    assert_eq!(manual.normalized("interconn").unwrap().refresh_interval_secs, 0);
+
+    for bad in [1u64, 9, 86_401, u64::MAX] {
+        assert!(validate_refresh_interval_secs(bad).is_err(), "{bad}");
+    }
+    for ok in [0u64, 10, 60, 300, 86_400] {
+        assert_eq!(validate_refresh_interval_secs(ok).unwrap(), ok);
+    }
 
     let up: Preferences = serde_json::from_str(
         r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_route":"uplink"}"#,

@@ -17,10 +17,11 @@ use iced::widget::{
 use overlay_scrollable::{self as scrollable, scrollable};
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
-    format_bytes, format_duration_ms, format_rate, now_epoch_ms,
-    parse_candidates, validate_mixed_inputs, DebugInspectReport, DraftMixed, DraftSettings,
-    LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState, RendererChoice, SelectorNodes,
-    TrafficFilter, TrafficSnapshot, UplinkCandidate,
+    format_bytes, format_duration_ms, format_interval_short, format_rate, now_epoch_ms,
+    parse_candidates, validate_mixed_inputs, validate_refresh_interval_input, DebugInspectReport,
+    DraftMixed, DraftSettings, LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState,
+    RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
+    DEFAULT_REFRESH_INTERVAL_SECS,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -74,6 +75,8 @@ enum Message {
     UplinkSelected(UplinkCandidate),
     TunToggled(bool),
     RefreshRouteSelected(RefreshRouteChoice),
+    RefreshIntervalChanged(String),
+    RefreshIntervalPreset(u64),
     ReloadConfig,
     ListenIpChanged(String),
     ListenPortChanged(String),
@@ -142,6 +145,14 @@ const PROXY_ROW: f32 = PROXY_CARD_HEIGHT + PROXY_ROW_GAP;
 /// reuses cached rows without invalidating layout or text shaping every pixel.
 const LIST_CHUNK: usize = 16;
 const RETRY_OPTIONS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const REFRESH_INTERVAL_PRESETS: [(u64, &str); 6] = [
+    (0, "Off"),
+    (30, "30s"),
+    (60, "60s"),
+    (300, "5m"),
+    (900, "15m"),
+    (3600, "1h"),
+];
 const TRAFFIC_LIST: &str = "traffic-virtual-list";
 const LOG_LIST: &str = "log-virtual-list";
 const PROXY_LIST: &str = "proxy-virtual-list";
@@ -229,6 +240,7 @@ struct InterconnApp {
     selected_uplink: Option<UplinkCandidate>,
     tun_capture: bool,
     refresh_route: RefreshRouteChoice,
+    refresh_interval: String,
     forward_refresh: Option<RefreshState>,
     wg_refresh: Option<RefreshState>,
     last_refresh_revision: String,
@@ -351,6 +363,7 @@ impl InterconnApp {
             selected_uplink: None,
             tun_capture: draft.tun_capture,
             refresh_route: saved_refresh_route,
+            refresh_interval: draft.refresh_interval_secs.to_string(),
             forward_refresh: None,
             wg_refresh: None,
             last_refresh_revision: String::new(),
@@ -440,6 +453,8 @@ impl InterconnApp {
 
     fn persist_draft(&self) {
         let port = self.listen_port.trim().parse::<u16>().unwrap_or(10808);
+        let refresh_interval_secs = validate_refresh_interval_input(&self.refresh_interval)
+            .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECS);
         let d = DraftSettings {
             base: self.api_input.clone(),
             profile: self.selected_profile.clone(),
@@ -448,6 +463,7 @@ impl InterconnApp {
             mono_font: self.mono_font.key().to_owned(),
             renderer: self.renderer_choice.key().to_owned(),
             refresh_route: self.refresh_route.key().to_owned(),
+            refresh_interval_secs,
             mixed: DraftMixed {
                 listen_addr: self.listen_addr.clone(),
                 port,
@@ -467,6 +483,7 @@ impl InterconnApp {
         if self.selected_profile.trim().is_empty() {
             return Err("Select a routing profile first.".into());
         }
+        let refresh_interval_secs = validate_refresh_interval_input(&self.refresh_interval)?;
         let (addr, port, user) = validate_mixed_inputs(
             &self.listen_addr,
             &self.listen_port,
@@ -481,6 +498,7 @@ impl InterconnApp {
             "tun_capture": self.tun_capture,
             "uplink": uplink.name,
             "refresh_route": self.refresh_route.key(),
+            "refresh_interval_secs": refresh_interval_secs,
             "mixed": {
                 "listen_addr": addr,
                 "port": port,
@@ -876,6 +894,21 @@ impl InterconnApp {
             Message::RefreshRouteSelected(choice) => {
                 if self.refresh_route != choice {
                     self.refresh_route = choice;
+                    self.dirty = self.installed;
+                    self.persist_draft();
+                }
+                Task::none()
+            }
+            Message::RefreshIntervalChanged(v) => {
+                self.refresh_interval = v;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::RefreshIntervalPreset(secs) => {
+                let next = secs.to_string();
+                if self.refresh_interval != next {
+                    self.refresh_interval = next;
                     self.dirty = self.installed;
                     self.persist_draft();
                 }
@@ -1920,6 +1953,9 @@ impl InterconnApp {
             if let Some(rr) = prefs["refresh_route"].as_str() {
                 self.refresh_route = RefreshRouteChoice::from_key(rr);
             }
+            if let Some(secs) = prefs["refresh_interval_secs"].as_u64() {
+                self.refresh_interval = secs.to_string();
+            }
         }
 
         if let Some(pp) = v["path_probe"].as_str() {
@@ -2845,10 +2881,19 @@ impl InterconnApp {
                                 };
                                 (format!("Config: {}", r.summary()), c)
                             }
-                            None => (
-                                format!("Refresh route: {}", self.refresh_route.short_label()),
-                                p.text_muted,
-                            ),
+                            None => {
+                                let interval_label = validate_refresh_interval_input(&self.refresh_interval)
+                                    .map(format_interval_short)
+                                    .unwrap_or_else(|_| "Invalid interval".into());
+                                (
+                                    format!(
+                                        "Refresh: {} · {}",
+                                        self.refresh_route.short_label(),
+                                        interval_label
+                                    ),
+                                    p.text_muted,
+                                )
+                            }
                         };
                         text(line).size(11).color(color)
                     },
@@ -3717,27 +3762,59 @@ impl InterconnApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                column![
-                    text("Background Config Refresh Route")
-                        .size(12)
-                        .color(p.text_secondary),
-                    pick_list(
-                        RefreshRouteChoice::ALL.to_vec(),
-                        Some(self.refresh_route),
-                        Message::RefreshRouteSelected,
-                    )
-                    .text_shaping(iced::widget::text::Shaping::Advanced)
-                    .width(Length::Fill)
-                    .padding(8)
-                    .style(theme::pick_style(p)),
-                    text(match self.refresh_route {
-                        RefreshRouteChoice::Uplink => "Pinned to the selected physical uplink via Forward's bound direct outbound (bypasses TUN & FakeIP). Recommended when the publisher is directly reachable.",
-                        RefreshRouteChoice::System => "Uses Windows system routing; while TUN capture is active, publisher HTTPS follows your active proxy policy (use when the publisher itself requires proxy routing).",
-                    })
-                    .size(11)
-                    .color(p.text_muted),
+                row![
+                    column![
+                        text("Background Config Refresh Route")
+                            .size(12)
+                            .color(p.text_secondary),
+                        pick_list(
+                            RefreshRouteChoice::ALL.to_vec(),
+                            Some(self.refresh_route),
+                            Message::RefreshRouteSelected,
+                        )
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
+                        .width(Length::Fill)
+                        .padding(8)
+                        .style(theme::pick_style(p)),
+                        text(match self.refresh_route {
+                            RefreshRouteChoice::Uplink => "Pinned to the selected physical uplink via Forward's bound direct outbound (bypasses TUN & FakeIP).",
+                            RefreshRouteChoice::System => "Uses Windows system routing; while TUN is active, publisher HTTPS follows your active proxy policy.",
+                        })
+                        .size(11)
+                        .color(p.text_muted),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(3)),
+                    column![
+                        text("Auto-Refresh Interval (sec, 0 = manual)")
+                            .size(12)
+                            .color(p.text_secondary),
+                        text_input("60", &self.refresh_interval)
+                            .on_input(Message::RefreshIntervalChanged)
+                            .padding(8)
+                            .style(theme::input_style(p)),
+                        {
+                            let parsed = validate_refresh_interval_input(&self.refresh_interval).ok();
+                            let mut presets = Row::new().spacing(5);
+                            for (secs, label) in REFRESH_INTERVAL_PRESETS {
+                                presets = presets.push(
+                                    button(text(label).size(11))
+                                        .padding(Padding::from([3, 7]))
+                                        .style(theme::filter_pill_btn(p, parsed == Some(secs)))
+                                        .on_press(Message::RefreshIntervalPreset(secs)),
+                                );
+                            }
+                            presets
+                        },
+                        text("0 disables periodic refresh (manual Reload still works); non-zero range: 10-86400s. Applies without restarting.")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(5)
+                    .width(Length::FillPortion(2)),
                 ]
-                .spacing(5),
+                .spacing(12)
+                .align_y(Alignment::Start),
             ]
             .spacing(12),
         )

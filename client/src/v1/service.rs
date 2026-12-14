@@ -145,7 +145,11 @@ fn service_main(wg: bool) {
                 let device = third.to_str().ok_or("invalid expected device")?.to_owned();
                 let profile = profile.to_owned();
                 let pair = source.ready_pair(&device, &profile)?;
-                let control = super::refresh::RefreshControl::new(Default::default(), None);
+                let control = super::refresh::RefreshControl::new(
+                    Default::default(),
+                    super::refresh::DEFAULT_PERIOD_SECS,
+                    None,
+                );
                 (pair, Some(forward::Refresh::new(source, device, profile, control)))
             } else {
                 (

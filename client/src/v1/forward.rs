@@ -1368,8 +1368,8 @@ struct RefreshWorker {
 #[cfg(any(windows, test))]
 impl RefreshWorker {
     fn run(self, stop: &AtomicBool, publish: &std::sync::mpsc::SyncSender<Candidate>) {
-        use super::refresh::{Outcome, PERIOD};
-        while let Some(trigger) = self.control.wait(PERIOD, stop) {
+        use super::refresh::Outcome;
+        while let Some(trigger) = self.control.wait_next(stop) {
             self.control.begin();
             match self.candidate() {
                 Ok(None) => self.control.record(
@@ -2534,7 +2534,11 @@ mod tests {
         let source = super::super::Source::new("https://publisher.invalid", "tok".into())
             .unwrap()
             .via(transport.clone());
-        let control = RefreshControl::new(RefreshRoute::System, Some(docs1.revision()));
+        let control = RefreshControl::new(
+            RefreshRoute::System,
+            super::super::refresh::DEFAULT_PERIOD_SECS,
+            Some(docs1.revision()),
+        );
         let worker = RefreshWorker {
             source,
             device: "test".into(),
