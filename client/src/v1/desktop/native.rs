@@ -196,7 +196,6 @@ pub fn service_run(
 ) -> Result<(), &'static str> {
     let i = load().map_err(|_| "protected installation could not be read")?;
     let source = source(&i).map_err(|_| "device credential unavailable")?;
-    let exe = bin("sing-box.exe").map_err(|_| "protected core unavailable")?;
     if wg {
         if source.catalog()?.device_id != i.device {
             return Err("API device mismatch");
@@ -204,24 +203,92 @@ pub fn service_run(
         match source.wireguard()? {
             WireGuard::NotConfigured => Ok(()),
             WireGuard::Configured(c) => {
-                let b = binding(&i)?;
-                crate::v1::egress::check_wg_families(c.config(), b.name(), b.families()).map_err(
+                let b = Arc::new(binding(&i)?);
+                let config = c.config().clone();
+                crate::v1::egress::check_wg_families(&config, b.name(), b.families()).map_err(
                     |msg| {
                         crate::v1::diagnostics::path_note(&msg);
                         "Uplink address families are incompatible with WireGuard configuration; WG was not started"
                     },
                 )?;
-                let pair = source
-                    .ready_pair(&i.device, &i.preferences.profile)?
-                    .with_egress_families(b.name(), b.families())?;
-                crate::v1::path_probe::before_change(&pair, &exe)
-                    .map_err(|_| "Selected uplink path probe failed; WG was not started (see probe details)")?;
-                let mut c = c.config().clone();
-                crate::v1::egress::bind_config(&mut c, b.name())?;
-                crate::v1::service::wg_process(&exe, &c, Some(b), stop, ready)
+                b.check_local()?;
+                let helper = bin("marko-capture.exe").map_err(|_| "protected helper unavailable")?;
+                let receipt = Arc::new(std::sync::Mutex::new(b.wg_status(&config)?));
+                let (engine, spec, result) = crate::v1::wg::launch(&helper, &config, b.wg_uplink())
+                    .map_err(|msg| {
+                        crate::v1::diagnostics::path_note(&msg);
+                        "WireGuard engine failed to start"
+                    })?;
+                crate::v1::diagnostics::event(
+                    "INFO",
+                    "wg",
+                    "engine.ready",
+                    format!(
+                        "wg0 up on ifIndex {} (luid={}, changed={}, pending peers: {})",
+                        result.if_index,
+                        result.luid,
+                        result.changed,
+                        result.pending_peers.len()
+                    ),
+                );
+                let mut status_pipe = marko_windows_selector_pipe::Pipe::wg_status()?;
+                ready()?;
+                let control = crate::v1::refresh::RefreshControl::new(
+                    i.preferences.refresh_route,
+                    Some(crate::v1::wg::revision(&config)),
+                );
+                let control_pipe = Arc::clone(&control);
+                let (_tx, inbox) = std::sync::mpsc::channel();
+                let fam_b = Arc::clone(&b);
+                let rec_b = Arc::clone(&b);
+                let pub_receipt = Arc::clone(&receipt);
+                let monitor: Box<dyn std::any::Any + Send> = Box::new(Arc::clone(&b).observe_uplink("WG"));
+                crate::v1::wg::WgSupervisor {
+                    engine,
+                    spec,
+                    config,
+                    uplink: b.wg_uplink(),
+                    source,
+                    control,
+                    link: crate::v1::refresh::core_link(),
+                    families: Box::new(move |cfg| {
+                        crate::v1::egress::check_wg_families(cfg, fam_b.name(), fam_b.families())
+                    }),
+                    receipt: Box::new(move |cfg| rec_b.wg_status(cfg).map_err(error)),
+                    publish_receipt: Box::new(move |bytes| {
+                        if let Ok(mut guard) = pub_receipt.lock() {
+                            *guard = bytes;
+                        }
+                    }),
+                    monitor: Some(monitor),
+                }
+                .run(&stop, &inbox, || {
+                    status_pipe
+                        .poll(|r| {
+                            if r == b"status" {
+                                receipt.lock().map(|g| g.clone()).unwrap_or_default()
+                            } else if r == b"reload" {
+                                control_pipe.request();
+                                b"ok".to_vec()
+                            } else if r == b"refresh_status" {
+                                control_pipe
+                                    .snapshot()
+                                    .and_then(|s| serde_json::to_vec(&s).ok())
+                                    .unwrap_or_else(|| b"null".to_vec())
+                            } else {
+                                b"rejected".to_vec()
+                            }
+                        })
+                        .map_err(error)
+                })
+                .map_err(|msg| {
+                    crate::v1::diagnostics::path_note(&msg);
+                    "WireGuard supervisor exited"
+                })
             }
         }
     } else {
+        let exe = bin("sing-box.exe").map_err(|_| "protected core unavailable")?;
         let observed = binding(&i)?;
         let store: Arc<dyn crate::v1::refresh::ProfileStore> = Arc::new(
             crate::v1::refresh::SealedFileStore::new(
@@ -285,6 +352,7 @@ fn request(req: Request) -> Result<Value, String> {
     match req {
         Request::Status => {
             let fwd_state = status(FORWARD)?;
+            let wg_state = status(WG)?;
             let refresh: Option<Value> = if fwd_state == ServiceState::Running {
                 selector(br#"{"op":"refresh_status"}"#)
                     .ok()
@@ -292,26 +360,49 @@ fn request(req: Request) -> Result<Value, String> {
             } else {
                 None
             };
+            let wg_refresh: Option<Value> = if wg_state == ServiceState::Running {
+                marko_windows_selector_pipe::exchange_wg(b"refresh_status", || service_pid(WG))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+            } else {
+                None
+            };
             Ok(json!({
                 "forward": format!("{fwd_state:?}"),
-                "wg": format!("{:?}", status(WG)?),
+                "wg": format!("{wg_state:?}"),
                 "wg_configured": i.wg,
                 "preferences": i.preferences,
                 "device": i.device,
                 "port": i.port,
                 "refresh": refresh,
+                "wg_refresh": wg_refresh,
                 "forward_error": last_failure(FORWARD),
                 "wg_error": last_failure(WG),
             }))
         }
         Request::Reload => {
-            if status(FORWARD)? != ServiceState::Running {
-                return Err("Forward service is not running".into());
+            let f_running = status(FORWARD)? == ServiceState::Running;
+            let w_running = status(WG)? == ServiceState::Running;
+            if !f_running && !w_running {
+                return Err("Start Forward or WireGuard service before reloading configuration".into());
             }
-            if selector(br#"{"op":"reload"}"#)? != b"ok" {
+            if f_running && selector(br#"{"op":"reload"}"#)? != b"ok" {
                 return Err("Forward configuration reload was rejected".into());
             }
-            Ok(json!("Configuration reload requested for Forward service"))
+            if w_running
+                && marko_windows_selector_pipe::exchange_wg(b"reload", || service_pid(WG))
+                    .map_err(error)?
+                    != b"ok"
+            {
+                return Err("WireGuard configuration reload was rejected".into());
+            }
+            let scope = match (f_running, w_running) {
+                (true, true) => "Forward and WireGuard services",
+                (true, false) => "Forward service",
+                (false, true) => "WireGuard service",
+                (false, false) => unreachable!(),
+            };
+            Ok(json!(format!("Configuration reload requested for {scope}")))
         }
         Request::Topology => topology(&bin("marko-capture.exe")?),
         Request::StopForward => {

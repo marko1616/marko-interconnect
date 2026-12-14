@@ -1025,8 +1025,11 @@ struct Broker {
     capture_control: Arc<crate::v1::capture::CaptureControl>,
     /// Forward profile refresh trigger/status; survives Forward restarts.
     refresh: Arc<crate::v1::refresh::RefreshControl>,
+    /// WireGuard projection refresh trigger/status.
+    wg_refresh: Arc<crate::v1::refresh::RefreshControl>,
     /// Running Forward core, for uplink-bound refresh requests.
     core_link: crate::v1::refresh::CoreLink,
+    wg_commands: Option<mpsc::Sender<crate::v1::wg::WgCommand>>,
 }
 fn profile_store() -> Result<Arc<dyn crate::v1::refresh::ProfileStore>, String> {
     Ok(Arc::new(crate::v1::refresh::SealedFileStore::new(
@@ -1051,6 +1054,7 @@ impl Broker {
         res
     }
     fn stop_wg(&mut self) -> Result<(), String> {
+        self.wg_commands = None;
         let res = if let Some(mut x) = self.wg.take() {
             x.stop()
         } else {
@@ -1130,21 +1134,21 @@ impl Broker {
         let WireGuard::Configured(c) = source.wireguard_detail()? else {
             return Ok(());
         };
-        let mut config = c.config().clone();
-        let b = self.bound()?;
+        let config = c.config().clone();
+        let b = Arc::new(self.bound()?);
         crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
         // WireGuard is isolated from Forward profiles; never block WG startup on
         // Forward policy/dial validation or Forward DoH probes.
-        crate::v1::egress::bind_config(&mut config, b.name()).map_err(error)?;
+        let spec_check = crate::v1::wg::WgSpec::from_projection(&config)?;
+        drop(spec_check);
         let mut t = topology(&payload("marko-capture.exe")?)?;
         let mut endpoint_names = Vec::new();
-        let own_core_pid: Vec<u32> = self
+        let own_pids: Vec<u32> = self
             .live
             .lock()
             .ok()
-            .and_then(|l| l.core.as_ref().map(|c| c.pid))
-            .into_iter()
-            .collect();
+            .map(|l| [&l.core, &l.capture].into_iter().flatten().map(|r| r.pid).collect())
+            .unwrap_or_default();
         for ep in config["endpoints"]
             .as_array()
             .ok_or("WG endpoints missing")?
@@ -1164,15 +1168,16 @@ impl Broker {
                         "WireGuard adapter '{name}' already exists (ifIndex={idx}, up); another WireGuard instance is actively holding it. Use Settings -> Debug to inspect/kill stray processes or run Recover."
                     ));
                 }
-                let stray_sb = stray_sing_box_pids(&own_core_pid);
-                if !stray_sb.is_empty() {
-                    let pids = stray_sb
+                let mut stray = stray_sing_box_pids(&own_pids);
+                stray.extend(stray_runtime_pids("marko-capture.exe", &own_pids));
+                if !stray.is_empty() {
+                    let pids = stray
                         .iter()
                         .map(|p| format!("PID {p}"))
                         .collect::<Vec<_>>()
                         .join(", ");
                     return Err(format!(
-                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down) and stray sing-box.exe ({pids}) is still running. Use Settings -> Debug to kill it or run Recover."
+                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down) and a stray engine ({pids}) is still running. Use Settings -> Debug to kill it or run Recover."
                     ));
                 }
                 if is_wg_adapter_name(&name) {
@@ -1210,9 +1215,13 @@ impl Broker {
         let receipt = b.wg_status(&config).map_err(error)?;
         let shared = self.wg_receipt.clone();
         let live = self.live.clone();
-        let exe = payload("sing-box.exe")?;
-        let exe_for_receipt = exe.clone();
+        let helper = payload("marko-capture.exe")?;
         let receipts = self.receipts.clone();
+        let control = self.wg_refresh.clone();
+        control.reset(i.preferences.refresh_route, Some(crate::v1::wg::revision(&config)));
+        let link = self.core_link.clone();
+        let (commands, inbox) = mpsc::channel();
+        self.wg_commands = Some(commands);
         self.wg_adapters = endpoint_names;
         self.wg = Some(spawn(move |stop, ready| {
             struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
@@ -1227,26 +1236,75 @@ impl Broker {
                 }
             }
             let _clear = Clear(shared.clone(), live.clone());
-            crate::v1::service::wg_process_owned_with_pid(
-                &exe,
-                &config,
-                Some(b),
-                stop,
-                || {
-                    *shared.lock().map_err(|_| "WG receipt unavailable")? = Some(receipt);
-                    ready.send(Ok(())).map_err(|_| "UI closed")
-                },
-                false,
-                move |pid| {
-                    if let Ok(mut l) = live.lock() {
-                        l.wg = Some(receipt_for("wg", pid, &exe_for_receipt));
-                        let _ = receipts.write(&l);
+            let (engine, spec, result) = crate::v1::wg::launch(&helper, &config, b.wg_uplink())?;
+            diagnostics::event(
+                "INFO",
+                "wg",
+                "engine.ready",
+                format!(
+                    "wg0 up on ifIndex {} (luid={}, changed={}, pending peers: {})",
+                    result.if_index,
+                    result.luid,
+                    result.changed,
+                    result.pending_peers.len()
+                ),
+            );
+            if let Ok(mut l) = live.lock() {
+                l.wg = Some(receipt_for("wg", engine.pid(), &helper));
+                let _ = receipts.write(&l);
+            }
+            *shared.lock().map_err(|_| "WG receipt unavailable")? = Some(receipt);
+            ready.send(Ok(())).map_err(|_| "UI closed")?;
+            let families_binding = Arc::clone(&b);
+            let receipt_binding = Arc::clone(&b);
+            let monitor = Box::new(Arc::clone(&b).observe_uplink("WG"));
+            let publish = shared.clone();
+            crate::v1::wg::WgSupervisor {
+                engine,
+                spec,
+                uplink: b.wg_uplink(),
+                config,
+                source,
+                control,
+                link,
+                families: Box::new(move |c| {
+                    crate::v1::egress::check_wg_families(c, families_binding.name(), families_binding.families())
+                }),
+                receipt: Box::new(move |c| receipt_binding.wg_status(c).map_err(error)),
+                publish_receipt: Box::new(move |bytes| {
+                    if let Ok(mut r) = publish.lock() {
+                        *r = Some(bytes);
                     }
-                },
-            )
-            .map_err(error)
+                }),
+                monitor: Some(monitor),
+            }
+            .run(&stop, &inbox, || Ok(()))
         })?);
         Ok(())
+    }
+    /// Re-pins a running WireGuard engine to the newly selected uplink in place.
+    fn rebind_wg(&mut self) -> Result<(), String> {
+        let commands = self.wg_commands.clone().ok_or("WireGuard is not running")?;
+        let b = Arc::new(self.bound()?);
+        let (reply, answer) = mpsc::channel();
+        let uplink = b.wg_uplink();
+        let families_binding = Arc::clone(&b);
+        let receipt_binding = Arc::clone(&b);
+        let monitor: Box<dyn std::any::Any + Send> = Box::new(Arc::clone(&b).observe_uplink("WG"));
+        commands
+            .send(crate::v1::wg::WgCommand::Rebind {
+                uplink,
+                families: Box::new(move |c| {
+                    crate::v1::egress::check_wg_families(c, families_binding.name(), families_binding.families())
+                }),
+                receipt: Box::new(move |c| receipt_binding.wg_status(c).map_err(error)),
+                monitor: Some(monitor),
+                reply,
+            })
+            .map_err(|_| "WireGuard supervisor is gone".to_string())?;
+        answer
+            .recv_timeout(Duration::from_secs(75))
+            .map_err(|_| "WireGuard did not confirm the uplink change".to_string())?
     }
     fn start_forward(&mut self) -> Result<(), String> {
         if self.forward.as_ref().is_some_and(Owned::running) {
@@ -1553,6 +1611,7 @@ impl Broker {
                     "capture_adapter": capture_adapter,
                     "capture_status": self.capture_control.status(),
                     "refresh": self.refresh.snapshot(),
+                    "wg_refresh": self.wg_refresh.snapshot(),
                     "portable": true,
                     "log_pid":std::process::id(),"log_events":crate::v1::diagnostics::events(),
                     "traffic": crate::v1::diagnostics::traffic_snapshot(),
@@ -1581,11 +1640,24 @@ impl Broker {
                 Ok(json!("Capture retry limit updated for this portable session"))
             }
             Request::Reload => {
-                if !self.forward.as_ref().is_some_and(Owned::running) {
-                    return Err("Start Forward before reloading configuration".into());
+                let f_running = self.forward.as_ref().is_some_and(Owned::running);
+                let w_running = self.wg.as_ref().is_some_and(Owned::running);
+                if !f_running && !w_running {
+                    return Err("Start Forward or WireGuard before reloading configuration".into());
                 }
-                self.refresh.request();
-                Ok(json!("Configuration reload requested for Forward"))
+                if f_running {
+                    self.refresh.request();
+                }
+                if w_running {
+                    self.wg_refresh.request();
+                }
+                let scope = match (f_running, w_running) {
+                    (true, true) => "Forward and WireGuard",
+                    (true, false) => "Forward",
+                    (false, true) => "WireGuard",
+                    (false, false) => unreachable!(),
+                };
+                Ok(json!(format!("Configuration reload requested for {scope}")))
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
             Request::Start => {
@@ -1645,6 +1717,7 @@ impl Broker {
                 if only_refresh_route {
                     self.installation.as_mut().unwrap().preferences.refresh_route = preferences.refresh_route;
                     self.refresh.set_route(preferences.refresh_route);
+                    self.wg_refresh.set_route(preferences.refresh_route);
                     self.persist()?;
                     return Ok(json!("Updated background refresh route without restarting Forward or WireGuard"));
                 }
@@ -1667,9 +1740,6 @@ impl Broker {
                 }
                 let changed = old.uplink != preferences.uplink || old_guid != guid;
                 self.stop_forward()?;
-                if changed {
-                    self.stop_wg()?
-                }
                 {
                     let inst = self.installation.as_mut().unwrap();
                     inst.preferences = preferences.clone();
@@ -1681,9 +1751,14 @@ impl Broker {
                     }
                 }
                 self.guid = guid;
+                let mut wg_rebound = false;
                 let result = (|| {
-                    if changed && was_w {
-                        self.start_wg()?
+                    if was_w {
+                        self.wg_refresh.set_route(preferences.refresh_route);
+                        if changed {
+                            self.rebind_wg()?;
+                            wg_rebound = true;
+                        }
                     }
                     if was_f {
                         self.start_forward()?
@@ -1692,20 +1767,25 @@ impl Broker {
                     Ok::<_, String>(())
                 })();
                 if let Err(e) = result {
-                    self.stop_forward()?;
-                    if changed {
-                        self.stop_wg()?
-                    }
+                    let _ = self.stop_forward();
                     {
                         let inst = self.installation.as_mut().unwrap();
-                        inst.preferences = old;
+                        inst.preferences = old.clone();
                         inst.password = old_pw;
                         inst.port = old_port;
                     }
                     self.guid = old_guid;
                     let restored = (|| {
-                        if changed && was_w {
-                            self.start_wg()?;
+                        if was_w {
+                            self.wg_refresh.set_route(old.refresh_route);
+                            if wg_rebound {
+                                if self.rebind_wg().is_err() {
+                                    self.stop_wg()?;
+                                    self.start_wg()?;
+                                }
+                            } else if !self.wg.as_ref().is_some_and(Owned::running) {
+                                self.start_wg()?;
+                            }
                         }
                         if was_f {
                             self.start_forward()?;
@@ -1716,7 +1796,12 @@ impl Broker {
                         "Candidate configuration failed: {e}; restored previous settings, restart result: {restored:?}"
                     ));
                 }
-                Ok(json!("Applied profile, uplink, mixed listener, TUN capture, and refresh route settings"))
+                let msg = if changed && was_w {
+                    "Applied settings; WireGuard outer UDP was re-pinned in place without dropping wg0"
+                } else {
+                    "Applied profile, uplink, mixed listener, TUN capture, and refresh route settings"
+                };
+                Ok(json!(msg))
             }
             Request::ProxyAccess => {
                 let i = self.i()?;
@@ -1847,7 +1932,9 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         storage: None,
         capture_control: Arc::new(crate::v1::capture::CaptureControl::default()),
         refresh: crate::v1::refresh::RefreshControl::new(Default::default(), None),
+        wg_refresh: crate::v1::refresh::RefreshControl::new(Default::default(), None),
         core_link: crate::v1::refresh::core_link(),
+        wg_commands: None,
     };
     b.receipts.write(&LiveReceipts::default())?;
     let mut shutdown = false;

@@ -33,6 +33,8 @@ mod http1;
 #[cfg(any(windows, test))]
 mod refresh;
 #[cfg(any(windows, test))]
+mod wg;
+#[cfg(any(windows, test))]
 mod udp;
 
 #[cfg(test)]

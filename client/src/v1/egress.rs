@@ -148,6 +148,15 @@ impl Binding {
             ipv6: self.observed.ipv6,
         }
     }
+    /// Interface index and confirmed families for pinning outer WireGuard UDP.
+    #[cfg(any(windows, test))]
+    pub(super) fn wg_uplink(&self) -> super::wg::Uplink {
+        super::wg::Uplink {
+            index: self.observed.index,
+            ipv4: self.observed.ipv4,
+            ipv6: self.observed.ipv6,
+        }
+    }
     #[cfg(windows)]
     pub(super) fn helper(&self) -> &std::path::Path {
         &self.helper
