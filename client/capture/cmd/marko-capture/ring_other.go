@@ -13,6 +13,7 @@ func openRing(name string, private []netip.Prefix) (io.ReadWriteCloser, string, 
 	return nil, "", errors.New("Windows only")
 }
 func removeOwnedAdapter(name string) error { return errors.New("Windows only") }
+func runWG() error                         { return errors.New("Windows only") }
 
 type orphanInspectReport struct {
 	OK    bool   `json:"ok"`

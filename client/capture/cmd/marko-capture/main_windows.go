@@ -111,6 +111,13 @@ func main() {
 		os.Stdout.Write(data)
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "--wg" {
+		if err := runWG(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--remove-adapter" {
 		if err := removeOwnedAdapter(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
