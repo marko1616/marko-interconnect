@@ -36,3 +36,11 @@ When a user tries to combine regional domain splits (e.g., ChatGPT on `SG`, Gemi
 ### Revisit Criteria
 
 Revisit only if `(process AND domain)` routing becomes a hard requirement (for example, routing `accounts.google.com` differently inside `ChatGPT.exe` vs. a browser). That would require extending `server/schema/config-v2.json`, `server/policy/validation.py`, and `server/compiler.py` to support compound match atoms and verifying behavior on both Windows v1 projections and `sing-box` native compilation.
+
+## 2026-12-14 · ICR1 owner classification (not a change to the above contract)
+
+[Original responses and scenarios](routing-review-icr1.md) · [Technical review and proposed boundaries](routing-contract-review.md)
+
+- **Classified as UB by the owner:** A1 process/domain conflict, A2 conjunction, A4 IP availability, B2 address retention after reclassification, B4 explicit bootstrap override, C2 real IP vs sniffed name, C5 stale unmapped Fake-IP.
+- **Not UB:** B1, B3, C1, C4, D1, D2, D3. **Undecided:** A3, B5, C3, D4.
+- UB-001 originally groups A1–A3. The vote on A3 is still open. A4 is related but distinct. This index preserves the votes; it does not declare first-match, OR, or a particular failure reply unspecified. No new UB IDs or product guarantees were ratified by this review.

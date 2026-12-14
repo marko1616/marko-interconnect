@@ -88,3 +88,7 @@ cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui
 # Portable static wiring & English-only asset check
 python3 client/tests/desktop/portable-source.py
 ```
+
+## Routing semantics review (2026-12-14)
+
+The [ICR1 owner record](routing-review-icr1.md) distinguishes definition quality, UB classification and support for retaining the implementation. The [contract review](routing-contract-review.md) includes counterexamples, proposed invariants and acceptance cases for Windows Forward. Neither changes the runtime guarantees above.
