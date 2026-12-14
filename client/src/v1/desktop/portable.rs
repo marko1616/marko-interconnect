@@ -1023,6 +1023,16 @@ struct Broker {
     live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
     capture_control: Arc<crate::v1::capture::CaptureControl>,
+    /// Forward profile refresh trigger/status; survives Forward restarts.
+    refresh: Arc<crate::v1::refresh::RefreshControl>,
+    /// Running Forward core, for uplink-bound refresh requests.
+    core_link: crate::v1::refresh::CoreLink,
+}
+fn profile_store() -> Result<Arc<dyn crate::v1::refresh::ProfileStore>, String> {
+    Ok(Arc::new(crate::v1::refresh::SealedFileStore::new(
+        home()?.join("data/profile-cache"),
+        user_crypto,
+    )))
 }
 impl Broker {
     fn stop_forward(&mut self) -> Result<(), String> {
@@ -1279,15 +1289,38 @@ impl Broker {
         }
         let source = source(i)?;
         let b = self.bound()?;
-        let pair = source
-            .ready_pair_detail(&i.device, &i.preferences.profile)
-            .map_err(error)?
+        let store = profile_store()?;
+        let (pair, origin) = crate::v1::refresh::fetch_or_cached(
+            &source,
+            &i.device,
+            &i.preferences.profile,
+            Some(store.as_ref()),
+        )?;
+        let mut pair = pair
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
-        let mut pair = pair;
         pair.wg_check = Some(b.portable_wg_check(self.wg_receipt.clone()));
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
+        self.refresh.reset(
+            i.preferences.refresh_route,
+            Some(origin.revision().to_owned()),
+        );
+        if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
+            self.refresh.record(
+                crate::v1::refresh::Outcome::OfflineFallback,
+                None,
+                reason.clone(),
+            );
+        }
+        let refresh = crate::v1::forward::Refresh::new(
+            source,
+            device,
+            profile,
+            self.refresh.clone(),
+        )
+        .with_store(Some(store))
+        .with_link(self.core_link.clone());
         let port = std::num::NonZeroU16::new(active_port).ok_or("invalid portable port")?;
         let auth = if mixed.auth_required() {
             let pw = user_crypto(&i.password, false)?;
@@ -1332,7 +1365,7 @@ impl Broker {
                 } else {
                     None
                 },
-                Some((source, device, profile)),
+                Some(refresh),
                 stop,
                 || ready.send(Ok(())).map_err(|_| "UI closed"),
                 if capture { Some(b) } else { None },
@@ -1373,6 +1406,7 @@ impl Broker {
                 "mode": i.preferences.mode,
                 "tun_capture": i.preferences.tun_enabled(),
                 "mixed": i.preferences.mixed,
+                "refresh_route": i.preferences.refresh_route,
                 "base": i.base
             }
         }));
@@ -1518,6 +1552,7 @@ impl Broker {
                     "tun_running": tun_running,
                     "capture_adapter": capture_adapter,
                     "capture_status": self.capture_control.status(),
+                    "refresh": self.refresh.snapshot(),
                     "portable": true,
                     "log_pid":std::process::id(),"log_events":crate::v1::diagnostics::events(),
                     "traffic": crate::v1::diagnostics::traffic_snapshot(),
@@ -1544,6 +1579,13 @@ impl Broker {
                 let limit = crate::v1::capture::RetryLimit::new(retries).ok_or("Capture retry limit must be 0-10")?;
                 self.capture_control.set_limit(limit);
                 Ok(json!("Capture retry limit updated for this portable session"))
+            }
+            Request::Reload => {
+                if !self.forward.as_ref().is_some_and(Owned::running) {
+                    return Err("Start Forward before reloading configuration".into());
+                }
+                self.refresh.request();
+                Ok(json!("Configuration reload requested for Forward"))
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
             Request::Start => {
@@ -1575,8 +1617,46 @@ impl Broker {
                     .to_owned();
                 let preferences = preferences.normalized(&default_user).map_err(error)?;
                 let (guid, families) = Self::selected_uplink(&preferences)?;
+                let new_pw_enc = if let Some(pw) = proxy_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    super::super::validate_proxy_password(pw).map_err(error)?;
+                    Some(user_crypto(pw.as_bytes(), true)?)
+                } else {
+                    None
+                };
+                let (old, old_pw, old_port) = {
+                    let i = self.i()?;
+                    (i.preferences.clone(), i.password.clone(), i.port)
+                };
+                let old_guid = self.guid.clone();
+                let was_f = self.forward.as_ref().is_some_and(Owned::running);
+                let was_w = self.wg.as_ref().is_some_and(Owned::running);
+                let restart_needed = self
+                    .refresh
+                    .snapshot()
+                    .is_some_and(|s| s.outcome == crate::v1::refresh::Outcome::RestartRequired);
+                let only_refresh_route = !restart_needed
+                    && new_pw_enc.is_none()
+                    && old.profile == preferences.profile
+                    && old.uplink == preferences.uplink
+                    && old_guid == guid
+                    && old.mode == preferences.mode
+                    && old.tun_enabled() == preferences.tun_enabled()
+                    && old.mixed == preferences.mixed;
+                if only_refresh_route {
+                    self.installation.as_mut().unwrap().preferences.refresh_route = preferences.refresh_route;
+                    self.refresh.set_route(preferences.refresh_route);
+                    self.persist()?;
+                    return Ok(json!("Updated background refresh route without restarting Forward or WireGuard"));
+                }
                 let i = self.i()?;
-                let pair = source(i)?
+                let base_source = source(i)?;
+                let fetch_source = if was_f && old.uplink == preferences.uplink && old_guid == guid {
+                    crate::v1::refresh::source_for(&base_source, preferences.refresh_route, &self.core_link)
+                        .unwrap_or_else(|_| base_source.duplicate())
+                } else {
+                    base_source.duplicate()
+                };
+                let pair = fetch_source
                     .ready_pair_detail(&i.device, &preferences.profile)
                     .map_err(error)?
                     .with_egress_families(&preferences.uplink, families)
@@ -1585,18 +1665,6 @@ impl Broker {
                 if preferences.tun_enabled() {
                     self.require_admin()?
                 }
-                let new_pw_enc = if let Some(pw) = proxy_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    super::super::validate_proxy_password(pw).map_err(error)?;
-                    Some(user_crypto(pw.as_bytes(), true)?)
-                } else {
-                    None
-                };
-                let old = i.preferences.clone();
-                let old_guid = self.guid.clone();
-                let old_pw = i.password.clone();
-                let old_port = i.port;
-                let was_f = self.forward.as_ref().is_some_and(Owned::running);
-                let was_w = self.wg.as_ref().is_some_and(Owned::running);
                 let changed = old.uplink != preferences.uplink || old_guid != guid;
                 self.stop_forward()?;
                 if changed {
@@ -1648,7 +1716,7 @@ impl Broker {
                         "Candidate configuration failed: {e}; restored previous settings, restart result: {restored:?}"
                     ));
                 }
-                Ok(json!("Applied profile, uplink, mixed listener, and TUN capture settings"))
+                Ok(json!("Applied profile, uplink, mixed listener, TUN capture, and refresh route settings"))
             }
             Request::ProxyAccess => {
                 let i = self.i()?;
@@ -1778,6 +1846,8 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,
         capture_control: Arc::new(crate::v1::capture::CaptureControl::default()),
+        refresh: crate::v1::refresh::RefreshControl::new(Default::default(), None),
+        core_link: crate::v1::refresh::core_link(),
     };
     b.receipts.write(&LiveReceipts::default())?;
     let mut shutdown = false;

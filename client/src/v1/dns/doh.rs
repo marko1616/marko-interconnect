@@ -3,10 +3,10 @@ use super::contract::{Upstream, Via};
 use crate::v1::{
     dns_wire,
     forward::{self, Host, Target},
-    Dial, Route,
+    http1, Dial, Route,
 };
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io,
     net::{IpAddr, SocketAddr},
     sync::{mpsc, Arc},
     thread,
@@ -48,15 +48,16 @@ pub(super) fn exchange(
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
-    write!(
-        tls,
-        "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        upstream.path,
-        query.len()
-    )?;
-    tls.write_all(query)?;
-    tls.flush()?;
-    let response = http_body(&mut tls)?;
+    let headers = [
+        ("Content-Type", "application/dns-message"),
+        ("Accept", "application/dns-message"),
+    ];
+    http1::write_request(&mut tls, "POST", &host, &upstream.path, &headers, query)?;
+    let response = http1::read_response(&mut tls, 65535, Some("application/dns-message"))?;
+    if response.status != 200 {
+        return Err(invalid());
+    }
+    let response = response.body;
     dns_wire::validate(query, &response)?;
     Ok(response)
 }
@@ -85,103 +86,5 @@ impl Drop for Deadline {
         if let Some(thread) = self.1.take() {
             let _ = thread.join();
         }
-    }
-}
-
-fn http_body(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut reader = BufReader::new(stream);
-    let mut header = Vec::new();
-    while header.len() < 8192 && !header.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        reader.read_exact(&mut b)?;
-        header.push(b[0]);
-    }
-    let header = std::str::from_utf8(&header).map_err(|_| invalid())?;
-    if !header.ends_with("\r\n\r\n") {
-        return Err(invalid());
-    }
-    let mut lines = header.split("\r\n");
-    if !lines
-        .next()
-        .is_some_and(|s| s.starts_with("HTTP/1.1 200 ") || s.starts_with("HTTP/1.0 200 "))
-    {
-        return Err(invalid());
-    }
-    let mut length = None;
-    let mut chunked = false;
-    let mut content = false;
-    for line in lines.filter(|l| !l.is_empty()) {
-        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        let value = value.trim();
-        if key.eq_ignore_ascii_case("content-length") {
-            if length.is_some() {
-                return Err(invalid());
-            }
-            length = Some(value.parse::<usize>().map_err(|_| invalid())?);
-        }
-        if key.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked || !value.eq_ignore_ascii_case("chunked") {
-                return Err(invalid());
-            }
-            chunked = true;
-        }
-        if key.eq_ignore_ascii_case("content-type") {
-            content = value.split(';').next() == Some("application/dns-message");
-        }
-    }
-    if !content || (chunked && length.is_some()) {
-        return Err(invalid());
-    }
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let mut line = String::new();
-            reader.by_ref().take(128).read_line(&mut line)?;
-            if !line.ends_with("\r\n") {
-                return Err(invalid());
-            }
-            let n = usize::from_str_radix(line.trim(), 16).map_err(|_| invalid())?;
-            if n == 0 {
-                let mut end = [0; 2];
-                reader.read_exact(&mut end)?;
-                if end != *b"\r\n" {
-                    return Err(invalid());
-                }
-                break;
-            }
-            if n > 65535 - body.len() {
-                return Err(invalid());
-            }
-            let old = body.len();
-            body.resize(old + n, 0);
-            reader.read_exact(&mut body[old..])?;
-            let mut end = [0; 2];
-            reader.read_exact(&mut end)?;
-            if end != *b"\r\n" {
-                return Err(invalid());
-            }
-        }
-    } else {
-        let n = length.ok_or_else(invalid)?;
-        if n > 65535 {
-            return Err(invalid());
-        }
-        body.resize(n, 0);
-        reader.read_exact(&mut body)?;
-    }
-    Ok(body)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn http_framing_rejects_redirects_ambiguity_and_overflow() {
-        let cases=["HTTP/1.1 302 Found\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 65536\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n"];
-        for case in cases {
-            assert!(http_body(&mut case.as_bytes()).is_err());
-        }
-        let good=b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n";
-        assert_eq!(http_body(&mut &good[..]).unwrap(), b"ping");
     }
 }

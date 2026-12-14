@@ -109,6 +109,7 @@ mod tests {
             tun_capture: Some(true),
             uplink: "Bridge".into(),
             mixed: super::super::MixedListenerConfig::default(),
+            refresh_route: Default::default(),
         }
     }
     #[test]

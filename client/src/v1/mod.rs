@@ -4,7 +4,7 @@ pub use policy::{Action, Context, Decision, Dns, Member, Policy, Route};
 mod projection;
 pub use projection::{Dial, Pair, WireGuard};
 mod transport;
-pub use transport::{Catalog, Entry, Source, Status};
+pub use transport::{Catalog, Documents, Entry, Source, Status};
 #[cfg(any(windows, test))]
 mod forward;
 #[cfg(windows)]
@@ -28,6 +28,10 @@ mod dns_wire;
 mod sniff;
 #[cfg(any(windows, test))]
 mod flow;
+#[cfg(any(windows, test))]
+mod http1;
+#[cfg(any(windows, test))]
+mod refresh;
 #[cfg(any(windows, test))]
 mod udp;
 

@@ -844,7 +844,7 @@ pub(super) fn supervise(
     auth: Option<IngressAuth>,
     pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
-    refresh: Option<(super::Source, String, String)>,
+    refresh: Option<Refresh>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
@@ -870,7 +870,7 @@ pub(super) fn supervise_bound(
     auth: Option<IngressAuth>,
     pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
-    refresh: Option<(super::Source, String, String)>,
+    refresh: Option<Refresh>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
     binding: Option<super::egress::Binding>,
@@ -941,7 +941,7 @@ pub(super) fn supervise_bound_with_options(
     auth: Option<IngressAuth>,
     mut pipe: Option<SelectorPipe>,
     capture_exe: Option<&Path>,
-    refresh: Option<(super::Source, String, String)>,
+    refresh: Option<Refresh>,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
     binding: Option<super::egress::Binding>,
@@ -995,7 +995,7 @@ pub(super) fn supervise_bound_with_options(
     on_runtime(Some(core.0.id()), None, None);
     let on_runtime = Arc::new(on_runtime);
     let binding = binding.map(Arc::new);
-    let retry_pair = (capture_exe.is_some() && capture_control.is_some()).then(|| pair.clone());
+    let mut retry_pair = (capture_exe.is_some() && capture_control.is_some()).then(|| pair.clone());
     let retry_binding = binding.clone();
     let capture_auth: Option<Arc<IngressAuth>> = if capture_exe.is_some() {
         Some(Arc::new(IngressAuth::ephemeral()?))
@@ -1035,70 +1035,46 @@ pub(super) fn supervise_bound_with_options(
     let refresh_wg = pair.wg_check.clone();
     let refresh_egress = pair.egress_name().map(str::to_owned);
     let refresh_families = pair.egress_families();
+    // TUN routes are built from these prefixes; a refresh may not move them silently.
+    let pinned_prefixes = capture_exe.is_some().then(|| pair.policy().private_prefixes());
     let mut identity = pair.dial_identity();
     let policy = super::selection::Selection::new(pair.into_policy());
     let auth = Arc::new(auth);
     let dns = Arc::new(super::dns::DnsRuntime::new());
     let mut state = Arc::new((policy, dial));
     let shared_identity = Arc::new(std::sync::Mutex::new(identity));
-    let (publish, changes) = std::sync::mpsc::sync_channel(1);
-    if let Some((source, device, profile)) = refresh.filter(|_| capture_exe.is_none()) {
+    let (publish, changes) = std::sync::mpsc::sync_channel::<Candidate>(1);
+    let refresh = refresh.map(|r| {
+        let worker = RefreshWorker {
+            source: r.source,
+            device: r.device.clone(),
+            profile: r.profile.clone(),
+            control: Arc::clone(&r.control),
+            link: Arc::clone(&r.link),
+            exe: exe.to_owned(),
+            identity: Arc::clone(&shared_identity),
+            egress: (refresh_egress, refresh_families),
+            wg_check: refresh_wg,
+            pinned_prefixes,
+        };
         let stop = Arc::clone(&stop);
-        let exe = exe.to_owned();
-        let live_identity = Arc::clone(&shared_identity);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                for _ in 0..60 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                let Ok(pair) = source.ready_pair(&device, &profile) else {
-                    continue;
-                };
-                let pair = match (&refresh_egress, refresh_families) {
-                    (Some(name), Some(f)) => match pair.with_egress_families(name, f) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    },
-                    (Some(name), None) => match pair.with_egress(name) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    },
-                    (None, _) => pair,
-                };
-                let mut pair = pair;
-                pair.wg_check = refresh_wg.clone();
-                let next = pair.dial_identity();
-                let Ok(current) = live_identity.lock().map(|x| *x) else {
-                    return;
-                };
-                let staged = if next == current {
-                    if pair.egress_name().is_some()
-                        && super::path_probe::before_change(&pair, &exe).is_err()
-                    {
-                        continue;
-                    }
-                    None
-                } else {
-                    let Ok(staged) = start_core(&pair, &exe) else {
-                        continue;
-                    };
-                    if pair.egress_name().is_some()
-                        && super::path_probe::verify(&pair, &staged.2, staged.1, "Refresh candidate (not switched)")
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    Some(staged)
-                };
-                if stop.load(Ordering::Relaxed) || publish.send((pair, staged)).is_err() {
-                    return;
-                }
-            }
-        });
-    }
+        std::thread::Builder::new()
+            .name("profile-refresh".into())
+            .spawn(move || worker.run(&stop, &publish))
+            .map(|_| ())
+            .unwrap_or_else(|_| super::diagnostics::event("ERROR", "refresh", "worker.spawn_failed", String::new()));
+        Applied {
+            device: r.device,
+            profile: r.profile,
+            control: r.control,
+            store: r.store,
+            link: r.link,
+        }
+    });
+    let _link_guard = refresh.as_ref().map(|r| {
+        r.publish_core(&state, addr);
+        LinkGuard(Arc::clone(&r.link))
+    });
     let established = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1111,27 +1087,46 @@ pub(super) fn supervise_bound_with_options(
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
         }
-        if let Ok((candidate, staged)) = changes.try_recv() {
-            if let Some((mut candidate_core, candidate_addr, candidate_dial)) = staged {
-                if matches!(candidate_core.0.try_wait(), Ok(None)) {
-                    let candidate_identity = candidate.dial_identity();
-                    if let Ok(policy) = state.0.replacement(candidate) {
-                        state = Arc::new((policy, candidate_dial));
-                        addr = candidate_addr;
-                        identity = candidate_identity;
-                        *shared_identity.lock().map_err(|_| "identity unavailable")? = identity;
-                        core = candidate_core;
-                        on_runtime(
-                            Some(core.0.id()),
-                            capture.as_ref().map(super::capture::Capture::pid),
-                            capture
-                                .as_ref()
-                                .and_then(|c| c.adapter_name().map(str::to_owned)),
-                        );
+        if let Ok(candidate) = changes.try_recv() {
+            let Candidate { pair, staged, documents, revision } = candidate;
+            let next_retry = retry_pair.is_some().then(|| pair.clone());
+            let applied = match staged {
+                Some((mut candidate_core, candidate_addr, candidate_dial)) => {
+                    if !matches!(candidate_core.0.try_wait(), Ok(None)) {
+                        Err("candidate core exited before the switch")
+                    } else {
+                        let candidate_identity = pair.dial_identity();
+                        state.0.replacement(pair).map(|policy| {
+                            state = Arc::new((policy, candidate_dial));
+                            addr = candidate_addr;
+                            identity = candidate_identity;
+                            if let Ok(mut shared) = shared_identity.lock() {
+                                *shared = identity;
+                            }
+                            core = candidate_core;
+                            on_runtime(
+                                Some(core.0.id()),
+                                capture.as_ref().map(super::capture::Capture::pid),
+                                capture
+                                    .as_ref()
+                                    .and_then(|c| c.adapter_name().map(str::to_owned)),
+                            );
+                            "dial changed: switched to the verified candidate core; TUN and listeners untouched"
+                        })
                     }
                 }
-            } else {
-                let _ = state.0.refresh(identity, candidate);
+                None => state
+                    .0
+                    .refresh(identity, pair)
+                    .map(|_| "policy updated in place; no core restart"),
+            };
+            if applied.is_ok() {
+                if let Some(p) = next_retry {
+                    retry_pair = Some(p);
+                }
+            }
+            if let Some(r) = &refresh {
+                r.finish(applied, &revision, &documents, &state, addr);
             }
         }
         if let Some(check) = capture.as_mut().map(|capture| capture.check()) {
@@ -1216,10 +1211,15 @@ pub(super) fn supervise_bound_with_options(
         #[cfg(windows)]
         if let Some(pipe) = &mut pipe {
             pipe.poll(|request| {
-                state
-                    .0
-                    .dispatch(request)
-                    .unwrap_or_else(|_| b"rejected".to_vec())
+                refresh
+                    .as_ref()
+                    .and_then(|r| r.control.dispatch(request))
+                    .unwrap_or_else(|| {
+                        state
+                            .0
+                            .dispatch(request)
+                            .unwrap_or_else(|_| b"rejected".to_vec())
+                    })
             })?;
         }
         let mut query = [0u8; 4096];
@@ -1312,6 +1312,182 @@ pub(super) fn supervise_bound_with_options(
         }
     }
     Ok(())
+}
+
+/// Background profile refresh wiring for [`supervise_bound_with_options`].
+#[cfg(any(windows, test))]
+pub(super) struct Refresh {
+    pub source: super::Source,
+    pub device: String,
+    pub profile: String,
+    pub control: Arc<super::refresh::RefreshControl>,
+    pub store: Option<Arc<dyn super::refresh::ProfileStore>>,
+    pub link: super::refresh::CoreLink,
+}
+
+#[cfg(any(windows, test))]
+impl Refresh {
+    pub(super) fn new(source: super::Source, device: String, profile: String, control: Arc<super::refresh::RefreshControl>) -> Self {
+        Self { source, device, profile, control, store: None, link: super::refresh::core_link() }
+    }
+    pub(super) fn with_store(mut self, store: Option<Arc<dyn super::refresh::ProfileStore>>) -> Self {
+        self.store = store;
+        self
+    }
+    pub(super) fn with_link(mut self, link: super::refresh::CoreLink) -> Self {
+        self.link = link;
+        self
+    }
+}
+
+/// A verified refresh result waiting for the supervisor to switch to it.
+#[cfg(any(windows, test))]
+struct Candidate {
+    pair: Pair,
+    staged: Option<(Running, SocketAddr, Dial)>,
+    documents: super::Documents,
+    revision: String,
+}
+
+/// Fetches, validates and stages candidates off the traffic path. It never
+/// touches the live core, the TUN helper or routes; the supervisor swaps.
+#[cfg(any(windows, test))]
+struct RefreshWorker {
+    source: super::Source,
+    device: String,
+    profile: String,
+    control: Arc<super::refresh::RefreshControl>,
+    link: super::refresh::CoreLink,
+    exe: std::path::PathBuf,
+    identity: Arc<std::sync::Mutex<[u8; 32]>>,
+    egress: (Option<String>, Option<super::egress::UplinkFamilies>),
+    wg_check: Option<super::projection::WgCheck>,
+    pinned_prefixes: Option<Vec<String>>,
+}
+
+#[cfg(any(windows, test))]
+impl RefreshWorker {
+    fn run(self, stop: &AtomicBool, publish: &std::sync::mpsc::SyncSender<Candidate>) {
+        use super::refresh::{Outcome, PERIOD};
+        while let Some(trigger) = self.control.wait(PERIOD, stop) {
+            self.control.begin();
+            match self.candidate() {
+                Ok(None) => self.control.record(
+                    Outcome::Unchanged,
+                    None,
+                    format!("{trigger:?} check: publisher revision unchanged"),
+                ),
+                Ok(Some(candidate)) => {
+                    if stop.load(Ordering::Relaxed) || publish.send(candidate).is_err() {
+                        return;
+                    }
+                }
+                Err((outcome, detail)) => self.control.record(outcome, None, detail),
+            }
+        }
+    }
+
+    fn candidate(&self) -> Result<Option<Candidate>, (super::refresh::Outcome, String)> {
+        use super::refresh::Outcome;
+        let failed = |e: String| (Outcome::Failed, e);
+        let source = super::refresh::source_for(&self.source, self.control.route(), &self.link).map_err(failed)?;
+        let (pair, documents) = source.ready_documents(&self.device, &self.profile).map_err(failed)?;
+        let revision = documents.revision();
+        if revision == self.control.revision() {
+            return Ok(None);
+        }
+        let mut pair = match &self.egress {
+            (Some(name), Some(families)) => pair.with_egress_families(name, *families),
+            (Some(name), None) => pair.with_egress(name),
+            (None, _) => Ok(pair),
+        }
+        .map_err(|e| failed(e.to_owned()))?;
+        pair.wg_check = self.wg_check.clone();
+        if let Some(pinned) = &self.pinned_prefixes {
+            let next = pair.policy().private_prefixes();
+            if &next != pinned {
+                return Err((
+                    Outcome::RestartRequired,
+                    format!(
+                        "Private network prefixes changed ({} -> {}); TUN routes were left as they are. Apply settings or restart Forward to rebuild them.",
+                        pinned.join(","),
+                        next.join(",")
+                    ),
+                ));
+            }
+        }
+        let current = *self.identity.lock().map_err(|_| failed("identity unavailable".into()))?;
+        let staged = if pair.dial_identity() == current {
+            if pair.egress_name().is_some() {
+                if let Some((live_state, live_addr)) = self.link.read().ok().and_then(|g| g.clone()) {
+                    super::path_probe::verify(&pair, &live_state.1, live_addr, "Refresh policy check")
+                        .map_err(failed)?;
+                }
+            }
+            None
+        } else {
+            let staged = start_core(&pair, &self.exe).map_err(|e| failed(format!("candidate core: {e}")))?;
+            if pair.egress_name().is_some() {
+                super::path_probe::verify(&pair, &staged.2, staged.1, "Refresh candidate (not switched)").map_err(failed)?;
+            }
+            Some(staged)
+        };
+        Ok(Some(Candidate { pair, staged, documents, revision }))
+    }
+}
+
+/// Supervisor-side refresh state: records results, persists verified profiles
+/// and publishes the live core for uplink-bound requests.
+#[cfg(any(windows, test))]
+struct Applied {
+    device: String,
+    profile: String,
+    control: Arc<super::refresh::RefreshControl>,
+    store: Option<Arc<dyn super::refresh::ProfileStore>>,
+    link: super::refresh::CoreLink,
+}
+
+#[cfg(any(windows, test))]
+impl Applied {
+    fn publish_core(&self, state: &Arc<(super::selection::Selection, Dial)>, addr: SocketAddr) {
+        if let Ok(mut link) = self.link.write() {
+            *link = Some((Arc::clone(state), addr));
+        }
+    }
+    fn finish(
+        &self,
+        applied: Result<&'static str, &'static str>,
+        revision: &str,
+        documents: &super::Documents,
+        state: &Arc<(super::selection::Selection, Dial)>,
+        addr: SocketAddr,
+    ) {
+        use super::refresh::Outcome;
+        match applied {
+            Ok(how) => {
+                self.publish_core(state, addr);
+                self.control.record(Outcome::Applied, Some(revision), how);
+                if let Some(store) = &self.store {
+                    if let Err(e) = store.save(&self.device, &self.profile, documents) {
+                        super::diagnostics::event("WARN", "refresh", "cache.save_failed", e);
+                    }
+                }
+            }
+            Err(e) => self.control.record(Outcome::Failed, None, e),
+        }
+    }
+}
+
+/// Clears the published core when the supervisor exits.
+#[cfg(any(windows, test))]
+struct LinkGuard(super::refresh::CoreLink);
+#[cfg(any(windows, test))]
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        if let Ok(mut link) = self.0.write() {
+            *link = None;
+        }
+    }
 }
 
 #[cfg(any(windows,test))]
@@ -2265,5 +2441,143 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].as_deref(), Some("quic:quic.sniffed.example"));
         assert!(seen.iter().all(|s| s == &seen[0]), "{seen:?}");
+    }
+
+    struct MapTransport(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+    impl super::super::transport::Transport for MapTransport {
+        fn get(
+            &self,
+            url: &url::Url,
+            _bearer: &str,
+            _limit: u64,
+        ) -> Result<Vec<u8>, super::super::transport::FetchError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(url.path())
+                .cloned()
+                .ok_or_else(|| "not found".into())
+        }
+    }
+
+    fn doc_fixture(private_prefixes: &[&str], extra_domain: Option<&str>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use serde_json::json;
+        let id = "a".repeat(64);
+        let alternate = "b".repeat(64);
+        let mut rules = Vec::new();
+        if !private_prefixes.is_empty() {
+            rules.push(json!({
+                "match": {"any": [{"ip_cidr": private_prefixes}]},
+                "action": {"private_network": "overlay"},
+                "dns": "follow-route"
+            }));
+        }
+        if let Some(dom) = extra_domain {
+            rules.push(json!({
+                "match": {"any": [{"domain_suffix": [dom]}]},
+                "action": "direct",
+                "dns": "follow-route"
+            }));
+        }
+        let mut policy = json!({
+            "format_version": 1, "device_id": "test", "profile_key": "global-full",
+            "nodes": {(&id): {"display_name": "test-node"}, (&alternate): {"display_name": "alternate"}},
+            "groups": {
+                "proxy": {"members": [{"node": id}, {"group": "nested"}], "default": {"node": id}},
+                "nested": {"members": [{"node": alternate}], "default": {"node": alternate}}
+            },
+            "rules": rules, "final": {"group": "proxy"},
+            "dns": {
+                "hosts": {},
+                "bootstrap": {"type": "https", "server": "192.0.2.1", "path": "/dns-query"},
+                "upstream": {"type": "https", "server": "192.0.2.2", "path": "/dns-query"},
+                "fake_ip": {"ipv4_pool": "198.18.0.0/15", "ipv6_pool": "fd00:198:18::/48"}
+            }
+        });
+        if !private_prefixes.is_empty() {
+            policy["private_networks"] = json!({"overlay": {"prefixes": private_prefixes, "on_unavailable": "reject"}});
+        }
+        let dial = json!({
+            "format_version": 1,
+            "dns": {"servers": [{"type": "https", "tag": "bootstrap", "server": "127.0.0.1"}]},
+            "outbounds": [
+                {"tag": "direct", "type": "direct"},
+                {"tag": id, "type": "socks"},
+                {"tag": alternate, "type": "socks", "server": "127.0.0.1", "server_port": 1}
+            ]
+        });
+        let catalog = json!({
+            "device_id": "test",
+            "profiles": super::super::transport::PROFILES
+                .iter()
+                .map(|k| json!({"key": k, "status": "ready"}))
+                .collect::<Vec<_>>()
+        });
+        (
+            serde_json::to_vec(&catalog).unwrap(),
+            serde_json::to_vec(&policy).unwrap(),
+            serde_json::to_vec(&dial).unwrap(),
+        )
+    }
+
+    #[test]
+    fn tun_refresh_worker_swaps_policy_in_place_and_blocks_private_prefix_drift() {
+        use super::super::refresh::{core_link, Outcome, RefreshControl, RefreshRoute};
+        let (cat, pol1, dial) = doc_fixture(&["10.77.0.0/24"], None);
+        let docs1 = super::super::Documents { policy: pol1.clone(), dial: dial.clone() };
+        let pair1 = docs1.pair("test", "global-full").unwrap();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("/v1/profiles".to_owned(), cat);
+        map.insert("/v1/profiles/policy/global-full".to_owned(), pol1);
+        map.insert("/v1/profiles/sing-box/global-full".to_owned(), dial);
+        let transport = Arc::new(MapTransport(std::sync::Mutex::new(map)));
+        let source = super::super::Source::new("https://publisher.invalid", "tok".into())
+            .unwrap()
+            .via(transport.clone());
+        let control = RefreshControl::new(RefreshRoute::System, Some(docs1.revision()));
+        let worker = RefreshWorker {
+            source,
+            device: "test".into(),
+            profile: "global-full".into(),
+            control: Arc::clone(&control),
+            link: core_link(),
+            exe: std::path::PathBuf::from("/nonexistent/sing-box"),
+            identity: Arc::new(std::sync::Mutex::new(pair1.dial_identity())),
+            egress: (None, None),
+            wg_check: None,
+            pinned_prefixes: Some(pair1.policy().private_prefixes()),
+        };
+
+        // 1. Same revision -> Unchanged (Ok(None)).
+        assert!(worker.candidate().unwrap().is_none());
+
+        // 2. Policy rule changed, same private_prefixes & dial_identity -> in-place swap (staged == None).
+        let (_, pol2, _) = doc_fixture(&["10.77.0.0/24"], Some("direct.example"));
+        transport
+            .0
+            .lock()
+            .unwrap()
+            .insert("/v1/profiles/policy/global-full".to_owned(), pol2);
+        let cand = worker.candidate().unwrap().expect("expected in-place policy candidate");
+        assert!(cand.staged.is_none());
+        assert_ne!(cand.revision, docs1.revision());
+
+        // 3. Private prefixes changed while TUN active -> RestartRequired (refuses silent route drift).
+        let (_, pol3, _) = doc_fixture(&["10.77.0.0/24", "10.88.0.0/16"], None);
+        transport
+            .0
+            .lock()
+            .unwrap()
+            .insert("/v1/profiles/policy/global-full".to_owned(), pol3);
+        let (outcome, detail) = worker.candidate().err().expect("expected RestartRequired");
+        assert_eq!(outcome, Outcome::RestartRequired);
+        assert!(detail.contains("10.88.0.0/16"), "{detail}");
+
+        // 4. Switching refresh route on the control is observed immediately.
+        control.set_route(RefreshRoute::Uplink);
+        assert_eq!(control.route(), RefreshRoute::Uplink);
+        let (outcome, detail) = worker.candidate().err().expect("uplink route needs running core");
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(detail.contains("uplink-bound refresh unavailable"), "{detail}");
     }
 }

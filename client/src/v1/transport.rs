@@ -12,7 +12,7 @@ pub const PROFILES: [&str; 6] = [
 ];
 
 #[derive(Debug)]
-enum FetchError {
+pub(super) enum FetchError {
     Static(&'static str),
     Body(&'static str, String),
     Validation(super::projection::ProjectionError),
@@ -23,13 +23,13 @@ impl From<&'static str> for FetchError {
     }
 }
 impl FetchError {
-    fn brief(self) -> &'static str {
+    pub(super) fn brief(self) -> &'static str {
         match self {
             Self::Validation(e) => e.brief(),
             Self::Static(s) | Self::Body(s, _) => s,
         }
     }
-    fn detail(self) -> String {
+    pub(super) fn detail(self) -> String {
         match self {
             Self::Static(s) => s.into(),
             Self::Validation(e) => e.detail(),
@@ -87,10 +87,73 @@ fn retry_only_interrupted_downloads() {
     .is_err());
 }
 
+/// How one authenticated GET reaches the publisher. The default rides the OS
+/// network stack; the refresh worker may swap in an uplink-bound transport.
+pub(super) trait Transport: Send + Sync {
+    fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError>;
+}
+
+/// System-routed HTTPS via ureq (rustls + webpki roots, no redirects).
+struct SystemTransport(ureq::Agent);
+
+impl SystemTransport {
+    fn new(timeout: Duration) -> Self {
+        Self(ureq::AgentBuilder::new().redirects(0).timeout(timeout).build())
+    }
+}
+
+impl Transport for SystemTransport {
+    fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
+        let start = std::time::Instant::now();
+        let response = self
+            .0
+            .get(url.as_str())
+            .set("Authorization", &format!("Bearer {bearer}"))
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(401 | 403, _) => "API access denied",
+                _ => "API request failed",
+            })?;
+        if response.status() != 200 {
+            return Err("unexpected API status".into());
+        }
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(limit + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| {
+                let reason = match e.kind() {
+                    std::io::ErrorKind::TimedOut => "API response read timed out",
+                    std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe => {
+                        "API response connection interrupted before EOF"
+                    }
+                    _ => "API response read failed",
+                };
+                FetchError::Body(
+                    reason,
+                    format!(
+                        "{reason}: GET {}, HTTP 200, {} bytes received, {} ms elapsed",
+                        url.path(),
+                        body.len(),
+                        start.elapsed().as_millis()
+                    ),
+                )
+            })?;
+        if body.len() as u64 > limit {
+            return Err("response too large".into());
+        }
+        Ok(body)
+    }
+}
+
 pub struct Source {
     base: Url,
     key: String,
-    http: ureq::Agent,
+    transport: std::sync::Arc<dyn Transport>,
 }
 fn is_policy_dial_skew(err: &FetchError) -> bool {
     matches!(
@@ -103,14 +166,44 @@ fn is_policy_dial_skew(err: &FetchError) -> bool {
     )
 }
 
+/// Raw policy + dial documents exactly as published, kept for the offline cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Documents {
+    pub(super) policy: Vec<u8>,
+    pub(super) dial: Vec<u8>,
+}
+
+impl Documents {
+    /// Short content fingerprint used as the profile revision.
+    pub fn revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut h = Sha256::new();
+        for part in [&self.policy, &self.dial] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        let mut out = String::with_capacity(12);
+        for b in &h.finalize()[..6] {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+    pub fn pair(&self, device: &str, profile: &str) -> Result<Pair, String> {
+        Pair::parse_detail(&self.policy, &self.dial, device, profile).map_err(|e| e.detail())
+    }
+}
+
 impl Source {
     #[cfg(test)]
     pub(super) fn test_trust(&mut self, tls: std::sync::Arc<rustls::ClientConfig>) {
-        self.http = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(5))
-            .tls_config(tls)
-            .build();
+        self.transport = std::sync::Arc::new(SystemTransport(
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout(Duration::from_secs(5))
+                .tls_config(tls)
+                .build(),
+        ));
     }
     pub fn new(base: &str, key: String) -> Result<Self, &'static str> {
         let mut base = Url::parse(base).map_err(|_| "invalid API URL")?;
@@ -136,60 +229,28 @@ impl Source {
         Ok(Self {
             base,
             key,
-            http: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(Duration::from_secs(60))
-                .build(),
+            transport: std::sync::Arc::new(SystemTransport::new(Duration::from_secs(60))),
         })
+    }
+    /// The same publisher and credential reached through another transport.
+    pub(super) fn via(&self, transport: std::sync::Arc<dyn Transport>) -> Self {
+        Self {
+            base: self.base.clone(),
+            key: self.key.clone(),
+            transport,
+        }
+    }
+    /// The same publisher over the same (system) transport.
+    pub(super) fn duplicate(&self) -> Self {
+        self.via(std::sync::Arc::clone(&self.transport))
     }
     fn get(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
         retry_body_read(|| self.get_once(suffix), std::thread::sleep)
     }
     fn get_once(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
         const LIMIT: u64 = 32 * 1024 * 1024;
-        let start = std::time::Instant::now();
         let url = self.base.join(suffix).map_err(|_| "invalid endpoint")?;
-        let response = self
-            .http
-            .get(url.as_str())
-            .set("Authorization", &format!("Bearer {}", self.key))
-            .call()
-            .map_err(|e| match e {
-                ureq::Error::Status(401 | 403, _) => "API access denied",
-                _ => "API request failed",
-            })?;
-        if response.status() != 200 {
-            return Err("unexpected API status".into());
-        }
-        let mut body = Vec::new();
-        response
-            .into_reader()
-            .take(LIMIT + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| {
-                let reason = match e.kind() {
-                    std::io::ErrorKind::TimedOut => "API response read timed out",
-                    std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe => {
-                        "API response connection interrupted before EOF"
-                    }
-                    _ => "API response read failed",
-                };
-                FetchError::Body(
-                    reason,
-                    format!(
-                        "{reason}: GET {suffix}, HTTP 200, {} bytes received, {} ms elapsed",
-                        body.len(),
-                        start.elapsed().as_millis()
-                    ),
-                )
-            })?;
-        if body.len() as u64 > LIMIT {
-            return Err("response too large".into());
-        }
-        Ok(body)
+        self.transport.get(&url, &self.key, LIMIT)
     }
     pub fn catalog(&self) -> Result<Catalog, &'static str> {
         Catalog::parse(&self.get("profiles").map_err(FetchError::brief)?)
@@ -233,16 +294,23 @@ impl Source {
         self.fetch_pair(device, profile).map_err(FetchError::detail)
     }
     fn fetch_pair(&self, device: &str, profile: &str) -> Result<Pair, FetchError> {
+        self.fetch_documents(device, profile).map(|(pair, _)| pair)
+    }
+    /// Fetches and validates one profile, returning the pair and its raw documents.
+    fn fetch_documents(&self, device: &str, profile: &str) -> Result<(Pair, Documents), FetchError> {
         if !PROFILES.contains(&profile) {
             return Err("unknown profile".into());
         }
         let fetch = || {
-            Pair::parse_detail(
-                &self.get(&format!("profiles/policy/{profile}"))?,
-                &self.get(&format!("profiles/sing-box/{profile}"))?,
-                device,
-                profile,
-            ).map_err(|e| match e { super::projection::ProjectionError::Other(s) => FetchError::Static(s), other => FetchError::Validation(other) })
+            let docs = Documents {
+                policy: self.get(&format!("profiles/policy/{profile}"))?,
+                dial: self.get(&format!("profiles/sing-box/{profile}"))?,
+            };
+            let pair = Pair::parse_detail(&docs.policy, &docs.dial, device, profile).map_err(|e| match e {
+                super::projection::ProjectionError::Other(s) => FetchError::Static(s),
+                other => FetchError::Validation(other),
+            })?;
+            Ok((pair, docs))
         };
         match fetch() {
             Err(e) if is_policy_dial_skew(&e) => {
@@ -251,6 +319,11 @@ impl Source {
             }
             result => result,
         }
+    }
+    /// Ready check plus documents, with a human-readable error.
+    pub fn ready_documents(&self, device: &str, profile: &str) -> Result<(Pair, Documents), String> {
+        self.catalog_detail()?.require_ready(device, profile)?;
+        self.fetch_documents(device, profile).map_err(FetchError::detail)
     }
     pub fn wireguard(&self) -> Result<WireGuard, &'static str> {
         WireGuard::parse(
@@ -380,11 +453,7 @@ fn publisher_https_ready_pair() {
         "local-fixture".into(),
     )
     .unwrap();
-    source.http = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(5))
-        .tls_config(Arc::new(client))
-        .build();
+    source.test_trust(Arc::new(client));
     let preview = super::desktop::preview(&source).unwrap();
     assert_eq!(preview["device"], "device-1");
     assert_eq!(preview["wg"], true);

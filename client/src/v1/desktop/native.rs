@@ -223,9 +223,18 @@ pub fn service_run(
         }
     } else {
         let observed = binding(&i)?;
-        let pair = source
-            .ready_pair(&i.device, &i.preferences.profile)?
-            .with_egress_families(observed.name(), observed.families())?;
+        let store: Arc<dyn crate::v1::refresh::ProfileStore> = Arc::new(
+            crate::v1::refresh::SealedFileStore::new(
+                root().map_err(|_| "protected root unavailable")?.join("private/profile-cache"),
+                crypto,
+            ),
+        );
+        let (pair, origin) = crate::v1::refresh::fetch_or_cached(&source, &i.device, &i.preferences.profile, Some(store.as_ref()))
+            .map_err(|e| {
+                crate::v1::diagnostics::path_note(&e);
+                "profile unavailable from the publisher and no verified offline copy is cached"
+            })?;
+        let pair = pair.with_egress_families(observed.name(), observed.families())?;
         let b = if i.preferences.tun_enabled() {
             Some(observed)
         } else {
@@ -234,6 +243,12 @@ pub fn service_run(
         let helper = b.as_ref().map(|b| b.helper().to_owned());
         let password = crypto(&i.password, false).map_err(|_| "local credential unavailable")?;
         let pipe = marko_windows_selector_pipe::Pipe::new(&i.operator_sid)?;
+        let control = crate::v1::refresh::RefreshControl::new(i.preferences.refresh_route, Some(origin.revision().to_owned()));
+        if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
+            control.record(crate::v1::refresh::Outcome::OfflineFallback, None, reason.clone());
+        }
+        let refresh = crate::v1::forward::Refresh::new(source, i.device, i.preferences.profile, control)
+            .with_store(Some(store));
         crate::v1::forward::supervise_bound(
             pair,
             &exe,
@@ -241,7 +256,7 @@ pub fn service_run(
             Some(crate::v1::forward::IngressAuth::parse(&password)?),
             Some(pipe),
             helper.as_deref(),
-            Some((source, i.device, i.preferences.profile)),
+            Some(refresh),
             stop,
             ready,
             b,
@@ -268,9 +283,36 @@ fn read_failure(name: &str) -> String {
 fn request(req: Request) -> Result<Value, String> {
     let mut i = load()?;
     match req {
-        Request::Status => Ok(
-            json!({"forward":format!("{:?}",status(FORWARD)?),"wg":format!("{:?}",status(WG)?),"wg_configured":i.wg,"preferences":i.preferences,"device":i.device,"port":i.port,"forward_error":last_failure(FORWARD),"wg_error":last_failure(WG)}),
-        ),
+        Request::Status => {
+            let fwd_state = status(FORWARD)?;
+            let refresh: Option<Value> = if fwd_state == ServiceState::Running {
+                selector(br#"{"op":"refresh_status"}"#)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+            } else {
+                None
+            };
+            Ok(json!({
+                "forward": format!("{fwd_state:?}"),
+                "wg": format!("{:?}", status(WG)?),
+                "wg_configured": i.wg,
+                "preferences": i.preferences,
+                "device": i.device,
+                "port": i.port,
+                "refresh": refresh,
+                "forward_error": last_failure(FORWARD),
+                "wg_error": last_failure(WG),
+            }))
+        }
+        Request::Reload => {
+            if status(FORWARD)? != ServiceState::Running {
+                return Err("Forward service is not running".into());
+            }
+            if selector(br#"{"op":"reload"}"#)? != b"ok" {
+                return Err("Forward configuration reload was rejected".into());
+            }
+            Ok(json!("Configuration reload requested for Forward service"))
+        }
         Request::Topology => topology(&bin("marko-capture.exe")?),
         Request::StopForward => {
             super::lifecycle::stop(

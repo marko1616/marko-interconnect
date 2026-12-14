@@ -6,7 +6,7 @@ mod json_boundary;
 mod probe;
 pub use contract::{
     Credentials, MixedListenerConfig, Mode, ObservedProcess, PortableBrokerStage, Preferences,
-    ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, Request, RuntimeState,
+    ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, RefreshRoute, Request, RuntimeState,
     VerifiedMixedListener, VerifiedPreferences,
 };
 
@@ -472,7 +472,7 @@ pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
         Some("set_capture_retries") => &["op", "retries"],
         Some(
             "status" | "topology" | "start" | "stop_forward" | "start_wg" | "stop_wg" | "stop_all"
-            | "restart_capture" | "nodes" | "proxy_access",
+            | "restart_capture" | "nodes" | "proxy_access" | "reload",
         ) => &["op"],
         _ => return Err("unknown control operation"),
     };
@@ -520,6 +520,7 @@ mod tests {
             tun_capture: Some(true),
             uplink: "tun0".into(),
             mixed: MixedListenerConfig::default(),
+            refresh_route: Default::default(),
         };
         assert!(VerifiedPreferences::validate(p, &["vEthernet (Bridge)".into()]).is_err());
     }
@@ -661,6 +662,7 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
                 tun_capture: Some(false),
                 uplink: name.clone(),
                 mixed: MixedListenerConfig::default(),
+                refresh_route: Default::default(),
             },
             &candidates
         )
@@ -673,6 +675,7 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
             tun_capture: Some(true),
             uplink: "tun0".into(),
             mixed: MixedListenerConfig::default(),
+            refresh_route: Default::default(),
         },
         &candidates
     )
@@ -941,4 +944,28 @@ fn orphan_recovery_evaluation_never_reports_false_success() {
     let eval_missing = evaluate_orphan_recovery(&targets, &[], &[]);
     assert!(eval_missing.cleaned.is_empty());
     assert_eq!(eval_missing.failures.len(), 1);
+}
+
+#[test]
+fn preferences_refresh_route_defaults_and_reload_request_parses() {
+    let legacy: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.refresh_route, RefreshRoute::Uplink);
+
+    let sys: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_route":"system"}"#,
+    )
+    .unwrap();
+    assert_eq!(sys.refresh_route, RefreshRoute::System);
+
+    let up: Preferences = serde_json::from_str(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet","refresh_route":"uplink"}"#,
+    )
+    .unwrap();
+    assert_eq!(up.refresh_route, RefreshRoute::Uplink);
+
+    assert!(matches!(parse_request(br#"{"op":"reload"}"#), Ok(Request::Reload)));
+    assert!(parse_request(br#"{"op":"reload","extra":1}"#).is_err());
 }

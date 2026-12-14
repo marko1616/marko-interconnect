@@ -28,6 +28,18 @@ pub struct VerifiedMixedListener {
     pub(super) auth_required: bool,
 }
 
+/// Path of background config refresh requests to the publisher.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshRoute {
+    /// Pinned to the selected uplink via Forward's bound direct outbound:
+    /// bypasses TUN capture and the FakeIP resolver.
+    #[default]
+    Uplink,
+    /// OS routing; with TUN capture on this is policy-routed through Forward.
+    System,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
@@ -39,6 +51,9 @@ pub struct Preferences {
     pub uplink: String,
     #[serde(default = "super::legacy_mixed")]
     pub mixed: MixedListenerConfig,
+    /// Path of background config refresh requests (see `v1::refresh`).
+    #[serde(default)]
+    pub refresh_route: RefreshRoute,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +79,8 @@ pub enum Request {
     },
     Nodes,
     ProxyAccess,
+    /// Refresh the profile (and WireGuard config) now instead of at the next period.
+    Reload,
 }
 
 pub struct Credentials {
