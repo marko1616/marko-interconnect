@@ -21,11 +21,14 @@ client/                      Rust client workspace
   src/contracts/             Opaque types, typestate transitions, restrictive traits
   src/implementation/        Filesystem, network, and core process implementations
   src/v1/                    Windows portable runtime: forwarder, UDP relay, DNS, egress binding,
-                             capture supervisor, diagnostics, desktop broker/launcher
+                             capture supervisor, refresh/cache, WireGuard supervisor, desktop broker
     flow.rs                  Per-flow planning: FakeIP restore, domain hints, policy decision
+    http1.rs                 Bounded HTTP/1.1 framing shared by DoH and uplink-bound refresh
+    refresh.rs               TUN-safe refresh control, DPAPI profile cache, uplink-bound HTTPS transport
+    wg.rs                    Native wireguard-go subprocess client and in-place reconfigure supervisor
     sniff/                   Pure HTTP Host / TLS SNI / QUIC Initial SNI parsers
     dns/                     FakeIP table, DoH transport, TTL response cache, reverse map
-  capture/                   Go Wintun packet capture + Windows TCP/UDP process lookup
+  capture/                   Go Wintun packet capture, native wireguard-go engine (`wgengine/`), and process lookup
   interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
   tests/                     Rust contract/integration tests and static wiring checks
@@ -45,7 +48,14 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 - **Independent subsystems**:
   - **Forward** runs an isolated `sing-box` outbound core + Rust policy forwarder (`127.0.0.1:10808` mixed HTTP/SOCKS5 listener always active while Forward runs).
   - **TUN Capture** (`marko-capture.exe`) connects to Forward over a dedicated loopback TCP+UDP bridge with a per-session ephemeral 48-hex secret. If TUN exits, Forward's mixed proxy and WireGuard stay up.
-  - **WireGuard** runs its own isolated `sing-box` process and system interface, independent of Forward start/stop.
+  - **WireGuard** runs a native Go `wireguard-go` engine embedded in `marko-capture.exe --wg` (driven over JSONL stdin/stdout), creating an `InterconnWG` Wintun adapter (`wg0`) with incremental `winipcfg` address/route/MTU updates and `BindSocketToInterface4/6` uplink pinning. Peer, endpoint, AllowedIP, and uplink changes apply in place via UAPI `IpcSet` without tearing down `wg0`, and DDNS peer hosts are re-resolved over an uplink-bound bootstrap DoH dialer (updating endpoints only when DNS moves, preserving roaming). Stopping Forward keeps WireGuard connected.
+- **TUN-safe hot-reload, offline cache, and selectable refresh route (`refresh.rs`, `forward.rs`)**:
+  - Background 60 s refresh and manual `Reload` run even while TUN capture is active:
+    - Policy/rule/node changes with the same `dial_identity` swap in place in memory without restarting `sing-box` or TUN.
+    - `dial_identity` changes stage and probe a candidate `sing-box` core off the traffic path, then swap atomically without restarting `marko-capture.exe`, Wintun, or OS routes.
+    - `private_prefixes` changes while TUN is active refuse silent route drift, emit `restart_required`, and keep existing TUN routes until the user restarts/applies Forward.
+  - The last verified `(policy, dial)` documents are persisted DPAPI-sealed (`data/profile-cache/` in portable mode, `private/profile-cache/` in service mode) so startup can fall back (`offline_fallback`) when the publisher is unreachable.
+  - Background refresh supports two selectable routes in Settings: `uplink` (default: HTTPS pinned to the selected physical uplink through Forward's bound `direct` outbound, bypassing TUN and FakeIP) and `system` (OS routing / policy-routed through TUN).
 - **Diagnostics never break traffic**: Background uplink probes run off the traffic path; log verbosity never alters runtime behavior.
 
 ### 3. Domain Hints for IP-Only Flows (`client/src/v1/flow.rs`, `sniff/`, `dns/`)

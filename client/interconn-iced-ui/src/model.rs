@@ -429,6 +429,126 @@ impl std::fmt::Display for RendererChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefreshRouteChoice {
+    #[default]
+    Uplink,
+    System,
+}
+
+impl RefreshRouteChoice {
+    pub const ALL: [RefreshRouteChoice; 2] = [
+        RefreshRouteChoice::Uplink,
+        RefreshRouteChoice::System,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Uplink => "uplink",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => Self::System,
+            _ => Self::Uplink,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Uplink => "Uplink (Bypass TUN)",
+            Self::System => "System / Policy (Via TUN)",
+        }
+    }
+}
+
+impl std::fmt::Display for RefreshRouteChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uplink => f.write_str("Pinned to Uplink (Bypass TUN)"),
+            Self::System => f.write_str("System / Policy Routed (Via TUN)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefreshState {
+    pub route: String,
+    pub outcome: String,
+    pub revision: String,
+    pub detail: String,
+    pub last_attempt_ms: u64,
+    pub last_applied_ms: u64,
+    pub in_progress: bool,
+}
+
+impl RefreshState {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            route: obj
+                .get("route")
+                .and_then(Value::as_str)
+                .unwrap_or("uplink")
+                .to_owned(),
+            outcome: obj
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_owned(),
+            revision: obj
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            detail: obj
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            last_attempt_ms: obj.get("last_attempt_ms").and_then(Value::as_u64).unwrap_or(0),
+            last_applied_ms: obj.get("last_applied_ms").and_then(Value::as_u64).unwrap_or(0),
+            in_progress: obj.get("in_progress").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    pub fn outcome_label(&self) -> &'static str {
+        if self.in_progress {
+            return "Reloading…";
+        }
+        match self.outcome.as_str() {
+            "applied" => "Updated",
+            "unchanged" => "Up to date",
+            "offline_fallback" => "Offline cache",
+            "restart_required" => "Restart needed",
+            "failed" => "Refresh failed",
+            _ => "Ready",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.revision.is_empty() {
+            parts.push(format!("rev {}", self.revision));
+        }
+        parts.push(self.outcome_label().to_owned());
+        parts.push(RefreshRouteChoice::from_key(&self.route).short_label().to_owned());
+        let ts = if self.last_attempt_ms > 0 {
+            self.last_attempt_ms
+        } else {
+            self.last_applied_ms
+        };
+        if ts > 0 {
+            let hms = format_utc_hms_from_ms(ts);
+            let short = hms.split('.').next().unwrap_or(&hms);
+            parts.push(format!("{short} UTC"));
+        }
+        parts.join(" · ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftSettings {
     #[serde(default)]
@@ -443,6 +563,8 @@ pub struct DraftSettings {
     pub mono_font: String,
     #[serde(default)]
     pub renderer: String,
+    #[serde(default)]
+    pub refresh_route: String,
     #[serde(default)]
     pub mixed: DraftMixed,
 }
@@ -492,9 +614,37 @@ impl Default for DraftSettings {
             tun_capture: false,
             mono_font: "jetbrains".into(),
             renderer: "auto".into(),
+            refresh_route: "uplink".into(),
             mixed: DraftMixed::default(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_route_and_state_round_trip() {
+    for choice in RefreshRouteChoice::ALL {
+        assert_eq!(RefreshRouteChoice::from_key(choice.key()), choice);
+    }
+    assert_eq!(RefreshRouteChoice::from_key(""), RefreshRouteChoice::Uplink);
+    assert_eq!(RefreshRouteChoice::from_key("unknown"), RefreshRouteChoice::Uplink);
+    let st = RefreshState::parse(&serde_json::json!({
+        "route": "system",
+        "outcome": "offline_fallback",
+        "revision": "0123456789ab",
+        "detail": "publisher unreachable",
+        "last_attempt_ms": 0,
+        "last_applied_ms": 3_661_000,
+        "in_progress": false
+    }))
+    .expect("valid refresh state");
+    assert_eq!(st.outcome_label(), "Offline cache");
+    let line = st.summary();
+    assert!(line.contains("rev 0123456789ab"), "{line}");
+    assert!(line.contains("Offline cache"), "{line}");
+    assert!(line.contains("System / Policy"), "{line}");
+    assert!(line.contains("01:01:01 UTC"), "{line}");
+    assert!(RefreshState::parse(&serde_json::Value::Null).is_none());
 }
 
 #[cfg(test)]

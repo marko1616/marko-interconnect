@@ -97,6 +97,11 @@ pub fn load_draft(exe: &Path) -> DraftSettings {
             d.renderer = s.to_owned();
         }
     }
+    if let Some(s) = v["refresh_route"].as_str() {
+        if !s.is_empty() {
+            d.refresh_route = s.to_owned();
+        }
+    }
     d.tun_capture = v["tun_capture"]
         .as_bool()
         .unwrap_or_else(|| v["mode"].as_str() == Some("capture"));
@@ -149,6 +154,7 @@ pub fn save_draft(exe: &Path, draft: &DraftSettings) -> Result<(), String> {
             "tun_capture": draft.tun_capture,
             "mono_font": draft.mono_font,
             "renderer": draft.renderer,
+            "refresh_route": draft.refresh_route,
             "mixed": {
                 "listen_addr": draft.mixed.listen_addr.trim(),
                 "port": draft.mixed.port,

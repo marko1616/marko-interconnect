@@ -19,8 +19,8 @@ use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task,
 use model::{
     format_bytes, format_duration_ms, format_rate, now_epoch_ms,
     parse_candidates, validate_mixed_inputs, DebugInspectReport, DraftMixed, DraftSettings,
-    LogEntry, LogLevel, NavPage, RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot,
-    UplinkCandidate,
+    LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState, RendererChoice, SelectorNodes,
+    TrafficFilter, TrafficSnapshot, UplinkCandidate,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -73,6 +73,8 @@ enum Message {
     ProfileSelected(String),
     UplinkSelected(UplinkCandidate),
     TunToggled(bool),
+    RefreshRouteSelected(RefreshRouteChoice),
+    ReloadConfig,
     ListenIpChanged(String),
     ListenPortChanged(String),
     AllowLanToggled(bool),
@@ -226,6 +228,10 @@ struct InterconnApp {
     selected_profile: String,
     selected_uplink: Option<UplinkCandidate>,
     tun_capture: bool,
+    refresh_route: RefreshRouteChoice,
+    forward_refresh: Option<RefreshState>,
+    wg_refresh: Option<RefreshState>,
+    last_refresh_revision: String,
     listen_addr: String,
     listen_port: String,
     allow_lan: bool,
@@ -293,6 +299,7 @@ impl InterconnApp {
         let draft = backend::load_draft(&exe);
         let saved_level = LogLevel::parse(&backend::load_view_log_level(&exe));
         let saved_renderer = RendererChoice::from_key(&draft.renderer);
+        let saved_refresh_route = RefreshRouteChoice::from_key(&draft.refresh_route);
 
         let mut app = Self {
             exe: exe.clone(),
@@ -343,6 +350,10 @@ impl InterconnApp {
             },
             selected_uplink: None,
             tun_capture: draft.tun_capture,
+            refresh_route: saved_refresh_route,
+            forward_refresh: None,
+            wg_refresh: None,
+            last_refresh_revision: String::new(),
             listen_addr: draft.mixed.listen_addr.clone(),
             listen_port: draft.mixed.port.to_string(),
             allow_lan: draft.mixed.allow_lan,
@@ -436,6 +447,7 @@ impl InterconnApp {
             tun_capture: self.tun_capture,
             mono_font: self.mono_font.key().to_owned(),
             renderer: self.renderer_choice.key().to_owned(),
+            refresh_route: self.refresh_route.key().to_owned(),
             mixed: DraftMixed {
                 listen_addr: self.listen_addr.clone(),
                 port,
@@ -468,6 +480,7 @@ impl InterconnApp {
             "mode": if self.tun_capture { "capture" } else { "proxy" },
             "tun_capture": self.tun_capture,
             "uplink": uplink.name,
+            "refresh_route": self.refresh_route.key(),
             "mixed": {
                 "listen_addr": addr,
                 "port": port,
@@ -859,6 +872,21 @@ impl InterconnApp {
                 self.dirty = self.installed;
                 self.persist_draft();
                 Task::none()
+            }
+            Message::RefreshRouteSelected(choice) => {
+                if self.refresh_route != choice {
+                    self.refresh_route = choice;
+                    self.dirty = self.installed;
+                    self.persist_draft();
+                }
+                Task::none()
+            }
+            Message::ReloadConfig => {
+                if self.busy_label.is_some() || (!self.forward_running && !self.wg_running) {
+                    return Task::none();
+                }
+                self.busy_label = Some("Requesting configuration reload from publisher…".into());
+                self.spawn_portable_or_service("control", json!({"op": "reload"}), "reload", false)
             }
             Message::ListenIpChanged(v) => {
                 self.listen_addr = v;
@@ -1661,6 +1689,7 @@ impl InterconnApp {
                 }
                 let was_running = self.forward_running;
                 let start = Instant::now();
+                let prev_rev = self.last_refresh_revision.clone();
                 self.apply_status(&v);
                 self.list_update_us = start.elapsed().as_micros();
                 self.status_samples += 1;
@@ -1670,7 +1699,9 @@ impl InterconnApp {
                         status_elapsed.map_or(0, |d| d.as_millis()), self.list_update_us,
                         self.traffic.connections.len(), self.logs.len()));
                 }
-                if self.forward_running && (self.nodes.is_none() || !was_running) {
+                let rev_changed = !self.last_refresh_revision.is_empty()
+                    && self.last_refresh_revision != prev_rev;
+                if self.forward_running && (self.nodes.is_none() || !was_running || rev_changed) {
                     return self.spawn_portable_or_service(
                         "control",
                         json!({"op": "nodes"}),
@@ -1681,6 +1712,20 @@ impl InterconnApp {
                     self.nodes = None;
                     self.refresh_traffic_rows();
                 }
+            }
+            "reload" => {
+                let msg = v
+                    .as_str()
+                    .unwrap_or("Configuration reload requested")
+                    .to_owned();
+                self.push_local_log(LogLevel::Info, "refresh", "reload.requested", msg.clone());
+                self.banner = Some((BannerKind::Info, "Reload Requested".into(), msg));
+                return self.spawn_portable_or_service(
+                    "control",
+                    json!({"op": "status"}),
+                    "status",
+                    false,
+                );
             }
             "capture-debug" => return self.spawn_portable_or_service("control", json!({"op":"status"}), "status", false),
             "debug-inspect" => {
@@ -1801,6 +1846,13 @@ impl InterconnApp {
             .unwrap_or(self.forward_running && tun_enabled);
         self.mixed_running = v["mixed_running"].as_bool().unwrap_or(self.forward_running);
         self.capture_adapter = v["capture_adapter"].as_str().unwrap_or("").to_owned();
+        self.forward_refresh = RefreshState::parse(&v["refresh"]);
+        self.wg_refresh = RefreshState::parse(&v["wg_refresh"]);
+        if let Some(ref r) = self.forward_refresh {
+            if !r.revision.is_empty() {
+                self.last_refresh_revision = r.revision.clone();
+            }
+        }
         let capture = &v["capture_status"];
         let previous_capture_phase = std::mem::replace(&mut self.capture_phase, capture["phase"].as_str().unwrap_or("").to_owned());
         self.capture_detail = capture["detail"].as_str().unwrap_or("").to_owned();
@@ -1864,6 +1916,9 @@ impl InterconnApp {
                 if let Some(found) = self.candidates.iter().find(|c| c.name == up_name) {
                     self.selected_uplink = Some(found.clone());
                 }
+            }
+            if let Some(rr) = prefs["refresh_route"].as_str() {
+                self.refresh_route = RefreshRouteChoice::from_key(rr);
             }
         }
 
@@ -2262,6 +2317,73 @@ impl InterconnApp {
             stack = stack.push(container(text(notice).size(12)).width(Length::Fill)
                 .padding(12).style(theme::banner_container(p, BannerKind::Warning)));
         }
+        if let Some(ref r) = self.forward_refresh {
+            if self.forward_running && r.outcome == "restart_required" {
+                any = true;
+                let mut restart_btn = button(text("Apply / Restart Forward").size(12))
+                    .padding(Padding::from([6, 12]))
+                    .style(theme::primary_btn(p));
+                if self.busy_label.is_none() {
+                    restart_btn = restart_btn.on_press(Message::ApplySettings);
+                }
+                stack = stack.push(
+                    container(
+                        row![
+                            column![
+                                text("TUN Routes Require Forward Restart")
+                                    .size(13)
+                                    .font(font_ui(Weight::Semibold)),
+                                text(if r.detail.is_empty() {
+                                    "Private network prefixes changed while TUN capture is active. Existing TUN routes were kept to avoid silent route drift."
+                                } else {
+                                    &r.detail
+                                })
+                                .size(12)
+                                .color(p.text_secondary),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            restart_btn,
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([10, 14]))
+                    .style(theme::banner_container(p, BannerKind::Warning)),
+                );
+            }
+        }
+        if let Some(ref r) = self.wg_refresh {
+            if self.wg_running && r.outcome == "restart_required" {
+                any = true;
+                stack = stack.push(
+                    container(
+                        row![
+                            column![
+                                text("WireGuard Configuration Removed on Server")
+                                    .size(13)
+                                    .font(font_ui(Weight::Semibold)),
+                                text(if r.detail.is_empty() {
+                                    "WireGuard is no longer configured for this device; stop WireGuard to remove wg0."
+                                } else {
+                                    &r.detail
+                                })
+                                .size(12)
+                                .color(p.text_secondary),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding(Padding::from([10, 14]))
+                    .style(theme::banner_container(p, BannerKind::Warning)),
+                );
+            }
+        }
         if let Some((kind, ref title, ref body)) = self.banner {
             any = true;
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
@@ -2647,6 +2769,21 @@ impl InterconnApp {
 
         // State-driven primary CTA (never mix Start with 3 Stops!)
         let mut primary_controls = row![].spacing(8).align_y(Alignment::Center);
+        let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress)
+            || self.wg_refresh.as_ref().is_some_and(|r| r.in_progress);
+        if self.forward_running || self.wg_running {
+            let mut reload_btn = button(text(if reloading {
+                "Reloading…"
+            } else {
+                "Reload Config"
+            }).size(13))
+            .padding(Padding::from([9, 14]))
+            .style(theme::secondary_btn(p));
+            if self.busy_label.is_none() && !reloading {
+                reload_btn = reload_btn.on_press(Message::ReloadConfig);
+            }
+            primary_controls = primary_controls.push(reload_btn);
+        }
         if self.forward_running {
             let mut stop_btn = button(text(if self.wg_running {
                 "Stop Forward (Keep WG)"
@@ -2697,6 +2834,24 @@ impl InterconnApp {
                     text(format!("Uplink: {uplink_short}"))
                         .size(12)
                         .color(p.text_secondary),
+                    {
+                        let (line, color) = match self.forward_refresh.as_ref().filter(|_| self.forward_running) {
+                            Some(r) => {
+                                let c = match r.outcome.as_str() {
+                                    "offline_fallback" | "restart_required" => p.warning,
+                                    "failed" => p.danger,
+                                    "applied" => p.success,
+                                    _ => p.text_muted,
+                                };
+                                (format!("Config: {}", r.summary()), c)
+                            }
+                            None => (
+                                format!("Refresh route: {}", self.refresh_route.short_label()),
+                                p.text_muted,
+                            ),
+                        };
+                        text(line).size(11).color(color)
+                    },
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -2776,9 +2931,15 @@ impl InterconnApp {
                         container(Space::new(8, 8)).style(theme::status_dot(wg_dot)),
                         text("WireGuard Intranet").size(13).font(font_ui(Weight::Medium)),
                         text(if self.wg_running {
-                            "Running · stays up when stopping Forward"
+                            match self.wg_refresh.as_ref() {
+                                Some(r) if !r.revision.is_empty() => format!(
+                                    "Running · stays up when stopping Forward · {}",
+                                    r.summary()
+                                ),
+                                _ => "Running · stays up when stopping Forward".into(),
+                            }
                         } else {
-                            "Stopped"
+                            "Stopped".into()
                         })
                         .size(12)
                         .color(p.text_secondary),
@@ -2937,15 +3098,28 @@ impl InterconnApp {
     // PAGE 2: PROXIES (sing-box / Clash Card Grid)
     // -------------------------------------------------------------------------
     fn view_proxies(&self, p: Palette) -> Element<'_, Message> {
+        let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress);
+        let mut reload_btn = button(text(if reloading {
+            "Reloading…"
+        } else {
+            "Reload Config"
+        }).size(12))
+        .padding(Padding::from([8, 12]))
+        .style(theme::secondary_btn(p));
+        if self.busy_label.is_none() && self.forward_running && !reloading {
+            reload_btn = reload_btn.on_press(Message::ReloadConfig);
+        }
         let header = row![
             text("Proxies").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
+            reload_btn,
             text_input("Search nodes...", &self.proxy_search)
                 .on_input(Message::ProxySearchChanged)
                 .padding(8)
                 .width(Length::Fixed(240.0))
                 .style(theme::input_style(p)),
         ]
+        .spacing(10)
         .align_y(Alignment::Center);
 
         let Some(ref nodes) = self.nodes else {
@@ -3543,6 +3717,27 @@ impl InterconnApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
+                column![
+                    text("Background Config Refresh Route")
+                        .size(12)
+                        .color(p.text_secondary),
+                    pick_list(
+                        RefreshRouteChoice::ALL.to_vec(),
+                        Some(self.refresh_route),
+                        Message::RefreshRouteSelected,
+                    )
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
+                    .width(Length::Fill)
+                    .padding(8)
+                    .style(theme::pick_style(p)),
+                    text(match self.refresh_route {
+                        RefreshRouteChoice::Uplink => "Pinned to the selected physical uplink via Forward's bound direct outbound (bypasses TUN & FakeIP). Recommended when the publisher is directly reachable.",
+                        RefreshRouteChoice::System => "Uses Windows system routing; while TUN capture is active, publisher HTTPS follows your active proxy policy (use when the publisher itself requires proxy routing).",
+                    })
+                    .size(11)
+                    .color(p.text_muted),
+                ]
+                .spacing(5),
             ]
             .spacing(12),
         )

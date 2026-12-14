@@ -58,3 +58,4 @@ python3 cli.py up        # 啟動服務
 - [配置 API 參考（`/v1/profiles`）](docs/v1-profiles.md) — Windows v1 策略／出站／WireGuard 接口與 Android SFA 地址。
 - [架構與工程約定](docs/architecture.md) — 模組邊界、Rust 型別契約與測試命令。
 - [已知未定義行為（UB）](docs/undefined-behavior.md) — 已歸檔的路由邊界案例與建議替代方案。
+- [延後功能與 TODO 歸檔](docs/todo.md) — 已評估但暫不實作的項目記錄。

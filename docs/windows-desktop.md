@@ -30,16 +30,21 @@ All three layers are cleanly separated:
   - When **ON**: system traffic is captured through an instance-owned Wintun adapter (`Interconn-<nonce>`) while the local HTTP/SOCKS5 proxy stays active at the same time.
   - Stopping restores normal routing; no OS-level kill switch is installed.
 - **WireGuard Intranet (independent)**
-  - Runs its own isolated `sing-box` instance and system interface. Stopping Forward keeps WireGuard connected.
+  - Runs a native Go `wireguard-go` engine inside `marko-capture.exe --wg` (no second `sing-box.exe`), managing the `wg0` Wintun adapter directly.
+  - Peer, endpoint, route, and uplink changes are applied in place without dropping `wg0` or active SSH sessions, and DDNS peer endpoints re-resolve automatically over the bound uplink. Stopping Forward keeps WireGuard connected.
+- **Hot-Reload & Offline Startup Cache**
+  - Config refreshes automatically every 60 seconds (even with TUN capture active) or immediately via **Reload Config** on the Dashboard or Proxies page.
+  - Rule/node updates apply in place; outbound/dial changes stage and verify a new `sing-box` core before swapping without touching TUN or Wintun; private-network prefix changes prompt a Forward restart instead of silently mutating TUN routes.
+  - The last verified profile is stored DPAPI-encrypted inside `data/profile-cache/` so Forward can still start offline if the publisher is temporarily unreachable.
 
 ## Dashboard, Proxies, Traffic, Logs, and Settings
 
-- **Dashboard**: start/stop Forward and WireGuard, switch profile, toggle TUN, monitor live throughput, and jump to active selectors.
-- **Proxies**: browse selector groups and switch nodes live (verified by read-back from Forward).
+- **Dashboard**: start/stop Forward and WireGuard, click **Reload Config** for an immediate refresh, inspect current profile revision and refresh status (including offline cache fallback), switch profile, toggle TUN, monitor live throughput, and jump to active selectors.
+- **Proxies**: browse selector groups, trigger **Reload Config**, and switch nodes live (verified by read-back from Forward; node lists refresh automatically after hot-reload).
 - **Traffic & Connections**: live throughput graph and connection list covering HTTP, SOCKS5, TUN TCP (`tun`), and TUN UDP (`tun/udp`). Captured TUN connections resolve and display the Windows process name (or `null` if unavailable / non-TUN). Click any row to copy the full connection details; filter by host, route, inbound, or process name.
 - **Logs**: live searchable log stream with level filters (`Error` / `Warn` / `Info` / `Debug` / `Trace`). Click any line to copy it.
 - **Settings**:
-  - Uplink adapter, profile, TUN toggle, and local HTTP/SOCKS5 proxy options.
+  - Uplink adapter, profile, TUN toggle, **Background Config Refresh Route** (`Pinned to Uplink (Bypass TUN)` vs `System / Policy Routed (Via TUN)`), and local HTTP/SOCKS5 proxy options.
   - **Graphics Renderer**: `Auto`, `DirectX 12`, or `Vulkan` via `wgpu` (restart to apply; active GPU/backend is shown underneath and logged at startup, with automatic DX12 WARP fallback when no hardware GPU is present).
   - **Monospace Font**: JetBrains Mono (built-in), Terminess Nerd, or Cascadia Mono.
   - **Debug — TUN Capture**: adjusts the automatic restart budget (default 3 retries per 10 minutes; `0` disables auto-retry) for the current session.

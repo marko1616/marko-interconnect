@@ -58,3 +58,4 @@ Verify readiness by checking `/healthz` for `"ready": true`. Never commit `priva
 - [Profile API Reference (`/v1/profiles`)](docs/v1-profiles.md) — Windows v1 policy/dial/WireGuard endpoints and Android SFA URLs.
 - [Architecture & Engineering Contracts](docs/architecture.md) — module boundaries, Rust type contracts, and test commands.
 - [Known Undefined Behavior (UB)](docs/undefined-behavior.md) — archived out-of-scope edge cases and routing workarounds.
+- [Deferred Features & TODO Archive](docs/todo.md) — scoped items intentionally deferred for later work.
