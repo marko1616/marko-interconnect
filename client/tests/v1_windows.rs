@@ -205,3 +205,73 @@ fn publisher_http_responses() {
         .unwrap()
         .ends_with(".invalid"));
 }
+
+// RR-A / RT: the test uses known input classes, not the implementation's hit list.
+// Origins have different (action, DNS) pairs, including two Direct rows.
+#[test]
+fn irm1_first_match_matrix() {
+    let (mut p, dial) = fixture();
+    let rows = [
+        json!({"match":{"any":[{"process_name":["app.exe"],"domain_suffix":["example.org"]}]},"action":"direct","dns":"bootstrap"}),
+        json!({"match":{"any":[{"process_path":["C:\\app.exe"],"invert":true},{"ip_cidr":["192.0.2.0/24"]}]},"action":"direct","dns":"follow-route"}),
+        json!({"match":{"any":[{"domain_regex":["^shop[.]example[.]org$"]}]},"action":"reject","dns":"follow-route"}),
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        p["rules"] = Value::Array(order.map(|i| rows[i].clone()).to_vec());
+        let pair = parse(&p, &dial).unwrap();
+        for case in 0..81 {
+            let [n, f, d, a] = [1, 3, 9, 27].map(|k| (case / k) % 3);
+            let input = Context {
+                process_name: [None, Some("APP.exe"), Some("other.exe")][n],
+                process_path: [None, Some(r"C:\App.exe"), Some(r"C:\other.exe")][f],
+                domain: [None, Some("SHOP.Example.org."), Some("elsewhere.test")][d],
+                ip: [
+                    None,
+                    Some("192.0.2.1".parse().unwrap()),
+                    Some("203.0.113.1".parse().unwrap()),
+                ][a],
+            };
+            let hits = [n == 1 && d == 1, f == 2 || a == 1, d == 1];
+            let address = input.ip;
+            let expected = match order.into_iter().find(|&i| hits[i]) {
+                Some(0) => Decision::Route {
+                    route: Route::Direct,
+                    dns: Dns::Bootstrap,
+                    address,
+                },
+                Some(1) => Decision::Route {
+                    route: Route::Direct,
+                    dns: Dns::FollowRoute,
+                    address,
+                },
+                Some(2) => Decision::Route {
+                    route: Route::Reject,
+                    dns: Dns::FollowRoute,
+                    address,
+                },
+                None if d != 0 && a == 0 => Decision::Resolve {
+                    route: Route::Node(A.into()),
+                    dns: Dns::FollowRoute,
+                },
+                None => Decision::Route {
+                    route: Route::Node(A.into()),
+                    dns: Dns::FollowRoute,
+                    address,
+                },
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                pair.policy().decide(input, false),
+                expected,
+                "{order:?} case {case}"
+            );
+        }
+    }
+}

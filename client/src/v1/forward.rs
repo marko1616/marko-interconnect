@@ -2520,6 +2520,58 @@ mod tests {
         )
     }
 
+    // A new read through a retained worker handle is not reuse of an old snapshot.
+    #[test]
+    #[ignore = "CFG-A2: retired selectors still accept new reads after core replacement"]
+    fn irm1_retired_core_must_not_return_old_policy_on_fresh_read() {
+        use super::super::{selection::Selection, Context, Decision};
+        let (_, old, dial) = doc_fixture(&[], Some("old.example"));
+        let (_, new, _) = doc_fixture(&[], None);
+        let mut changed: serde_json::Value = serde_json::from_slice(&dial).unwrap();
+        changed["outbounds"][2]["server_port"] = serde_json::json!(2);
+        let a = Pair::parse(&old, &dial, "test", "global-full").unwrap();
+        let b = Pair::parse(
+            &new,
+            &serde_json::to_vec(&changed).unwrap(),
+            "test",
+            "global-full",
+        )
+        .unwrap();
+        assert_ne!(a.dial_identity(), b.dial_identity());
+        let state = std::sync::Arc::new(Selection::new(a.into_policy()));
+        let worker = state.clone();
+        let decide = |policy: &super::super::Policy| {
+            policy.decide(
+                Context {
+                    domain: Some("old.example"),
+                    ..Context::default()
+                },
+                false,
+            )
+        };
+        let previous = worker.inspect(decide).unwrap();
+        assert!(matches!(
+            previous,
+            Decision::Route {
+                route: Route::Direct,
+                ..
+            }
+        ));
+        let state = state.replacement(b).unwrap();
+        let current = state.inspect(decide).unwrap();
+        assert!(matches!(
+            current,
+            Decision::Route {
+                route: Route::Node(_),
+                ..
+            }
+        ));
+        // No read is in flight at the switch. A fresh read must fail or see B.
+        if let Ok(value) = worker.inspect(decide) {
+            assert_eq!(value, current);
+        }
+    }
+
     #[test]
     fn tun_refresh_worker_swaps_policy_in_place_and_blocks_private_prefix_drift() {
         use super::super::refresh::{core_link, Outcome, RefreshControl, RefreshRoute};
