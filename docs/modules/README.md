@@ -63,7 +63,18 @@ IRM-1 規定配置交付與讀取、路由匹配、排序和執行。這四個�
 
 ## 檢查四個 Lean 模組
 
-Lean 4.19.0，僅 Std。從本目錄執行，產物放到臨時目錄：
+在倉庫根目錄使用已安裝 `requirements-menu.txt` 的 Python 環境與 Lean 4.19.0：
+
+```sh
+python3 cli.py check-lean
+python3 cli.py check-lean --audit
+```
+
+第一條按依賴順序重編四個模組，警告視為錯誤，任何一步失敗即停止並回傳非零狀態。每次使用獨立臨時目錄，不沿用使用者的 `LEAN_PATH`，也不在源碼旁留下 `.olean`。可用 `--lean /path/to/lean` 或環境變數 `LEAN` 指定編譯器，預設從 PATH 找 `lean`。
+
+第二條和互動選單還會跑[依賴審計](../../scripts/CheckIRM.lean)。它拒絕模組直接公開宣告的公理，並檢查公開定理的遞迴依賴是否只使用目前基線的 `propext`、`Quot.sound` 或不使用公理。統計包括 Lean 自動生成的公開定理，不能直接與手列的 91 項對比。這是額外的回歸檢查，不是新的產品公理。
+
+不使用 Python 時，也可從本目錄手動編譯（不含額外審計）：
 
 ```sh
 out=$(mktemp -d) || exit 1

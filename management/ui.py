@@ -7,6 +7,7 @@ from server.contracts import Invalid
 from .assets import ensure_geoip_foreign, ensure_iced_fonts, ensure_patched_winit, find_sing_box
 from .client_build import build_capture, build_clients
 from .windows_release import build_windows_release
+from .lean_check import check_lean
 from .paths import ROOT
 from .docker import DEPLOY_ACTIONS, deploy
 from .settings import initialize, render
@@ -52,6 +53,8 @@ MENU = [
     ),
     ("Build Windows x64 Wintun capture helper (Go)", "build-capture",
      "Build marko-capture.exe locally? Go may download modules; no driver is installed."),
+    ("Check IRM-1 proofs (Lean 4)", "check-lean",
+     "Compile the IRM-1 modules and audit proof dependencies in a temporary directory?"),
     ("Exit", None, None),
 ]
 
@@ -93,6 +96,12 @@ def menu():
                         "(built automatically inside Docker during `cli.py build`).",
                         markup=False,
                     )
+            elif action == "check-lean":
+                try:
+                    console.print(check_lean(ROOT, os.environ.get("LEAN", "lean"), audit=True),
+                                  markup=False)
+                except (Invalid, OSError) as exc:
+                    console.print(f"Lean check failed: {exc}", markup=False, style="red")
             elif action == "windows-release":
                 console.print(build_windows_release(ROOT), markup=False)
             elif action == "build-capture":
@@ -252,6 +261,18 @@ def main():
                     )
         except (Invalid, OSError, subprocess.CalledProcessError) as exc:
             Console(stderr=True).print(f"Asset fetch failed: {exc}", markup=False)
+            raise typer.Exit(1)
+
+    @app.command("check-lean")
+    def proofs(
+        lean: str = typer.Option("lean", "--lean", envvar="LEAN", help="Lean 4 executable."),
+        audit: bool = typer.Option(False, "--audit", help="Check public theorem axiom dependencies."),
+    ):
+        """Compile IRM-1 in isolation, treating warnings as errors."""
+        try:
+            print(check_lean(ROOT, lean, audit))
+        except (Invalid, OSError, subprocess.CalledProcessError) as exc:
+            print(f"Lean check failed: {exc}", file=sys.stderr)
             raise typer.Exit(1)
 
     @app.command("windows-release")
