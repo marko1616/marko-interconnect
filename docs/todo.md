@@ -1,5 +1,7 @@
 # Deferred Features & TODO Archive
 
+**Active work:** [Interconn V4 TODO](todo-v4.md). This archive preserves deferred decisions.
+
 This document tracks features that were considered, scoped, and intentionally deferred rather than dropped silently.
 
 ## TODO-001: Windows Service Mode `AutoStart` for WireGuard (`MarkoV1WireGuard`)
