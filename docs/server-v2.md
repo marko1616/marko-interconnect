@@ -27,6 +27,10 @@ A v2 configuration splits cleanly into six pieces:
    - Static `hosts` entries take precedence over rule DNS.
 6. **Secrets (`secrets`)**: Stored in a separate private local JSON file (`0600`) referenced by key name; secrets are never exposed on public policy APIs.
 
+## DNS privacy
+
+If a name misses all rules, Windows may query DNS via the default route before classifying the returned IP. Rejecting that IP cannot undo the query. To prevent disclosure, supply a domain or reliable TUN process identity and reject the request before any rule can authorize resolution. Cover missing evidence and separate application DNS requests as well. See the [guard example](modules/Configuration.md) and [Windows behavior](../client/docs/irm1.md).
+
 ## Typical Workflow
 
 ```bash

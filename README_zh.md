@@ -53,6 +53,8 @@ python3 cli.py up        # 啟動服務
 
 ## 相關文件
 
+- [IRM-1 模組規格與 Lean 證明](docs/modules/README.md) · [Windows 如何選出口、避免 DNS 洩漏與已知差異](client/docs/irm1.md)。
+
 - [Windows 綠色客戶端說明（英文）](docs/windows-desktop.md) — 啟動、代理與 TUN、連線面板、日誌與異常恢復（同時隨 ZIP 打包為 `START-HERE.md`）。
 - [服務端配置指南（v2）](docs/server-v2.md) — 多訂閱、重命名規則、國家／自訂選擇組、分流策略、DNS 與 WireGuard 網路。
 - [配置 API 參考（`/v1/profiles`）](docs/v1-profiles.md) — Windows v1 策略／出站／WireGuard 接口與 Android SFA 地址。

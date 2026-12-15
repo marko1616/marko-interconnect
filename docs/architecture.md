@@ -90,6 +90,12 @@ cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui
 python3 client/tests/desktop/portable-source.py
 ```
 
-## Routing semantics review (2026-12-14)
+## Routing contracts
+
+Use [IRM-1](modules/README.md) for configuration, matching, ordering and execution. See the [Windows mapping and tests](../client/docs/irm1.md) for scope and the CFG-A2 core-replacement discrepancy. Lean checks implications of contracts, not the binary.
+
+## Historical routing review (2026-12-14)
+
+The DNS history examples below describe the old client. Real IP flows no longer consult previous DNS answers.
 
 The [ICR1 owner record](routing-review-icr1.md) distinguishes definition quality, UB classification and support for retaining the implementation. The [contract review](routing-contract-review.md) includes counterexamples, proposed invariants and acceptance cases for Windows Forward. Neither changes the runtime guarantees above.

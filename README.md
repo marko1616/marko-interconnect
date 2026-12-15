@@ -53,6 +53,8 @@ Verify readiness by checking `/healthz` for `"ready": true`. Never commit `priva
 
 ## Documentation
 
+- [IRM-1 routing contracts and Lean proofs](docs/modules/README.md) · [Windows implementation, DNS privacy and known gaps](client/docs/irm1.md) (Chinese).
+
 - [Windows Portable Client Guide](docs/windows-desktop.md) — setup, proxy + TUN, live connections, logs, and recovery (also shipped in the ZIP as `START-HERE.md`).
 - [Server Configuration (v2)](docs/server-v2.md) — subscriptions, rename rules, country & custom selectors, routing policies, DNS, and WireGuard networks.
 - [Profile API Reference (`/v1/profiles`)](docs/v1-profiles.md) — Windows v1 policy/dial/WireGuard endpoints and Android SFA URLs.
