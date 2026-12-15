@@ -2,13 +2,11 @@
 //!
 //! Layers: [`fake_ip`] mints and restores FakeIPs, [`doh`] performs one uncached
 //! exchange, [`cache`] reuses validated replies within their TTL (partitioned by
-//! upstream and exit), and [`reverse`] remembers which name each real address was
-//! handed out for, so later IP-only flows can be routed and displayed by name.
+//! upstream and exit). A real address never implies a domain.
 mod cache;
 mod contract;
 mod doh;
 mod fake_ip;
-mod reverse;
 mod ttl_map;
 
 use super::{
@@ -21,7 +19,6 @@ pub(in crate::v1) use contract::DnsRuntime;
 use contract::{Upstream, Via};
 pub(super) use fake_ip::contains;
 use fake_ip::{FakeIpTable, Lookup};
-use reverse::ReverseMap;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -61,7 +58,6 @@ impl DnsRuntime {
         Self {
             fake: Mutex::new(FakeIpTable::default()),
             cache: Mutex::new(ResponseCache::new()),
-            reverse: Mutex::new(ReverseMap::new()),
             tls,
             port,
         }
@@ -100,9 +96,14 @@ impl DnsRuntime {
         }
     }
 
-    /// Name a real address was most recently resolved for on behalf of an application.
-    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
-        self.reverse.lock().ok()?.lookup(ip, Instant::now())
+    #[cfg(test)]
+    pub(super) fn cache_direct_answer(&self, policy: &Policy, request: &[u8], ip: &[u8; 4]) {
+        let upstream = Upstream::select(policy, Dns::FollowRoute, &Route::Direct).unwrap();
+        let key = Key::new(upstream, &Question::request(request).unwrap());
+        self.cached(key, request, || {
+            Ok(dns_wire::tests::reply_with(request, &[(1, 300, ip)], None))
+        })
+        .unwrap();
     }
 
     /// One uncached exchange; used where freshness is the point (uplink probes).
@@ -161,11 +162,11 @@ impl DnsRuntime {
             .put(key, &reply, &answer, now);
         Ok(Answered {
             reply,
-            addresses: answer.addresses,
+            first_ip: answer.addresses.first().map(|a| a.0),
         })
     }
 
-    /// Resolve a name for dialing or second-pass routing (internal; not remembered).
+    /// Resolve a name for dialing or second-pass routing.
     pub fn resolve(
         &self,
         policy: &Policy,
@@ -181,15 +182,14 @@ impl DnsRuntime {
         for kind in [1, 28] {
             let query = dns_wire::query(domain, kind)?;
             let answered = self.lookup(policy, dial, core, dns, route, &query)?;
-            if let Some((ip, _)) = answered.addresses.first() {
-                return Ok(*ip);
+            if let Some(ip) = answered.first_ip {
+                return Ok(ip);
             }
         }
         Err(io::ErrorKind::NotFound.into())
     }
 
-    /// Answer an application query: hosts, FakeIP, or (cached) DoH whose real
-    /// addresses are remembered for later IP-only flows.
+    /// Answer an application query: hosts, FakeIP, or (cached) DoH.
     pub fn answer(
         &self,
         policy: &Policy,
@@ -222,20 +222,7 @@ impl DnsRuntime {
                     .allocate(pool, &q.name, q.kind == 28)?;
             return Ok(q.response(request, &[ip], 0));
         }
-        let answered = self.lookup(policy, dial, core, dns, &route, request)?;
-        self.remember(&q.name, &answered.addresses);
-        Ok(answered.reply)
-    }
-
-    #[cfg(test)]
-    pub(super) fn seed_reverse(&self, name: &str, ip: IpAddr) {
-        self.remember(name, &[(ip, 300)]);
-    }
-
-    fn remember(&self, name: &str, addresses: &[(IpAddr, u32)]) {
-        if let Ok(mut reverse) = self.reverse.lock() {
-            reverse.remember(name, addresses, Instant::now());
-        }
+        Ok(self.lookup(policy, dial, core, dns, &route, request)?.reply)
     }
 }
 
@@ -271,7 +258,7 @@ mod tests {
         let (_, first) = ask("cdn.example");
         let (q2, second) = ask("cdn.example");
         assert_eq!(fetches.get(), 1);
-        assert_eq!(first.addresses, second.addresses);
+        assert_eq!(first.first_ip, second.first_ip);
         assert_eq!(
             second.reply[..2],
             q2[..2],
@@ -297,14 +284,5 @@ mod tests {
         })
         .unwrap();
         assert!(fresh.get());
-    }
-
-    #[test]
-    fn remembered_answers_feed_reverse_lookup_only() {
-        let dns = DnsRuntime::new();
-        let ip: IpAddr = "203.0.113.5".parse().unwrap();
-        assert_eq!(dns.reverse_lookup(ip), None);
-        dns.remember("video.example", &[(ip, 120)]);
-        assert_eq!(dns.reverse_lookup(ip).as_deref(), Some("video.example"));
     }
 }

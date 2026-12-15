@@ -29,14 +29,14 @@ impl Key {
 
 struct Stored {
     reply: Vec<u8>,
-    addresses: Vec<(IpAddr, u32)>,
+    first_ip: Option<IpAddr>,
     stored: Instant,
 }
 
 /// A reply ready for one specific request, with record TTLs already aged.
 pub(super) struct Answered {
     pub(super) reply: Vec<u8>,
-    pub(super) addresses: Vec<(IpAddr, u32)>,
+    pub(super) first_ip: Option<IpAddr>,
 }
 
 pub(super) struct ResponseCache(TtlMap<Key, Stored>);
@@ -51,11 +51,7 @@ impl ResponseCache {
         let elapsed = u32::try_from(now.duration_since(stored.stored).as_secs()).ok()?;
         Some(Answered {
             reply: dns_wire::aged(&stored.reply, request, elapsed).ok()?,
-            addresses: stored
-                .addresses
-                .iter()
-                .map(|(ip, ttl)| (*ip, ttl.saturating_sub(elapsed)))
-                .collect(),
+            first_ip: stored.first_ip,
         })
     }
 
@@ -65,7 +61,7 @@ impl ResponseCache {
         };
         let stored = Stored {
             reply: reply.to_vec(),
-            addresses: answer.addresses.clone(),
+            first_ip: answer.addresses.first().map(|a| a.0),
             stored: now,
         };
         self.0.insert(key, stored, ttl, now);
@@ -116,7 +112,11 @@ mod tests {
                 t0 + Duration::from_secs(20),
             )
             .unwrap();
-        assert_eq!(hit.addresses, vec![("192.0.2.9".parse().unwrap(), 100)]);
+        assert_eq!(hit.first_ip, Some("192.0.2.9".parse().unwrap()));
+        assert_eq!(
+            dns_wire::inspect(&next, &hit.reply).unwrap().addresses,
+            vec![("192.0.2.9".parse().unwrap(), 100)]
+        );
         assert_eq!(dns_wire::validate(&next, &hit.reply).unwrap().len(), 1);
         assert!(cache
             .get(&key(&next, Via::Node("n".into())), &next, t0)

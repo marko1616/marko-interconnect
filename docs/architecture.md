@@ -27,7 +27,7 @@ client/                      Rust client workspace
     refresh.rs               TUN-safe refresh control, DPAPI profile cache, uplink-bound HTTPS transport
     wg.rs                    Native wireguard-go subprocess client and in-place reconfigure supervisor
     sniff/                   Pure HTTP Host / TLS SNI / QUIC Initial SNI parsers
-    dns/                     FakeIP table, DoH transport, TTL response cache, reverse map
+    dns/                     FakeIP table, DoH transport, TTL response cache
   capture/                   Go Wintun packet capture, native wireguard-go engine (`wgengine/`), and process lookup
   interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
@@ -59,12 +59,13 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 - **Diagnostics never break traffic**: Background uplink probes run off the traffic path; log verbosity never alters runtime behavior.
 
 ### 3. Domain Hints for IP-Only Flows (`client/src/v1/flow.rs`, `sniff/`, `dns/`)
-- A destination that reaches Forward as a bare IP is named, in precedence order, by FakeIP restoration (the target becomes the domain), a sniffed HTTP `Host` / TLS SNI / QUIC Initial SNI, or the reverse DNS map (the name a DoH answer was last handed to an application for).
-- Sniffed and reverse-mapped names are **hints**: they take part in rule matching and appear in Connections as `name:port (ip, tls|http|quic|dns)`, but the connection always dials the original IP.
+- FakeIP restoration replaces a synthetic address with its domain. An unassigned address in a configured pool fails. Real IP addresses are **not** mapped back to historical DNS replies: unrelated names can share a CDN address.
+- Only a name sniffed on this flow (HTTP Host, TLS SNI or QUIC Initial SNI) can accompany a real IP. It participates in matching and appears as `name:port (ip, tls|http|quic)`; the original IP is dialed. Without it, use process/IP rules and Final, not a guessed hostname.
+- **To prevent DNS disclosure**, supply evidence available before resolution (e.g. authenticated TUN process metadata for a connection, or an explicit domain) and put a terminating reject before any branch that could resolve. A process rule does not cover separate application DNS requests. Proxy routing can still require DNS. Cover missing evidence explicitly.
 - TCP: for IP destinations the SOCKS5/HTTP CONNECT success reply is sent before dialing so the client's first bytes can be read (up to 300 ms, 16 KiB) and then replayed upstream unchanged. Server-first ports (21, 22, 23, 25, 110, 143, 587, 3306, 5900) are never delayed. A dial failure after an optimistic reply surfaces as a closed stream rather than a SOCKS/HTTP error code.
 - UDP: the first datagrams of a QUIC Initial towards an IP are held (at most 4 datagrams / 300 ms) while CRYPTO frames are reassembled, then delivered in order on the chosen flow. Non-QUIC datagrams are never held.
 - TLS ClientHellos carrying Encrypted Client Hello (`0xfe0d`) yield no sniffed name: the visible SNI is a public front, not the target.
-- DoH replies are cached per (endpoint, exit, name, type) for their TTL (positive answers capped at 1 h, negative answers at 5 min); served copies get the new transaction ID and aged TTLs. Uplink path probes stay uncached. Reverse-map entries live for the record TTL clamped to 60 s - 1 h; when several names share an address, the most recent answer wins.
+- DoH replies are cached per (endpoint, exit, name, type) for their TTL (positive answers capped at 1 h, negative answers at 5 min); served copies get the new transaction ID and aged TTLs. Uplink path probes stay uncached.
 
 ### 4. Python Server (`server/`)
 - Uses explicit module imports with an acyclic dependency graph.

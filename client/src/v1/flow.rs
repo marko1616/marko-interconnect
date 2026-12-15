@@ -1,23 +1,19 @@
 //! Per-flow routing decision shared by the TCP and UDP ingress paths.
 //!
-//! A destination that arrives as a bare IP is named, in order of precedence, by:
-//!   1. FakeIP restoration (the target itself becomes the domain);
-//!   2. a sniffed HTTP Host, TLS SNI or QUIC SNI from the client's first bytes;
-//!   3. the reverse DNS map (the name we last resolved this address for).
-//!
-//! Names from (2) and (3) are hints: they take part in rule matching and are
-//! shown in Connections, but the connection still dials the original address.
+//! FakeIP restoration changes the target to a domain. A real IP can carry a
+//! name only from this flow's HTTP Host, TLS SNI or QUIC SNI. Such a name
+//! affects matching and display, never the dial address.
 use super::{
     diagnostics::ProcessName,
     dns::DnsRuntime,
     forward::{format_target, Host, Target},
     selection::Selection,
-    sniff::{self, Progress, Protocol, Sniffed},
+    sniff::{self, Progress, Sniffed},
     Context, Decision, Dial, Policy, Route,
 };
 use std::{
     io::{self, Read},
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -34,34 +30,12 @@ pub(super) struct FlowHints<'a> {
     pub sniffed: Option<&'a Sniffed>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HintSource {
-    Sniffed(Protocol),
-    ReverseDns,
-}
-
-impl HintSource {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Sniffed(protocol) => protocol.label(),
-            Self::ReverseDns => "dns",
-        }
-    }
-}
-
-/// A name attached to an IP destination for routing and display only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DomainHint {
-    pub name: String,
-    pub source: HintSource,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PlannedRoute {
     pub route: Route,
     pub dial_target: Target,
     pub display_target: Target,
-    pub hint: Option<DomainHint>,
+    pub hint: Option<Sniffed>,
 }
 
 impl PlannedRoute {
@@ -81,7 +55,7 @@ impl PlannedRoute {
         match &self.hint {
             Some(hint) => {
                 let named = Target {
-                    host: Host::Domain(hint.name.clone()),
+                    host: Host::Domain(hint.host().to_owned()),
                     port: self.display_target.port,
                 };
                 let address = match &self.display_target.host {
@@ -91,7 +65,7 @@ impl PlannedRoute {
                 format!(
                     "{} ({address}, {})",
                     format_target(&named),
-                    hint.source.label()
+                    hint.protocol().label()
                 )
             }
             None => format_target(&self.display_target),
@@ -181,19 +155,6 @@ pub(super) fn read_prelude(
     Ok((prelude, sniffed))
 }
 
-fn domain_hint(dns: &DnsRuntime, ip: IpAddr, sniffed: Option<&Sniffed>) -> Option<DomainHint> {
-    match sniffed {
-        Some(s) => Some(DomainHint {
-            name: s.host().to_owned(),
-            source: HintSource::Sniffed(s.protocol()),
-        }),
-        None => dns.reverse_lookup(ip).map(|name| DomainHint {
-            name,
-            source: HintSource::ReverseDns,
-        }),
-    }
-}
-
 pub(super) fn plan_resolved(
     policy: &Policy,
     dial: &Dial,
@@ -208,21 +169,21 @@ pub(super) fn plan_resolved(
     let process_name = hints.process.map(|p| p.as_str());
     let process_path = hints.process.and_then(|p| p.path());
     let (hint, domain, ip) = match &dest.host {
-        Host::Ip(ip) => {
-            let hint = domain_hint(dns, *ip, hints.sniffed);
-            let domain = hint.as_ref().map(|h| h.name.clone());
-            (hint, domain, Some(*ip))
-        }
+        Host::Ip(ip) => (
+            hints.sniffed.cloned(),
+            hints.sniffed.map(Sniffed::host),
+            Some(*ip),
+        ),
         Host::Domain(d) => (
             None,
-            Some(d.clone()),
+            Some(d.as_str()),
             policy.hosts(d).and_then(|v| v.first()).copied(),
         ),
     };
     let owned = || dial.wg_check.as_ref().is_some_and(|check| check(policy));
     let decision = policy.decide(
         Context {
-            domain: domain.as_deref(),
+            domain,
             ip,
             process_name,
             process_path,
@@ -242,7 +203,7 @@ pub(super) fn plan_resolved(
                     core,
                     mode,
                     &route,
-                    domain.as_deref().ok_or_else(invalid)?,
+                    domain.ok_or_else(invalid)?,
                 )?)
             } else {
                 address
@@ -256,11 +217,11 @@ pub(super) fn plan_resolved(
                 core,
                 mode,
                 &route,
-                domain.as_deref().ok_or_else(invalid)?,
+                domain.ok_or_else(invalid)?,
             )?;
             let Decision::Route { route, .. } = policy.decide(
                 Context {
-                    domain: domain.as_deref(),
+                    domain,
                     ip: Some(ip),
                     process_name,
                     process_path,
@@ -343,17 +304,17 @@ where
 mod tests {
     use super::*;
     use crate::v1::Pair;
-    use std::num::NonZeroU16;
+    use std::{net::IpAddr, num::NonZeroU16};
 
     const SG: &str = "5555555555555555555555555555555555555555555555555555555555555555";
 
-    fn pair() -> Pair {
+    fn pair_with_suffix(suffix: &str) -> Pair {
         let policy = serde_json::json!({
             "format_version": 1, "device_id": "test", "profile_key": "blacklist-full",
             "nodes": {SG: {"display_name": "SG-01"}},
             "groups": {},
             "rules": [{
-                "match": {"any": [{"domain_suffix": ["sniffed.example"]}]},
+                "match": {"any": [{"domain_suffix": [suffix]}]},
                 "action": {"node": SG}, "dns": "follow-route"
             }],
             "final": "direct",
@@ -396,8 +357,8 @@ mod tests {
     }
 
     #[test]
-    fn sniffed_and_reverse_names_route_without_changing_the_dial_target() {
-        let pair = pair();
+    fn only_this_flows_sniffed_name_affects_routing_not_the_dial_target() {
+        let pair = pair_with_suffix("sniffed.example");
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
         let dns = DnsRuntime::new();
         let core: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -407,33 +368,64 @@ mod tests {
         let bare = plan(FlowHints::default());
         assert_eq!((bare.route, bare.hint), (Route::Direct, None));
 
-        let tls = sniffed(b"GET / HTTP/1.1\r\nHost: api.sniffed.example\r\n\r\n");
+        let http = sniffed(b"GET / HTTP/1.1\r\nHost: api.sniffed.example\r\n\r\n");
         let named = plan(FlowHints {
-            sniffed: Some(&tls),
+            sniffed: Some(&http),
             ..FlowHints::default()
         });
         assert_eq!(named.route, Route::Node(SG.into()));
         assert_eq!(named.dial_target, target());
         assert_eq!(
-            named.hint.as_ref().unwrap().source,
-            HintSource::Sniffed(Protocol::Http)
+            named.hint.as_ref().unwrap().protocol(),
+            sniff::Protocol::Http
         );
         assert_eq!(named.label(), "api.sniffed.example:443 (203.0.113.9, http)");
 
-        dns.seed_reverse("cdn.sniffed.example", "203.0.113.9".parse().unwrap());
-        let reversed = plan(FlowHints::default());
-        assert_eq!(reversed.route, Route::Node(SG.into()));
-        assert_eq!(reversed.hint.unwrap().source, HintSource::ReverseDns);
-        assert_eq!(reversed.dial_target, target());
-
-        // A sniffed name is first-hand evidence and outranks the reverse map.
         let other = sniffed(b"GET / HTTP/1.1\r\nHost: unrelated.test\r\n\r\n");
-        let overruled = plan(FlowHints {
+        let unrelated = plan(FlowHints {
             sniffed: Some(&other),
             ..FlowHints::default()
         });
-        assert_eq!(overruled.route, Route::Direct);
-        assert_eq!(overruled.hint.unwrap().name, "unrelated.test");
+        assert_eq!(unrelated.route, Route::Direct);
+        assert_eq!(unrelated.hint.unwrap().host(), "unrelated.test");
+    }
+
+    #[test]
+    fn shared_cdn_answers_never_name_a_real_ip_flow() {
+        use crate::v1::dns_wire::{query, validate};
+        // Both names originally return real addresses. After a policy change,
+        // one would select SG and the other Direct if either leaked into planning.
+        let old = pair_with_suffix("elsewhere.example");
+        let current = pair_with_suffix("sniffed.example");
+        let dial = current.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let core = "127.0.0.1:1".parse().unwrap();
+        let a = "cdn.sniffed.example";
+        let b = "unrelated.test";
+        for names in [[a, b], [b, a]] {
+            let dns = DnsRuntime::new();
+            for name in names {
+                let q = query(name, 1).unwrap();
+                dns.cache_direct_answer(old.policy(), &q, &[203, 0, 113, 9]);
+                let reply = dns.answer(old.policy(), &dial, core, &q).unwrap();
+                assert_eq!(
+                    validate(&q, &reply).unwrap(),
+                    [IpAddr::from([203, 0, 113, 9])]
+                );
+                let plan = plan_resolved(
+                    current.policy(),
+                    &dial,
+                    core,
+                    &dns,
+                    target(),
+                    FlowHints::default(),
+                )
+                .unwrap();
+                assert_eq!(plan.route, Route::Direct);
+                assert_eq!(plan.dial_target, target());
+                assert_eq!(plan.label(), "203.0.113.9:443");
+                assert!(plan.hint.is_none());
+            }
+        }
     }
 
     #[test]

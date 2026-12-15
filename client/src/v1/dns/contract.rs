@@ -1,5 +1,5 @@
 //! Runtime-owned DNS state and TLS trust. No deserializable proof state or caller mutation API.
-use super::{cache::ResponseCache, fake_ip::FakeIpTable, reverse::ReverseMap};
+use super::{cache::ResponseCache, fake_ip::FakeIpTable};
 use std::{
     net::IpAddr,
     sync::{Arc, Mutex},
@@ -24,7 +24,6 @@ pub(super) struct Upstream {
 pub(in crate::v1) struct DnsRuntime {
     pub(super) fake: Mutex<FakeIpTable>,
     pub(super) cache: Mutex<ResponseCache>,
-    pub(super) reverse: Mutex<ReverseMap>,
     pub(super) tls: Arc<rustls::ClientConfig>,
     pub(super) port: u16,
 }
