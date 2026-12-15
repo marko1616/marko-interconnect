@@ -221,7 +221,7 @@ const MAX_FLOWS: usize = 32;
 const MAX_PENDING: usize = 8;
 const IDLE_FLOW: Duration = Duration::from_secs(60);
 
-/// One SOCKS UDP association. Flows are keyed by (route, dial target, requested
+/// One SOCKS UDP association. Flows are keyed by (core generation, route, dial target, requested
 /// destination) and never shared across nodes or destinations.
 struct Association<'a, P> {
     socket: UdpSocket,
@@ -232,8 +232,7 @@ struct Association<'a, P> {
     source: IngressSource,
     process: Option<ProcessName>,
     planner: &'a P,
-    dial: &'a Dial,
-    core: SocketAddr,
+    generation: std::sync::Weak<Dial>,
 }
 
 enum Admission {
@@ -319,6 +318,14 @@ impl<P: Planner> Association<'_, P> {
         let Ok(planned) = self.planner.plan(dest.clone(), hints) else {
             return;
         };
+        let (planned, dial) = planned.into_parts();
+        // Equal route IDs, addresses and even listener ports can survive a core swap.
+        // Weak identity cannot be recycled while this association remembers it.
+        let generation = std::sync::Arc::downgrade(&dial);
+        if !self.generation.ptr_eq(&generation) {
+            self.flows.clear();
+            self.generation = generation;
+        }
         let existing = self.flows.iter().position(|f| {
             f.route == planned.route && f.flow.target == planned.dial_target && f.original == dest
         });
@@ -328,7 +335,7 @@ impl<P: Planner> Association<'_, P> {
                 if self.flows.len() >= MAX_FLOWS {
                     return;
                 }
-                let Ok(flow) = Flow::open(&planned.route, planned.dial_target.clone(), self.dial, self.core)
+                let Ok(flow) = Flow::open(&planned.route, planned.dial_target.clone(), &dial, dial.endpoint())
                 else {
                     return;
                 };
@@ -422,8 +429,6 @@ pub(super) fn associate(
     requested: Target,
     source: IngressSource,
     process: Option<ProcessName>,
-    dial: &Dial,
-    core: SocketAddr,
     planner: &impl Planner,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
@@ -455,8 +460,7 @@ pub(super) fn associate(
         source,
         process,
         planner,
-        dial,
-        core,
+        generation: std::sync::Weak::new(),
     };
     let mut last = Instant::now();
     let mut buffer = vec![0; 65535];

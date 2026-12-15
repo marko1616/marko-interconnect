@@ -165,11 +165,17 @@ fn response(s: &mut impl Write, kind: &str, body: &[u8]) {
     s.write_all(body).unwrap();
     s.flush().unwrap();
 }
-fn tcp_ping(addr: SocketAddr, domain: &str, port: u16) {
+fn open_socks(addr: SocketAddr) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     s.write_all(&[5, 1, 0]).unwrap();
     assert_eq!(read::<2>(&mut s), [5, 0]);
+    s
+}
+fn tcp_ping(addr: SocketAddr, domain: &str, port: u16) {
+    finish_tcp_ping(open_socks(addr), domain, port);
+}
+fn finish_tcp_ping(mut s: TcpStream, domain: &str, port: u16) {
     let mut req = vec![5, 1, 0, 3, domain.len() as u8];
     req.extend(domain.bytes());
     req.extend(port.to_be_bytes());
@@ -178,11 +184,8 @@ fn tcp_ping(addr: SocketAddr, domain: &str, port: u16) {
     s.write_all(b"ping").unwrap();
     assert_eq!(&read::<4>(&mut s), b"pong");
 }
-fn udp_roundtrip(addr: SocketAddr, target: &Target) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(WAIT)).unwrap();
-    s.write_all(&[5, 1, 0]).unwrap();
-    assert_eq!(read::<2>(&mut s), [5, 0]);
+fn open_udp(addr: SocketAddr) -> (TcpStream, UdpSocket, SocketAddr) {
+    let mut s = open_socks(addr);
     s.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
     let b = read::<10>(&mut s);
     assert_eq!(b[..4], [5, 0, 0, 1]);
@@ -192,6 +195,10 @@ fn udp_roundtrip(addr: SocketAddr, target: &Target) {
     );
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(WAIT)).unwrap();
+    (s, udp, relay)
+}
+fn udp_roundtrip(addr: SocketAddr, target: &Target) {
+    let (_control, udp, relay) = open_udp(addr);
     udp.send_to(&udp::packet(target, b"ping").unwrap(), relay)
         .unwrap();
     let mut reply = [0; 4096];
@@ -301,26 +308,20 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     } else {
         pair
     };
-    let identity = pair.dial_identity();
     let (core, addr, dial) = forward::start_core(&pair, &exe).unwrap();
     let dial = Arc::new(dial);
-    let state = Arc::new(Selection::new(pair.into_policy()));
+    let state = Arc::new(Selection::new(pair, dial.clone()).unwrap());
     let dns = Arc::new(DnsRuntime::for_test(trust, doh.addr.port()));
     let state_copy = state.clone();
     let dns_copy = dns.clone();
-    let dial_copy = dial.clone();
     let ingress = Listener::start(move |s| {
         let router = flow::Router {
             selection: &state_copy,
-            dial: &dial_copy,
-            core: addr,
             dns: &dns_copy,
         };
         let _ = forward::handle_with_dns_cancel(
             s,
             forward::IngressSource::Mixed,
-            &dial_copy,
-            addr,
             None,
             &router,
             || Ok(()),
@@ -437,19 +438,7 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
         udp::exchange((Route::Direct, target.clone()), &dial, addr, b"ping").unwrap(),
         b"pong"
     );
-    let mut control = TcpStream::connect(ingress.addr).unwrap();
-    control.set_read_timeout(Some(WAIT)).unwrap();
-    control.write_all(&[5, 1, 0]).unwrap();
-    assert_eq!(read::<2>(&mut control), [5, 0]);
-    control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
-    let reply = read::<10>(&mut control);
-    assert_eq!(reply[..4], [5, 0, 0, 1]);
-    let relay = SocketAddr::new(
-        IpAddr::V4([reply[4], reply[5], reply[6], reply[7]].into()),
-        u16::from_be_bytes([reply[8], reply[9]]),
-    );
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let (control, socket, relay) = open_udp(ingress.addr);
     socket
         .send_to(&udp::packet(&target, b"ping").unwrap(), relay)
         .unwrap();
@@ -473,6 +462,19 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     echo.join().unwrap();
     // Exercise the actual forward supervisor (SCM adapter is Windows-only), including
     // its managed UDP bind and stop ownership. Host uses no capture helper or native pipe.
+    use super::refresh::{Outcome, RefreshControl, RefreshRoute};
+    let original_bodies = bodies.lock().unwrap().clone();
+    let mut policy: serde_json::Value = serde_json::from_slice(&original_bodies.1).unwrap();
+    policy["dns"]["hosts"]["selected.invalid"] = serde_json::json!(["127.0.0.1"]);
+    bodies.lock().unwrap().1 = serde_json::to_vec(&policy).unwrap();
+    let reload = RefreshControl::new(RefreshRoute::System, 0, None);
+    let refresh = forward::Refresh::new(
+        source.duplicate(),
+        "device-1".into(),
+        "blacklist-full".into(),
+        reload.clone(),
+    );
+    let link = refresh.link.clone();
     let pair = source.ready_pair("device-1", "blacklist-full").unwrap();
     let pair = if let Ok(name) = std::env::var("V1_TEST_EGRESS") {
         pair.with_egress(&name).unwrap()
@@ -494,7 +496,7 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
             None,
             None,
             None,
-            None,
+            Some(refresh),
             shutdown,
             || ready.send(()).map_err(|_| "test ready"),
         )
@@ -510,12 +512,88 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
         dns_wire::validate(&q, &buf[..n]).unwrap()[0],
         echo_addr.ip()
     );
+
+    // Hold one UDP association across a real core swap. Keep the node ID, route
+    // and target identical; only the second SOCKS peer can prove the switch.
+    let (held, client, relay) = open_udp(front);
+    let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+    echo.set_read_timeout(Some(WAIT)).unwrap();
+    let dest = Target {
+        host: Host::Domain("selected.invalid".into()),
+        port: echo.local_addr().unwrap().port(),
+    };
+    let check = |expected: IpAddr| {
+        let mut b = [0; 4096];
+        client
+            .send_to(&udp::packet(&dns_dest, &q).unwrap(), relay)
+            .unwrap();
+        let n = client.recv(&mut b).unwrap();
+        let answer = udp::unpack(&b[..n]).unwrap().1;
+        assert_eq!(dns_wire::validate(&q, answer).unwrap()[0], expected);
+        client
+            .send_to(&udp::packet(&dest, b"ping").unwrap(), relay)
+            .unwrap();
+        let (n, from) = echo.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], b"ping");
+        echo.send_to(b"pong", from).unwrap();
+        let n = client.recv(&mut b).unwrap();
+        assert_eq!(udp::unpack(&b[..n]).unwrap().1, b"pong");
+    };
+    check([127, 0, 0, 1].into());
+    let run = link.read().unwrap().clone().unwrap();
+    let first_dial = run.dial().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let next = socks_peer(requests.clone());
+    policy["dns"]["hosts"]["host.invalid"] = serde_json::json!(["127.0.0.2"]);
+    let mut projection: serde_json::Value = serde_json::from_slice(&original_bodies.2).unwrap();
+    for out in projection["outbounds"].as_array_mut().unwrap() {
+        if out["tag"] != "direct" {
+            out["server_port"] = serde_json::json!(next.addr.port());
+        }
+    }
+    {
+        let mut b = bodies.lock().unwrap();
+        b.1 = serde_json::to_vec(&policy).unwrap();
+        b.2 = serde_json::to_vec(&projection).unwrap();
+    }
+    // Accepted under A; the SOCKS request will supply its target only under B.
+    let pending_tcp = open_socks(front);
+    reload.request();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let status = reload.snapshot().unwrap();
+        if status.outcome == Outcome::Applied {
+            break;
+        }
+        assert!(
+            status.outcome == Outcome::Idle && std::time::Instant::now() < deadline,
+            "{status:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(Arc::ptr_eq(&run, link.read().unwrap().as_ref().unwrap()));
+    assert!(!Arc::ptr_eq(&first_dial, &run.dial().unwrap()));
+    let prior = requests.load(Ordering::Relaxed);
+    check([127, 0, 0, 2].into());
+    assert!(requests.load(Ordering::Relaxed) > prior);
+    let prior = requests.load(Ordering::Relaxed);
+    finish_tcp_ping(pending_tcp, "selected.invalid", tcp.addr.port());
+    assert!(requests.load(Ordering::Relaxed) > prior);
+    resolver.send_to(&q, front).unwrap();
+    let n = resolver.recv(&mut buf).unwrap();
+    assert_eq!(
+        dns_wire::validate(&q, &buf[..n]).unwrap()[0],
+        IpAddr::from([127, 0, 0, 2])
+    );
+    drop(held);
     signal.store(true, Ordering::Relaxed);
     runtime.join().unwrap().unwrap();
+    assert!(link.read().unwrap().is_none());
+    *bodies.lock().unwrap() = original_bodies;
     assert!(TcpStream::connect(front).is_err());
     // Same dial refresh keeps selection. Invalid changed-core candidate leaves old flow operational.
     state
-        .refresh(identity, {
+        .refresh({
             let p = source.ready_pair("device-1", "blacklist-full").unwrap();
             if let Ok(name) = std::env::var("V1_TEST_EGRESS") {
                 p.with_egress(&name).unwrap()

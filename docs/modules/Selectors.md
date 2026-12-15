@@ -19,4 +19,4 @@
 
 這兩項是本版的選擇行為，不是由 C 推出的跨端義務。若把組展開成節點時也改變了來源業務規則間的優先次序，則仍須按路由 C 強制審查。
 
-核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L72) · [手選](../../client/src/v1/policy.rs#L347) · [葉節點](../../client/src/v1/policy.rs#L391) · [熱更新](../../client/src/v1/selection.rs#L26)
+核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L72) · [手選](../../client/src/v1/policy.rs#L347) · [葉節點](../../client/src/v1/policy.rs#L391) · [熱更新](../../client/src/v1/selection.rs#L58)

@@ -197,7 +197,7 @@ v2 的 `routing.rules` 中可添加下列具名規則（片段），並在該裝
 
 ### Windows 生效與取得的審查入口
 
-- [刷新結果](../../client/src/v1/refresh.rs#L32) 區分 Applied、RestartRequired、Failed 等。請求重新載入不是已生效；[前綴變更需重啟](../../client/src/v1/forward.rs#L1406) 不自動算切換。
-- 核對[原地更新或換核心](../../client/src/v1/forward.rs#L1090)到[記錄 Applied](../../client/src/v1/forward.rs#L1466)的實際對外可見區間。離線快取保存更晚，不能用保存時間代替生效點。
-- [Router::plan 與 answer](../../client/src/v1/flow.rs#L94) 各取策略。審查要追到消費者實際取得的內容，不能把一條長壽連線的開始時間當成所有後續新取得的開始時間。如何界定一次取得須對照端的實際接口與資料依賴，不按測試結果事後重劃。
-- 一次取得後持有多久、是否重取、在途撥號是否取消、先前取得的舊值能否繼續用、失敗後是否停服、跨重啟恢復及使用者手選皆未由 A2 裁決。參見 [Forward T2](Forward.md)。Windows 的核心替換路徑不符合 A2，見[重現案例](../../client/docs/irm1.md)。
+- [刷新結果](../../client/src/v1/refresh.rs#L32) 區分 Applied、RestartRequired、Failed 等。請求重新載入不是已生效；[前綴變更需重啟](../../client/src/v1/forward.rs#L1386) 不自動算切換。
+- [原地更新或換核心](../../client/src/v1/forward.rs#L1085)都在[同一把寫鎖](../../client/src/v1/selection.rs#L58)內替換策略與配套的撥號器。替換是生效點，早於[記錄 Applied](../../client/src/v1/forward.rs#L1433)及離線快取保存。未通過檢查的候選核心不替換當前值。
+- [Router::plan 與 answer](../../client/src/v1/flow.rs#L109) 各自取得策略和撥號器。審查要追到消費者實際取得的內容，不能把一條長壽連線的開始時間當成所有後續新取得的開始時間。如何界定一次取得須對照端的實際接口與資料依賴，不按測試結果事後重劃。
+- 一次取得後持有多久、是否重取、在途撥號是否取消、先前取得的舊值能否繼續用、失敗後是否停服、跨重啟恢復及使用者手選皆未由 A2 裁決。參見 [Forward T2](Forward.md) 與 [Windows 舊引用回歸測試](../../client/docs/irm1.md)。

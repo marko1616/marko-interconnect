@@ -31,6 +31,11 @@ pub struct Pair {
     egress_families: Option<super::egress::UplinkFamilies>,
 }
 pub struct Dial {
+    // Bound at preparation, never reconstructed from the latest supervisor state.
+    #[cfg(any(windows, test))]
+    endpoint: std::net::SocketAddr,
+    #[cfg(any(windows, test))]
+    identity: [u8; 32],
     pub(super) wg_check: Option<WgCheck>,
     config: Value,
     users: BTreeMap<String, (String, String)>,
@@ -217,10 +222,26 @@ impl Pair {
             .remove("format_version");
         config["inbounds"] = json!([{"type":"socks","listen":Ipv4Addr::LOCALHOST.to_string(),"listen_port":port.get(),"users":wire_users}]);
         config["route"] = json!({"default_domain_resolver":"bootstrap","rules":rules});
-        Ok(Dial { config, users, wg_check:self.wg_check.clone() })
+        Ok(Dial {
+            #[cfg(any(windows, test))]
+            endpoint: (Ipv4Addr::LOCALHOST, port.get()).into(),
+            #[cfg(any(windows, test))]
+            identity: self.dial_identity(),
+            config,
+            users,
+            wg_check: self.wg_check.clone(),
+        })
     }
 }
 impl Dial {
+    #[cfg(any(windows, test))]
+    pub(super) fn endpoint(&self) -> std::net::SocketAddr {
+        self.endpoint
+    }
+    #[cfg(any(windows, test))]
+    pub(super) fn matches(&self, pair: &Pair) -> bool {
+        self.identity == pair.dial_identity()
+    }
     pub fn config(&self) -> &Value {
         &self.config
     }

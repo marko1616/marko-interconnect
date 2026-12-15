@@ -92,7 +92,7 @@ python3 client/tests/desktop/portable-source.py
 
 ## Routing contracts
 
-Use [IRM-1](modules/README.md) for configuration, matching, ordering and execution. See the [Windows mapping and tests](../client/docs/irm1.md) for scope and the CFG-A2 core-replacement discrepancy. Lean checks implications of contracts, not the binary.
+Use [IRM-1](modules/README.md) for configuration, matching, ordering and execution. See the [Windows mapping and tests](../client/docs/irm1.md) for scope and the CFG-A2 core-replacement regression. One Selection per Forward run publishes the policy and dialer together; a fresh read by an existing worker uses this same publication point. Lean checks implications of contracts, not the binary.
 
 ## Historical routing review (2026-12-14)
 

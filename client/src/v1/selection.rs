@@ -1,9 +1,18 @@
-//! In-process selector boundary. No credentials, service actions, or WG access.
-use super::{Member, Policy};
+//! A single publication point per Forward run, including across core replacements.
+//! The selector IPC exposes only the view and selection commands, never the dialer.
+use super::{Dial, Member, Pair, Policy};
 use serde::Deserialize;
-use std::{io, sync::RwLock};
+use std::{
+    io,
+    sync::{Arc, RwLock},
+};
 
-pub(super) struct Selection(RwLock<Policy>);
+struct Active {
+    policy: Policy,
+    dial: Arc<Dial>,
+}
+
+pub(super) struct Selection(RwLock<Active>);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -12,35 +21,53 @@ enum Request {
     Select { group: String, member: Member },
 }
 
+impl Active {
+    fn checked(pair: Pair, dial: Arc<Dial>) -> Result<Self, &'static str> {
+        if !dial.matches(&pair) {
+            return Err("dial changed; restart required");
+        }
+        Ok(Self {
+            policy: pair.into_policy(),
+            dial,
+        })
+    }
+}
+
 impl Selection {
-    pub(super) fn new(policy: Policy) -> Self {
-        Self(RwLock::new(policy))
+    pub(super) fn new(pair: Pair, dial: Arc<Dial>) -> Result<Self, &'static str> {
+        Ok(Self(RwLock::new(Active::checked(pair, dial)?)))
     }
 
     pub(super) fn inspect<T>(&self, decide: impl FnOnce(&Policy) -> T) -> io::Result<T> {
-        let policy = self.0.read().map_err(|_| io::ErrorKind::Other)?;
-        Ok(decide(&policy))
+        let active = self.0.read().map_err(|_| io::ErrorKind::Other)?;
+        Ok(decide(&active.policy))
     }
 
-    #[cfg(any(windows, test))]
-    pub(super) fn replacement(&self, candidate: super::Pair) -> Result<Self, &'static str> {
-        let active = self.0.read().map_err(|_| "selector unavailable")?;
-        let mut policy = candidate.into_policy();
-        policy.retain_selection(&active);
-        Ok(Self::new(policy))
+    // Snapshot both resources under one read guard. Release before DNS or socket I/O.
+    pub(super) fn acquire(&self) -> io::Result<(Policy, Arc<Dial>)> {
+        let active = self.0.read().map_err(|_| io::ErrorKind::Other)?;
+        Ok((active.policy.clone(), Arc::clone(&active.dial)))
     }
-    pub(super) fn refresh(
-        &self,
-        expected: [u8; 32],
-        candidate: super::Pair,
-    ) -> Result<(), &'static str> {
-        if candidate.dial_identity() != expected {
-            return Err("dial changed; restart required");
-        }
+
+    // Administrative requests need only the live dialer, not a policy copy.
+    pub(super) fn dial(&self) -> Result<Arc<Dial>, &'static str> {
+        let active = self.0.read().map_err(|_| "selector unavailable")?;
+        Ok(Arc::clone(&active.dial))
+    }
+
+    pub(super) fn replace(&self, pair: Pair, dial: Arc<Dial>) -> Result<(), &'static str> {
+        let mut next = Active::checked(pair, dial)?;
         let mut active = self.0.write().map_err(|_| "selector unavailable")?;
-        let mut policy = candidate.into_policy();
-        policy.retain_selection(&active);
-        *active = policy;
+        next.policy.retain_selection(&active.policy);
+        *active = next;
+        Ok(())
+    }
+
+    pub(super) fn refresh(&self, pair: Pair) -> Result<(), &'static str> {
+        let mut active = self.0.write().map_err(|_| "selector unavailable")?;
+        let mut next = Active::checked(pair, Arc::clone(&active.dial))?;
+        next.policy.retain_selection(&active.policy);
+        *active = next;
         Ok(())
     }
 
@@ -64,6 +91,7 @@ impl Selection {
                 .0
                 .write()
                 .map_err(|_| "selector unavailable")?
+                .policy
                 .select(&group, member)
                 .map(|_| b"ok".to_vec()),
         }
@@ -85,7 +113,8 @@ fn publisher_gui_protocol_round_trip() {
         "blacklist-full",
     )
     .unwrap();
-    let selector = Selection::new(pair.into_policy());
+    let dial = Arc::new(pair.prepare_dial(1.try_into().unwrap()).unwrap());
+    let selector = Selection::new(pair, dial).unwrap();
     let view = || {
         let bytes = selector.dispatch(br#"{"op":"view"}"#).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -126,8 +155,7 @@ fn publisher_gui_protocol_round_trip() {
         "blacklist-full",
     )
     .unwrap();
-    let expected = active.dial_identity();
-    selector.refresh(expected, active).unwrap();
+    selector.refresh(active).unwrap();
     assert_eq!(
         view()["groups"]["proxy"]["selected"]["group"],
         "country-SGP"
@@ -139,7 +167,17 @@ fn publisher_gui_protocol_round_trip() {
         "blacklist-full",
     )
     .unwrap();
-    assert!(selector.refresh([0; 32], candidate).is_err());
+    let mut changed: serde_json::Value = serde_json::from_slice(&read("dial")).unwrap();
+    changed["outbounds"][1]["server_port"] = serde_json::json!(12346);
+    let other = Pair::parse(
+        &read("policy"),
+        &serde_json::to_vec(&changed).unwrap(),
+        &catalog.device_id,
+        "blacklist-full",
+    )
+    .unwrap();
+    assert!(!candidate.same_dial(&other));
+    assert!(selector.refresh(other).is_err());
     assert_eq!(
         view()["groups"]["proxy"]["selected"]["group"],
         "country-SGP"

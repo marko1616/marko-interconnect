@@ -506,12 +506,11 @@ impl Reply {
 #[cfg(test)]
 fn handle(
     stream: TcpStream,
-    dial: &Dial,
-    core: SocketAddr,
+    dial: Arc<Dial>,
     auth: Option<&IngressAuth>,
     choose: impl Fn(Target) -> io::Result<(Route, Target)>,
 ) -> io::Result<()> {
-    handle_with_dns(stream, dial, core, auth, choose, |_| {
+    handle_with_dns(stream, dial, auth, choose, |_| {
         Err(io::ErrorKind::PermissionDenied.into())
     })
 }
@@ -539,13 +538,13 @@ impl IngressSource {
 #[cfg(test)]
 pub(super) fn handle_with_dns(
     stream: TcpStream,
-    dial: &Dial,
-    core: SocketAddr,
+    dial: Arc<Dial>,
     auth: Option<&IngressAuth>,
     choose: impl Fn(Target) -> io::Result<(Route, Target)>,
     answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
     let planner = super::flow::FnPlanner::new(
+        dial,
         |dest, _| {
             let (route, target) = choose(dest)?;
             Ok(PlannedRoute::same(route, target))
@@ -555,8 +554,6 @@ pub(super) fn handle_with_dns(
     handle_with_dns_cancel(
         stream,
         IngressSource::Mixed,
-        dial,
-        core,
         auth,
         &planner,
         || Ok(()),
@@ -567,8 +564,6 @@ pub(super) fn handle_with_dns(
 pub(super) fn handle_with_dns_cancel<G>(
     mut stream: TcpStream,
     source: IngressSource,
-    dial: &Dial,
-    core: SocketAddr,
     auth: Option<&IngressAuth>,
     planner: &impl Planner,
     promote: impl FnOnce() -> io::Result<G>,
@@ -581,7 +576,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     if stream.peek(&mut first)? != 1 {
         return Err(invalid());
     }
-    let session = TcpSession { dial, core, planner, stop };
+    let session = TcpSession { planner, stop };
     if first[0] == b'C' {
         let dest = http_connect_request(&mut stream, auth)?;
         return session.serve(stream, Reply::HttpConnect, "http", dest, None, promote);
@@ -631,7 +626,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     let dest = target(&mut stream, kind)?;
     if command == 3 {
         let _session = promote()?;
-        return super::udp::associate(stream, dest, source, tun_process, dial, core, planner, stop);
+        return super::udp::associate(stream, dest, source, tun_process, planner, stop);
     }
     if dest.port == 0 {
         return Err(invalid());
@@ -661,8 +656,6 @@ pub(super) fn handle_with_dns_cancel<G>(
 
 /// One proxied TCP stream after its ingress handshake.
 struct TcpSession<'a, P> {
-    dial: &'a Dial,
-    core: SocketAddr,
     planner: &'a P,
     stop: &'a std::sync::atomic::AtomicBool,
 }
@@ -704,10 +697,11 @@ impl<P: Planner> TcpSession<'_, P> {
             .planner
             .plan(dest, hints)
             .inspect_err(|_| forward_event(ForwardEvent::Plan))
-            .and_then(|planned| {
+            .and_then(|bound| {
+                let (planned, dial) = bound.into_parts();
                 let rejected = matches!(planned.route, Route::Reject);
                 let labels = (format_route(&planned.route), planned.label());
-                connect((planned.route, planned.dial_target), self.dial, self.core)
+                connect((planned.route, planned.dial_target), &dial, dial.endpoint())
                     .inspect_err(|_| {
                         forward_event(if rejected {
                             ForwardEvent::Rejected
@@ -991,7 +985,7 @@ pub(super) fn supervise_bound_with_options(
     if let Some(b) = &binding {
         b.check(&pair.policy().private_prefixes())?;
     }
-    let (mut core, mut addr, dial) = start_core(&pair, exe)?;
+    let (mut core, addr, dial) = start_core(&pair, exe)?;
     on_runtime(Some(core.0.id()), None, None);
     let on_runtime = Arc::new(on_runtime);
     let binding = binding.map(Arc::new);
@@ -1037,13 +1031,16 @@ pub(super) fn supervise_bound_with_options(
     let refresh_families = pair.egress_families();
     // TUN routes are built from these prefixes; a refresh may not move them silently.
     let pinned_prefixes = capture_exe.is_some().then(|| pair.policy().private_prefixes());
-    let mut identity = pair.dial_identity();
-    let policy = super::selection::Selection::new(pair.into_policy());
+    let state = Arc::new(super::selection::Selection::new(pair, Arc::new(dial))?);
     let auth = Arc::new(auth);
     let dns = Arc::new(super::dns::DnsRuntime::new());
-    let mut state = Arc::new((policy, dial));
-    let shared_identity = Arc::new(std::sync::Mutex::new(identity));
     let (publish, changes) = std::sync::mpsc::sync_channel::<Candidate>(1);
+    let _link_guard = if let Some(r) = &refresh {
+        *r.link.write().map_err(|_| "Forward core state unavailable")? = Some(state.clone());
+        Some(LinkGuard(Arc::clone(&r.link)))
+    } else {
+        None
+    };
     let refresh = refresh.map(|r| {
         let worker = RefreshWorker {
             source: r.source,
@@ -1052,7 +1049,7 @@ pub(super) fn supervise_bound_with_options(
             control: Arc::clone(&r.control),
             link: Arc::clone(&r.link),
             exe: exe.to_owned(),
-            identity: Arc::clone(&shared_identity),
+            state: Arc::clone(&state),
             egress: (refresh_egress, refresh_families),
             wg_check: refresh_wg,
             pinned_prefixes,
@@ -1068,12 +1065,7 @@ pub(super) fn supervise_bound_with_options(
             profile: r.profile,
             control: r.control,
             store: r.store,
-            link: r.link,
         }
-    });
-    let _link_guard = refresh.as_ref().map(|r| {
-        r.publish_core(&state, addr);
-        LinkGuard(Arc::clone(&r.link))
     });
     let established = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1091,18 +1083,11 @@ pub(super) fn supervise_bound_with_options(
             let Candidate { pair, staged, documents, revision } = candidate;
             let next_retry = retry_pair.is_some().then(|| pair.clone());
             let applied = match staged {
-                Some((mut candidate_core, candidate_addr, candidate_dial)) => {
+                Some((mut candidate_core, _, candidate_dial)) => {
                     if !matches!(candidate_core.0.try_wait(), Ok(None)) {
                         Err("candidate core exited before the switch")
                     } else {
-                        let candidate_identity = pair.dial_identity();
-                        state.0.replacement(pair).map(|policy| {
-                            state = Arc::new((policy, candidate_dial));
-                            addr = candidate_addr;
-                            identity = candidate_identity;
-                            if let Ok(mut shared) = shared_identity.lock() {
-                                *shared = identity;
-                            }
+                        state.replace(pair, Arc::new(candidate_dial)).map(|()| {
                             core = candidate_core;
                             on_runtime(
                                 Some(core.0.id()),
@@ -1116,8 +1101,7 @@ pub(super) fn supervise_bound_with_options(
                     }
                 }
                 None => state
-                    .0
-                    .refresh(identity, pair)
+                    .refresh(pair)
                     .map(|_| "policy updated in place; no core restart"),
             };
             if applied.is_ok() {
@@ -1126,7 +1110,7 @@ pub(super) fn supervise_bound_with_options(
                 }
             }
             if let Some(r) = &refresh {
-                r.finish(applied, &revision, &documents, &state, addr);
+                r.finish(applied, &revision, &documents);
             }
         }
         if let Some(check) = capture.as_mut().map(|capture| capture.check()) {
@@ -1188,13 +1172,13 @@ pub(super) fn supervise_bound_with_options(
                 let helper = helper.to_owned();
                 let pair = pair.clone();
                 let binding = retry_binding.clone();
-                let state = state.clone();
+                let dial = state.dial()?;
                 let capture_auth = capture_auth.clone();
                 let on_runtime = on_runtime.clone();
                 let core_pid = core.0.id();
                 let job = std::thread::Builder::new().name("capture-restart".into()).spawn(move || {
                     if let Some(b) = &binding { b.check(&pair.policy().private_prefixes())?; }
-                    let c = launch_capture(&helper, &pair, &state.1, addr, capture_auth.as_deref(),
+                    let c = launch_capture(&helper, &pair, &dial, dial.endpoint(), capture_auth.as_deref(),
                         capture_port, binding.as_ref().map(|b| b.name()).unwrap_or(""))?;
                     publish_capture(&on_runtime, core_pid, Some(&c));
                     Ok(c)
@@ -1216,7 +1200,6 @@ pub(super) fn supervise_bound_with_options(
                     .and_then(|r| r.control.dispatch(request))
                     .unwrap_or_else(|| {
                         state
-                            .0
                             .dispatch(request)
                             .unwrap_or_else(|_| b"rejected".to_vec())
                     })
@@ -1233,16 +1216,13 @@ pub(super) fn supervise_bound_with_options(
                 dns_count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        if let Ok(policy) = state.0.inspect(Clone::clone) {
-                            let response = dns
-                                .answer(&policy, &state.1, addr, &query[..n])
-                                .or_else(|_| {
-                                    super::dns_wire::Question::request(&query[..n])
-                                        .map(|q| q.response(&query[..n], &[], 2))
-                                });
-                            if let Ok(response) = response {
-                                let _ = socket.send_to(&response, peer);
-                            }
+                        let router = super::flow::Router { selection: &state, dns: &dns };
+                        let response = router.answer(&query[..n]).or_else(|_| {
+                            super::dns_wire::Question::request(&query[..n])
+                                .map(|q| q.response(&query[..n], &[], 2))
+                        });
+                        if let Ok(response) = response {
+                            let _ = socket.send_to(&response, peer);
                         }
                         counter.fetch_sub(1, Ordering::Relaxed);
                     })
@@ -1278,16 +1258,12 @@ pub(super) fn supervise_bound_with_options(
                                 IngressSource::Tun => tun_auth.as_deref(),
                             };
                             let router = super::flow::Router {
-                                selection: &state.0,
-                                dial: &state.1,
-                                core: addr,
+                                selection: &state,
                                 dns: &dns,
                             };
                             let result = handle_with_dns_cancel(
                                 stream,
                                 source,
-                                &state.1,
-                                addr,
                                 effective_auth,
                                 &router,
                                 move || { let relay = Permit::take(&established,512)?; drop(handshake); Ok(relay) },
@@ -1359,7 +1335,7 @@ struct RefreshWorker {
     control: Arc<super::refresh::RefreshControl>,
     link: super::refresh::CoreLink,
     exe: std::path::PathBuf,
-    identity: Arc<std::sync::Mutex<[u8; 32]>>,
+    state: Arc<super::selection::Selection>,
     egress: (Option<String>, Option<super::egress::UplinkFamilies>),
     wg_check: Option<super::projection::WgCheck>,
     pinned_prefixes: Option<Vec<String>>,
@@ -1416,13 +1392,11 @@ impl RefreshWorker {
                 ));
             }
         }
-        let current = *self.identity.lock().map_err(|_| failed("identity unavailable".into()))?;
-        let staged = if pair.dial_identity() == current {
+        let current = self.state.dial().map_err(|e| failed(e.into()))?;
+        let staged = if current.matches(&pair) {
             if pair.egress_name().is_some() {
-                if let Some((live_state, live_addr)) = self.link.read().ok().and_then(|g| g.clone()) {
-                    super::path_probe::verify(&pair, &live_state.1, live_addr, "Refresh policy check")
-                        .map_err(failed)?;
-                }
+                super::path_probe::verify(&pair, &current, current.endpoint(), "Refresh policy check")
+                    .map_err(failed)?;
             }
             None
         } else {
@@ -1436,36 +1410,26 @@ impl RefreshWorker {
     }
 }
 
-/// Supervisor-side refresh state: records results, persists verified profiles
-/// and publishes the live core for uplink-bound requests.
+/// Supervisor-side refresh state: record results and persist verified profiles.
 #[cfg(any(windows, test))]
 struct Applied {
     device: String,
     profile: String,
     control: Arc<super::refresh::RefreshControl>,
     store: Option<Arc<dyn super::refresh::ProfileStore>>,
-    link: super::refresh::CoreLink,
 }
 
 #[cfg(any(windows, test))]
 impl Applied {
-    fn publish_core(&self, state: &Arc<(super::selection::Selection, Dial)>, addr: SocketAddr) {
-        if let Ok(mut link) = self.link.write() {
-            *link = Some((Arc::clone(state), addr));
-        }
-    }
     fn finish(
         &self,
         applied: Result<&'static str, &'static str>,
         revision: &str,
         documents: &super::Documents,
-        state: &Arc<(super::selection::Selection, Dial)>,
-        addr: SocketAddr,
     ) {
         use super::refresh::Outcome;
         match applied {
             Ok(how) => {
-                self.publish_core(state, addr);
                 self.control.record(Outcome::Applied, Some(revision), how);
                 if let Some(store) = &self.store {
                     if let Err(e) = store.save(&self.device, &self.profile, documents) {
@@ -1556,8 +1520,7 @@ mod tests {
                 let (stream, _) = listener.accept().unwrap();
                 assert!(handle(
                     stream,
-                    &dial,
-                    addr,
+                    Arc::new(dial),
                     Some(&IngressAuth::parse(&[b'a'; 48]).unwrap()),
                     |_| panic!("unauthorized policy request")
                 )
@@ -1599,7 +1562,7 @@ mod tests {
                 stream.set_read_timeout(Some(WAIT)).unwrap();
                 let (pair, _) = fixture(None);
                 let dial = pair.prepare_dial(12345.try_into().unwrap()).unwrap();
-                assert!(handle(stream, &dial, address, Some(&auth), |_| panic!("wrong user")).is_err());
+                assert!(handle(stream, Arc::new(dial), Some(&auth), |_| panic!("wrong user")).is_err());
             });
             scope.spawn(|| {
                 let (mut s, _) = upstream.accept().unwrap();
@@ -1774,7 +1737,8 @@ mod tests {
     #[test]
     fn selector_switches_new_plans_and_rejects_invalid_operations() {
         let (pair, id) = fixture(None);
-        let state = super::super::selection::Selection::new(pair.into_policy());
+        let dial = Arc::new(pair.prepare_dial(1.try_into().unwrap()).unwrap());
+        let state = super::super::selection::Selection::new(pair, dial).unwrap();
         let pick = || {
             state
                 .inspect(|policy| {
@@ -1902,9 +1866,7 @@ mod tests {
         let (pair, id) = fixture(None);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = upstream.local_addr().unwrap();
-        let dial = pair
-            .prepare_dial(address.port().try_into().unwrap())
-            .unwrap();
+        let dial = Arc::new(pair.prepare_dial(address.port().try_into().unwrap()).unwrap());
         let client_side = TcpListener::bind("127.0.0.1:0").unwrap();
         let inbound = client_side.local_addr().unwrap();
         std::thread::scope(|scope| {
@@ -1933,7 +1895,7 @@ mod tests {
             scope.spawn(|| {
                 let (stream, _) = client_side.accept().unwrap();
                 stream.set_nonblocking(true).unwrap();
-                handle(stream, &dial, address, None, |dest| {
+                handle(stream, dial.clone(), None, |dest| {
                     plan(pair.policy(), dest)
                 })
                 .unwrap();
@@ -2053,10 +2015,9 @@ mod tests {
                 let _ = handle_with_dns_cancel(
                     stream,
                     IngressSource::Tun,
-                    &dial,
-                    SocketAddr::from(([127, 0, 0, 1], 1)),
                     Some(&auth),
                     &super::super::flow::FnPlanner::new(
+                        Arc::new(dial),
                         |dest, _| Ok(PlannedRoute::same(Route::Direct, dest)),
                         |_| Err(io::ErrorKind::PermissionDenied.into()),
                     ),
@@ -2267,9 +2228,11 @@ mod tests {
 
     /// Planner that records the sniffed name and routes everything direct.
     fn recording_planner(
+        dial: Dial,
         seen: &std::sync::Mutex<Vec<Option<String>>>,
     ) -> impl Planner + '_ {
         super::super::flow::FnPlanner::new(
+            Arc::new(dial),
             move |dest, hints: FlowHints<'_>| {
                 seen.lock()
                     .unwrap()
@@ -2297,9 +2260,9 @@ mod tests {
     #[test]
     fn tcp_ip_flow_is_sniffed_and_prelude_replayed_unchanged() {
         let seen = std::sync::Mutex::new(Vec::new());
-        let planner = recording_planner(&seen);
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let planner = recording_planner(dial, &seen);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let destination = upstream.local_addr().unwrap();
         let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2322,8 +2285,6 @@ mod tests {
                 handle_with_dns_cancel(
                     stream,
                     IngressSource::Mixed,
-                    &dial,
-                    "127.0.0.1:1".parse().unwrap(),
                     None,
                     &planner,
                     || Ok(()),
@@ -2341,9 +2302,9 @@ mod tests {
     #[test]
     fn silent_client_falls_back_to_ip_routing_after_the_sniff_wait() {
         let seen = std::sync::Mutex::new(Vec::new());
-        let planner = recording_planner(&seen);
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let planner = recording_planner(dial, &seen);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let destination = upstream.local_addr().unwrap();
         let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2359,8 +2320,6 @@ mod tests {
                 let _ = handle_with_dns_cancel(
                     stream,
                     IngressSource::Tun,
-                    &dial,
-                    "127.0.0.1:1".parse().unwrap(),
                     None,
                     &planner,
                     || Ok(()),
@@ -2379,9 +2338,9 @@ mod tests {
     fn quic_hello_split_across_datagrams_is_held_then_delivered_in_order() {
         use super::super::sniff::quic_tests::{crypto, protect_v1};
         let seen = std::sync::Mutex::new(Vec::new());
-        let planner = recording_planner(&seen);
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
+        let planner = recording_planner(dial, &seen);
         let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         echo.set_read_timeout(Some(WAIT)).unwrap();
         let echo_addr = echo.local_addr().unwrap();
@@ -2409,8 +2368,6 @@ mod tests {
                 let _ = handle_with_dns_cancel(
                     stream,
                     IngressSource::Tun,
-                    &dial,
-                    "127.0.0.1:1".parse().unwrap(),
                     None,
                     &planner,
                     || Ok(()),
@@ -2522,7 +2479,6 @@ mod tests {
 
     // A new read through a retained worker handle is not reuse of an old snapshot.
     #[test]
-    #[ignore = "CFG-A2: retired selectors still accept new reads after core replacement"]
     fn irm1_retired_core_must_not_return_old_policy_on_fresh_read() {
         use super::super::{selection::Selection, Context, Decision};
         let (_, old, dial) = doc_fixture(&[], Some("old.example"));
@@ -2538,7 +2494,9 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a.dial_identity(), b.dial_identity());
-        let state = std::sync::Arc::new(Selection::new(a.into_policy()));
+        let old_dial = Arc::new(a.prepare_dial(1111.try_into().unwrap()).unwrap());
+        let new_dial = Arc::new(b.prepare_dial(2222.try_into().unwrap()).unwrap());
+        let state = Arc::new(Selection::new(a, old_dial.clone()).unwrap());
         let worker = state.clone();
         let decide = |policy: &super::super::Policy| {
             policy.decide(
@@ -2557,7 +2515,11 @@ mod tests {
                 ..
             }
         ));
-        let state = state.replacement(b).unwrap();
+        let before = worker.acquire().unwrap();
+        assert!(state.refresh(b.clone()).is_err());
+        assert!(state.replace(b.clone(), old_dial.clone()).is_err());
+        assert_eq!(worker.inspect(decide).unwrap(), previous);
+        state.replace(b, new_dial.clone()).unwrap();
         let current = state.inspect(decide).unwrap();
         assert!(matches!(
             current,
@@ -2566,10 +2528,13 @@ mod tests {
                 ..
             }
         ));
-        // No read is in flight at the switch. A fresh read must fail or see B.
-        if let Ok(value) = worker.inspect(decide) {
-            assert_eq!(value, current);
-        }
+        // The old handle must still serve new requests, with the new dialer.
+        assert_eq!(worker.inspect(decide).unwrap(), current);
+        let after = worker.acquire().unwrap();
+        assert_eq!(decide(&after.0), current);
+        assert!(Arc::ptr_eq(&after.1, &new_dial));
+        assert_eq!(decide(&before.0), previous);
+        assert!(Arc::ptr_eq(&before.1, &old_dial));
     }
 
     #[test]
@@ -2598,7 +2563,10 @@ mod tests {
             control: Arc::clone(&control),
             link: core_link(),
             exe: std::path::PathBuf::from("/nonexistent/sing-box"),
-            identity: Arc::new(std::sync::Mutex::new(pair1.dial_identity())),
+            state: Arc::new(super::super::selection::Selection::new(
+                pair1.clone(),
+                Arc::new(pair1.prepare_dial(1111.try_into().unwrap()).unwrap()),
+            ).unwrap()),
             egress: (None, None),
             wg_check: None,
             pinned_prefixes: Some(pair1.policy().private_prefixes()),

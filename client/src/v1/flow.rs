@@ -14,6 +14,7 @@ use super::{
 use std::{
     io::{self, Read},
     net::{SocketAddr, TcpStream},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -73,11 +74,23 @@ impl PlannedRoute {
     }
 }
 
+/// A decision must travel with the dialer used to resolve it, not a later one.
+pub(super) struct BoundPlan {
+    route: PlannedRoute,
+    dial: Arc<Dial>,
+}
+
+impl BoundPlan {
+    pub(super) fn into_parts(self) -> (PlannedRoute, Arc<Dial>) {
+        (self.route, self.dial)
+    }
+}
+
 /// What the ingress handlers need from the routing layer.
 pub(super) trait Planner {
     /// FakeIP -> domain; refuses stale FakeIPs; real addresses pass through.
     fn restore(&self, dest: Target) -> io::Result<Target>;
-    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<PlannedRoute>;
+    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<BoundPlan>;
     /// Answer an application DNS query (hijacked port 53 traffic).
     fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>>;
 }
@@ -85,8 +98,6 @@ pub(super) trait Planner {
 /// The live planner: current selector state, dial credentials and the DNS runtime.
 pub(super) struct Router<'a> {
     pub selection: &'a Selection,
-    pub dial: &'a Dial,
-    pub core: SocketAddr,
     pub dns: &'a DnsRuntime,
 }
 
@@ -95,13 +106,14 @@ impl Planner for Router<'_> {
         self.selection
             .inspect(|policy| self.dns.restore(policy, dest))?
     }
-    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<PlannedRoute> {
-        let policy = self.selection.inspect(Clone::clone)?;
-        plan_resolved(&policy, self.dial, self.core, self.dns, dest, hints)
+    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<BoundPlan> {
+        let (policy, dial) = self.selection.acquire()?;
+        let route = plan_resolved(&policy, &dial, dial.endpoint(), self.dns, dest, hints)?;
+        Ok(BoundPlan { route, dial })
     }
     fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let policy = self.selection.inspect(Clone::clone)?;
-        self.dns.answer(&policy, self.dial, self.core, query)
+        let (policy, dial) = self.selection.acquire()?;
+        self.dns.answer(&policy, &dial, dial.endpoint(), query)
     }
 }
 
@@ -268,6 +280,7 @@ pub(super) fn plan_resolved(
 /// Test adapter: closures stand in for the live router; restoration is the identity.
 #[cfg(test)]
 pub(super) struct FnPlanner<P, A> {
+    dial: Arc<Dial>,
     plan: P,
     answer: A,
 }
@@ -278,8 +291,8 @@ where
     P: Fn(Target, FlowHints<'_>) -> io::Result<PlannedRoute>,
     A: Fn(&[u8]) -> io::Result<Vec<u8>>,
 {
-    pub(super) fn new(plan: P, answer: A) -> Self {
-        Self { plan, answer }
+    pub(super) fn new(dial: Arc<Dial>, plan: P, answer: A) -> Self {
+        Self { dial, plan, answer }
     }
 }
 
@@ -292,8 +305,11 @@ where
     fn restore(&self, dest: Target) -> io::Result<Target> {
         Ok(dest)
     }
-    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<PlannedRoute> {
-        (self.plan)(dest, hints)
+    fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<BoundPlan> {
+        Ok(BoundPlan {
+            route: (self.plan)(dest, hints)?,
+            dial: self.dial.clone(),
+        })
     }
     fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         (self.answer)(query)

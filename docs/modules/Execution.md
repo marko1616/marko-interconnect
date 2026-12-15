@@ -78,6 +78,6 @@ $$
 
 ## 二、實現部分
 
-- [Windows 決策](../../client/src/v1/policy.rs#L419)：普通落空、有域名而無 IP、Final 不是 Reject 且存在 CIDR 時才返回 Resolve。[規劃器](../../client/src/v1/flow.rs#L186) 在 Resolve 分支拿到地址再判；普通 Route 分支也可能為撥號解析，但不以答案重判。[應用 DNS](../../client/src/v1/dns.rs#L193) 是獨立入口。
+- [Windows 決策](../../client/src/v1/policy.rs#L419)：普通落空、有域名而無 IP、Final 不是 Reject 且存在 CIDR 時才返回 Resolve。[規劃器](../../client/src/v1/flow.rs#L225) 在 Resolve 分支拿到地址再判；普通 Route 分支也可能為撥號解析，但不以答案重判。[應用 DNS](../../client/src/v1/dns.rs#L193) 是獨立入口。
 - [原生生成器](../../server/compiler.py#L270) 可能在終止動作前生成 resolve，[兩段間](../../server/compiler.py#L330) 另有 resolve。應按來源分支審查，不把生成行號當來源位置，也不能將配置結構測試當成已驗證核心發包順序。
 - **審查邊界。** 覆蓋所有受管發起，核對操作前已知的證據、實際來源分支、通道、目標、快照和提交點。判定前在入口偷偷外查也要計入。僅有封包或最終出口都不能證明因果歸屬。Lean 不從系統還原事件，不能自行驗證 Subject 清單、Policy 同源性、地址來源、跨輪取得資格或歷史是否完整。CNAME 後繼、基礎設施解析、健康探測和其他外部操作不在此切片。缺證據時不能宣稱實現通過。

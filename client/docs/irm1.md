@@ -2,7 +2,7 @@
 
 **兩個域名共用一個 IP。最後查過哪一個，會不會改變下一條連線的出口？** 不會。Windows Forward 不再保存「真 IP 上次對應的域名」。只有本次流量提供的名稱才能作為真 IP 的提示。這項改動不影響正向 DNS 快取，也不取消 Fake-IP 還原。
 
-**配置者**可以先看下面兩個例子。**審查者**請從「程式碼與規格對照」開始。Windows v1 Forward 的普通規則按順序選擇第一條命中項，但換核心後，舊連線仍可能重新讀到過期配置。
+**配置者**可以先看下面兩個例子。**審查者**請從「程式碼與規格對照」開始。Windows v1 Forward 的普通規則按順序選擇第一條命中項。換核心後，舊連線下一次讀配置時，也會拿到新策略。
 
 ## 給配置者：什麼時候會洩漏域名？
 
@@ -52,7 +52,7 @@
 
 ### 2. 這一輪知道什麼？
 
-[Rules.lean](../../docs/modules/Rules.lean) 的 `Observation` 對應 [plan_resolved](../src/v1/flow.rs#L158) 交給求值器的 `Context`。
+[Rules.lean](../../docs/modules/Rules.lean) 的 `Observation` 對應 [plan_resolved](../src/v1/flow.rs#L170) 交給求值器的 `Context`。
 
 | Lean | Windows 來源 |
 |---|---|
@@ -78,26 +78,28 @@
 
 ### 4. 誰允許了這次 DNS 或連線？
 
-商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L186)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L193) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
+商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L196)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L193) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
 
 核對 [Execution.lean](../../docs/modules/Execution.lean) 的 `Contracts` 時，從本輪還沒選中任何規則開始，按實際順序問四個問題：
 
 1. **當時已選中哪條規則？** 固定本輪的觀測和使用者手選（`Frame`）。先確定結果（`commit`），才可為這個分支發起操作（`Owns`）。較後規則可先算完，不能先發 DNS。Reject 不允許本輪查 DNS 或連線。
 2. **目標對嗎？** 用請求和當時已有的合法答案（`Subject`）核對查詢名稱與類型、或目的 IP 和埠（`SameSubject`）。事後得到的答案不能解釋先前的連線。
 3. **路徑對嗎？** 從同版本的組和使用者選擇推導合法節點（`Policy / Grants`）。核對[解析器與傳輸](../src/v1/dns.rs#L38)：Direct 直連 Bootstrap；節點預設經該節點用 Upstream，指定 bootstrap 則直連 Bootstrap。失敗不代表可以自行改走其他出口。
-4. **真的送出了什麼？** 在 [DoH](../src/v1/dns/doh.rs#L20)、[TCP](../src/v1/forward.rs#L159) 和 [UDP](../src/v1/udp.rs#L314) 檢查何時發起操作（`issue / Effect`）。命中本地快取不算外發，逾時仍算一次嘗試。Direct 也可能由本機核心代為連線。
+4. **真的送出了什麼？** 在 [DoH](../src/v1/dns/doh.rs#L20)、[TCP](../src/v1/forward.rs#L159) 和 [UDP](../src/v1/udp.rs#L313) 檢查何時發起操作（`issue / Effect`）。命中本地快取不算外發，逾時仍算一次嘗試。Direct 也可能由本機核心代為連線。
 
-### 5. 已知問題：換核心後，舊連線仍能重新讀到過期策略
+### 5. 換核心後，舊連線用哪份配置？
 
-CFG-A2 要求所有取得配置的操作能排成同一個順序，保留已知的先後，每次讀到最近生效的整份配置。取得後沿用多久是另一個問題。
+看它**何時讀取配置**，不是何時接入。假設 A 讓 `old.example` 直連，B 改為走代理，之後沒有再切換：
 
-原地更新由同一把 [Selection 讀寫鎖](../src/v1/selection.rs#L20)保護。但[替換核心](../src/v1/forward.rs#L1099)會換一個 Selection。[已接入的工作](../src/v1/forward.rs#L1267)仍握有舊物件。例如舊 UDP 關聯收到下一筆資料時，[deliver](../src/v1/udp.rs#L314) 會再次呼叫 [plan](../src/v1/flow.rs#L98) 讀策略。
+- 工作在切換前已取得 A。沿用這份結果不違反 CFG-A2；舊核心退出也可能讓這次操作失敗。
+- 工作在切換完成後才開始讀。即使連線早已存在，這次也必須讀到 B，不能因為握著舊引用又讀到 A。
+- 讀取與切換重疊，可以讀到 A 或 B。但所有讀者要能排進同一個生效順序，不能先完整讀到 B，下一次才開始的讀取又退回 A。
 
-1. 舊策略 A 讓 old.example 直連。工作執行緒保留指向舊 Selection 的引用。
-2. 核心切換完成，從新的 Selection 讀到 B，這個域名改走代理。
-3. 此時才透過舊引用重新讀取，結果仍是 A。期間沒有回滾。
+舊版的問題出在第二種情況。換核心時它新建一個 `Selection`，舊工作卻仍從另一個物件讀 A。這正是 [CFG-A2 排除的過期讀取](../../docs/modules/Configuration.lean#L529)。
 
-這違反 CFG-A2。對照 [after_applied 的過期讀取案例](../../docs/modules/Configuration.lean#L523)和 [Rust 重現測試](../src/v1/forward.rs#L2523)。問題不在於先前已經取得 A 的工作繼續使用它，而在於**更新完成後才開始的新讀取仍拿到 A**。
+現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L1034)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
+
+[舊 UDP 關聯](../src/v1/udp.rs#L313)不用重建。下一次規劃發現核心已換，就先清掉舊的轉發 socket。即使節點名稱、目的 IP 和埠都沒變，也不能把新的資料報送進舊核心。這不表示已建立的 TCP 會自動遷移。
 
 ## 如何重現
 
@@ -106,16 +108,24 @@ CFG-A2 要求所有取得配置的操作能排成同一個順序，保留已知�
 ```sh
 cargo test --locked shared_cdn_answers
 cargo test --locked --test v1_windows irm1_first_match_matrix
-cargo test --locked --lib irm1_retired -- --ignored
+cargo test --locked --lib irm1_retired
 ```
 
-前兩項通過。[第一項](../src/v1/flow.rs#L394)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。第三項是單獨啟用的合規測試，當前會失敗。測試使用 Linux 上的共用 Rust 程式碼，不是 Windows TUN 實機測試。
+[第一項](../src/v1/flow.rs#L410)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2482)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+
+另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
+
+```sh
+cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ignored
+```
+
+[測試](../src/v1/integration.rs#L518)讓同一條 UDP 關聯跨越兩個 sing-box 核心。更新後，關聯內和獨立 DNS 入口的 Hosts 回答都從 `127.0.0.1` 變成 `127.0.0.2`。同一目的地的 UDP 資料報，以及先接入、更新後才送出 CONNECT 的 TCP，都要經過第二個本機代理。這些是 Linux 上共用 Rust 程式碼的測試，不是 Windows TUN 實機測試。
 
 ## 驗證範圍
 
 | 項目 | 核對結果 |
 |---|---|
 | CFG-A1 | 以配置警告中的 guard 做三種排列，核對服務端綁定、Windows 生成順序和 12 組決策；未逐份驗證全部規則資產、離線來源。 |
-| CFG-A2 | 原地更新有鎖保護；換核心的重新讀取測試不通過。測試證明讀到了舊策略，沒有證明封包已經直連出去。 |
+| CFG-A2 | 原地更新、換核心後的重新讀取及本機跨核心流量測試通過。這些案例不涵蓋所有並發歷史，也不是對整個客戶端的形式化證明。 |
 | RR-A、RT-A | 普通決策的掃描順序和上述匹配子集相符。測試直接提供 Rust 可接受的欄位組合，不代表服務端開放所有組合。 |
 | EX-A | 已核對普通分支到發起點的控制流程。Lean 的動作類型 `Target` 沒有獨立的指定節點或私網動作。節點選擇、地址來源、核心實際出口與完整事件順序仍缺端到端驗證。 |

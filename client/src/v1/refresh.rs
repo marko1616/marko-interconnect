@@ -392,9 +392,9 @@ pub(super) fn fetch_or_cached(
     }
 }
 
-/// The running Forward core, published for uplink-bound HTTPS. Empty while
-/// Forward is stopped.
-pub(super) type CoreLink = Arc<RwLock<Option<(Arc<(Selection, Dial)>, std::net::SocketAddr)>>>;
+/// Publish the run once. New uplink requests read the dialer from the same
+/// selection as traffic, not a second publication after the policy switch.
+pub(super) type CoreLink = Arc<RwLock<Option<Arc<Selection>>>>;
 
 pub(super) fn core_link() -> CoreLink {
     Arc::new(RwLock::new(None))
@@ -404,19 +404,19 @@ pub(super) fn core_link() -> CoreLink {
 /// binds to the selected uplink and resolves with the bootstrap DoH. It never
 /// touches the OS resolver (which TUN would answer with FakeIPs) or the TUN route.
 pub(super) struct BoundHttps {
-    state: Arc<(Selection, Dial)>,
-    core: std::net::SocketAddr,
+    dial: Arc<Dial>,
     tls: Arc<rustls::ClientConfig>,
 }
 
 impl BoundHttps {
     pub(super) fn from_link(link: &CoreLink) -> Result<Self, &'static str> {
-        let (state, core) = link
+        let dial = link
             .read()
             .map_err(|_| "Forward core state unavailable")?
             .clone()
-            .ok_or("Forward is not running")?;
-        if state.1.credentials("direct").is_none() {
+            .ok_or("Forward is not running")?
+            .dial()?;
+        if dial.credentials("direct").is_none() {
             return Err("Forward has no uplink-bound direct outbound");
         }
         let roots = rustls::RootCertStore {
@@ -425,7 +425,7 @@ impl BoundHttps {
         let tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Self { state, core, tls: Arc::new(tls) })
+        Ok(Self { dial, tls: Arc::new(tls) })
     }
 }
 
@@ -440,7 +440,7 @@ impl Transport for BoundHttps {
             },
             port,
         };
-        let stream = forward::connect((Route::Direct, target), &self.state.1, self.core)
+        let stream = forward::connect((Route::Direct, target), &self.dial, self.dial.endpoint())
             .map_err(|_| "uplink-bound connection failed")?;
         let timeout = Some(Duration::from_secs(60));
         stream.set_read_timeout(timeout).map_err(|_| "API request failed")?;
