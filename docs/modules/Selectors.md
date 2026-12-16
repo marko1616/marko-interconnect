@@ -14,7 +14,7 @@
 
 ### 為什麼載入成功仍可能拒絕？
 
-在 `356c226`，把 33 個組串成單一路徑，最後一組指向節點。若組名讓鏈頭先受檢，[載入檢查](../../client/src/v1/policy.rs#L294)會報 `group depth or cycle`。只改組名，讓鏈尾先受檢，檢查器會跳過已驗的子組，卻沒計入它們的高度，因而可能放行。從鏈頭[求值](../../client/src/v1/policy.rs#L405)時，讀完第 32 組仍未到節點，結果是 Reject。這是 Windows 的已知差異；32 組的同形測例在兩種排序下都成功。
+在 `356c226`，把 33 個組串成單一路徑，最後一組指向節點。若組名讓鏈頭先受檢，[載入檢查](../../client/src/v1/policy.rs#L302)會報 `group depth or cycle`。只改組名，讓鏈尾先受檢，檢查器會跳過已驗的子組，卻沒計入它們的高度，因而可能放行。從鏈頭[求值](../../client/src/v1/policy.rs#L413)時，讀完第 32 組仍未到節點，結果是 Reject。這是 Windows 的已知差異；32 組的同形測例在兩種排序下都成功。
 
 ### 兩個容易混淆的例子
 
@@ -23,4 +23,4 @@
 
 這兩項是本版的選擇行為，不是由 C 推出的跨端義務。若把組展開成節點時也改變了來源業務規則間的優先次序，則仍須按路由 C 強制審查。
 
-核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L72) · [手選](../../client/src/v1/policy.rs#L352) · [重放](../../client/src/v1/policy.rs#L347) · [葉節點](../../client/src/v1/policy.rs#L391) · [熱更新](../../client/src/v1/selection.rs#L58)
+核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L72) · [手選](../../client/src/v1/policy.rs#L360) · [重放](../../client/src/v1/policy.rs#L355) · [葉節點](../../client/src/v1/policy.rs#L399) · [熱更新](../../client/src/v1/selection.rs#L58)

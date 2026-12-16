@@ -43,9 +43,9 @@
 - [ ] **F5｜DNS：通道、答案與使用資格。** 從配置、模式和葉路徑建立 `Policy.channels`，追到 [Hosts、Fake-IP、正負快取、DoH](modules/DNS.md) 與可用地址。分開應用查詢、分類、撥號；節點自身解析、CNAME 後繼及探測須標出適用範圍。重放 HK → JP → HK、舊請求晚回、跨組同節點、TTL 到期及重啟。先裁決哪些資料仍可使用，再談失效機制；物理共享不自動等於語義等價。
 - [ ] **F6｜Forward：兩輪如何接起來？** 連接 [還原、前置拒絕、Route／Resolve、再判與最終撥號](modules/Forward.md)。證明同一輪的目標、地址來源和授權可追溯；跨輪明確何時沿用快照、何時重取。對照「規則已勝出，解析只供撥號」與「普通規則落空，依 Final 解析後再判」。即使第二輪拒絕，也不能抹去第一輪已發出的查詢。另列私網所有權、地址族、備選地址和重試的授權邊界。
 
-**F1 進度（2026-12-16）。** 獨立證明稿第二版已通過文件一致性與可讀性複審。Video 引用 JP，Music 展開 JP 並手選 J1。JP 切到 J2 後，Video 跟到 J2，Music 留在 J1。已用這個例子核對 Lean 推導、[服務端投影](../server/v1_projection.py)與 [Windows 求值](../client/src/v1/policy.rs#L391)；把引用錯當展開時，Video 也留在 J1。
+**F1 進度（2026-12-16）。** 獨立證明稿第二版已通過文件一致性與可讀性複審。Video 引用 JP，Music 展開 JP 並手選 J1。JP 切到 J2 後，Video 跟到 J2，Music 留在 J1。已用這個例子核對 Lean 推導、[服務端投影](../server/v1_projection.py)與 [Windows 求值](../client/src/v1/policy.rs#L399)；把引用錯當展開時，Video 也留在 J1。
 
-**F1 仍待採納。** 先裁決深度預算的適用範圍，處理[組名排序造成的載入差異](modules/Selectors.md)，再按 F8 把證明與測例接入本倉庫。現有 `check-lean --audit` 仍檢查 IRM-1 四個模組。
+**F1 仍待採納。** 先裁決深度預算的適用範圍，處理[組名排序造成的載入差異](modules/Selectors.md)。[F0 隨機測試](../formal/README.md) 已把獨立證明接到 Rust 測試，另以 `--depth` 重現載入差異。現有 `check-lean --audit` 仍檢查 IRM-1 四個模組。
 
 ### 已有定理，還缺哪些工程證據？
 

@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, net::IpAddr};
 
+#[cfg(test)]
+pub(super) mod formal;
+
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Member {
@@ -8,6 +11,7 @@ pub enum Member {
     Group(String),
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -18,6 +22,7 @@ pub enum Action {
     PrivateNetwork(String),
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dns {
@@ -77,6 +82,7 @@ struct FakePool {
     ipv6_pool: String,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Deserialize)]
 struct RawRule {
     #[serde(rename = "match")]
@@ -85,12 +91,14 @@ struct RawRule {
     dns: Dns,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Any {
     any: Vec<Predicate>,
 }
 
+#[cfg_attr(test, derive(serde::Serialize))]
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Predicate {
@@ -433,6 +441,8 @@ impl Policy {
                 .iter()
                 .any(|p| p.matches(&context, domain.as_deref()))
             {
+                #[cfg(test)]
+                formal::commit(self, Some(rule), false);
                 return Decision::Route {
                     route: self.route(&rule.action, context.ip, interface_available),
                     dns: rule.dns,
@@ -447,8 +457,12 @@ impl Policy {
             && route != Route::Reject
             && self.rules.iter().flatten().any(|p| !p.cidr.is_empty())
         {
+            #[cfg(test)]
+            formal::commit(self, None, true);
             Decision::Resolve { route, dns }
         } else {
+            #[cfg(test)]
+            formal::commit(self, None, false);
             Decision::Route {
                 route,
                 dns,

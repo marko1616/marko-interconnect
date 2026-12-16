@@ -223,6 +223,8 @@ pub(super) fn plan_resolved(
             (route, address)
         }
         Decision::Resolve { route, dns: mode } => {
+            #[cfg(test)]
+            super::policy::formal::fallthrough();
             let ip = dns.resolve(
                 policy,
                 dial,

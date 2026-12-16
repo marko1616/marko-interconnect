@@ -86,6 +86,9 @@ python3 cli.py check-lean --audit
 # Rust client unit & contract tests
 (cd client && cargo test)
 
+# Randomized Rust contract checks, including F1 (see ../formal/README.md)
+python3 formal/run.py --seed 1616 --count 128
+
 # Go TUN capture unit tests
 (cd client/capture && go test -tags with_gvisor ./...)
 

@@ -64,9 +64,9 @@
 
 ### 3. 哪一條勝出？
 
-[Compiled::matches](../src/v1/policy.rs#L465) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
+[Compiled::matches](../src/v1/policy.rs#L479) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
 
-**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L419) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
+**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L427) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
 
 [Routing.lean](../../docs/modules/Routing.lean) 用 `prior` 表示來源列表先後，用 `win` 表示哪個位置能被採用。`standard_laws` 證明「取候選中最小的下標」滿足五條要求：
 
@@ -97,7 +97,7 @@
 
 舊版的問題出在第二種情況。換核心時它新建一個 `Selection`，舊工作卻仍從另一個物件讀 A。這正是 [CFG-A2 排除的過期讀取](../../docs/modules/Configuration.lean#L529)。
 
-現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L1034)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
+現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L1038)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
 
 [舊 UDP 關聯](../src/v1/udp.rs#L313)不用重建。下一次規劃發現核心已換，就先清掉舊的轉發 socket。即使節點名稱、目的 IP 和埠都沒變，也不能把新的資料報送進舊核心。這不表示已建立的 TCP 會自動遷移。
 
@@ -111,7 +111,7 @@ cargo test --locked --test v1_windows irm1_first_match_matrix
 cargo test --locked --lib irm1_retired
 ```
 
-[第一項](../src/v1/flow.rs#L410)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2482)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+[第一項](../src/v1/flow.rs#L412)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2486)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
 
 另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
 

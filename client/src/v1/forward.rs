@@ -161,6 +161,10 @@ pub(super) fn connect(
     dial: &Dial,
     core: SocketAddr,
 ) -> io::Result<TcpStream> {
+    #[cfg(test)]
+    if super::policy::formal::dial(&route, &dest) {
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
     match route {
         Route::Direct if dial.credentials("direct").is_some() => {
             connect((Route::Node("direct".to_owned()), dest), dial, core)

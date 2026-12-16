@@ -33,6 +33,10 @@ pub(super) fn exchange(
         host: Host::Ip(upstream.server),
         port,
     };
+    #[cfg(test)]
+    if let Some(reply) = crate::v1::policy::formal::dns(&route, &target, &upstream.path, query) {
+        return reply;
+    }
     let stream = forward::connect((route, target), dial, core)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
