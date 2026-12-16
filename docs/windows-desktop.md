@@ -30,8 +30,8 @@ All three layers are cleanly separated:
   - When **ON**: system traffic is captured through an instance-owned Wintun adapter (`Interconn-<nonce>`) while the local HTTP/SOCKS5 proxy stays active at the same time.
   - Stopping restores normal routing; no OS-level kill switch is installed.
 - **WireGuard Intranet (independent)**
-  - Runs a native Go `wireguard-go` engine inside `marko-capture.exe --wg` (no second `sing-box.exe`), managing the `wg0` Wintun adapter directly.
-  - Peer, endpoint, route, and uplink changes are applied in place without dropping `wg0` or active SSH sessions, and DDNS peer endpoints re-resolve automatically over the bound uplink. Stopping Forward keeps WireGuard connected.
+  - Runs a native Go `wireguard-go` engine inside `marko-capture.exe --wg` (no second `sing-box.exe`), managing a Wintun adapter named `wg0` (tunnel type: `InterconnWG`).
+  - Compatible peer, endpoint, route and uplink changes update `wg0` in place. The engine re-resolves DDNS peer names over the bound uplink. Stopping Forward leaves WireGuard running; an existing SSH session still depends on peer reachability.
 - **Hot-Reload & Offline Startup Cache**
   - Config refreshes automatically on a configurable interval (default **60 seconds**, adjustable in **Settings** from `10` to `86400` seconds or `0` for manual-only; applies live without restart) even with TUN capture active, or immediately via **Reload Config** on the Dashboard or Proxies page.
   - Rule/node updates apply in place; outbound/dial changes stage and verify a new `sing-box` core before swapping without touching TUN or Wintun; private-network prefix changes prompt a Forward restart instead of silently mutating TUN routes.

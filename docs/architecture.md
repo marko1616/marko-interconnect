@@ -31,7 +31,7 @@ client/                      Rust client workspace
   capture/                   Go Wintun packet capture, native wireguard-go engine (`wgengine/`), and process lookup
   interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
-  tests/                     Rust contract/integration tests and static wiring checks
+  tests/                     Rust contract and integration tests
 skills/type-driven-development/  Static type-contract engineering rules (Rust/Haskell)
 ```
 
@@ -73,21 +73,27 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 
 ## Running Tests
 
+Run these Bash commands from the repository root. Use a Python environment with `requirements-menu.txt` installed. Tests that validate generated profiles run **sing-box 1.14.2**: set `SING_BOX` to its executable path if it is not at `/usr/local/bin/sing-box`. The [IRM-1 proof check](modules/README.md) needs Lean 4.19.0 on PATH.
+
 ```bash
 # Python server & management tests
-pytest server/tests management/tests
+python3 -m unittest discover -s server/tests -t .
+python3 -m unittest discover -s management/tests -t .
+
+# Rebuild the IRM-1 modules and audit their axiom dependencies
+python3 cli.py check-lean --audit
 
 # Rust client unit & contract tests
-cd client && cargo test
+(cd client && cargo test)
 
 # Go TUN capture unit tests
-cd client/capture && go test -tags with_gvisor ./...
+(cd client/capture && go test -tags with_gvisor ./...)
 
 # Desktop GUI host tests (layout, offscreen rendering, virtualization)
-cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui
+(cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui)
 
-# Portable static wiring & English-only asset check
-python3 client/tests/desktop/portable-source.py
+# Focused Windows packaging checks: file allowlist, checksums and asset cache
+python3 -m unittest management.tests.test_windows_release
 ```
 
 ## Routing contracts

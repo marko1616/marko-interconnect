@@ -34,7 +34,7 @@
 
 ## 給審查者：程式碼與規格對照
 
-核對版本：`0c9879c`。以下編號來自 [IRM-1 模組索引](../../docs/modules/README.md)。Lean 檢查的是規格內的推論；下文說明如何用 Rust 程式碼和測試核對前提。
+核對基線：`356c226`（V4/W2），含 `0c9879c` 移除真 IP 歷史反查、`a1df09d` 的回歸案例與 `e41dc58` 的跨核心讀取修復。以下編號來自 [IRM-1 模組索引](../../docs/modules/README.md)。Lean 檢查的是規格內的推論；下文說明如何用 Rust 程式碼和測試核對前提。
 
 | 編號 | 需要回答的問題 |
 |---|---|
@@ -111,7 +111,7 @@ cargo test --locked --test v1_windows irm1_first_match_matrix
 cargo test --locked --lib irm1_retired
 ```
 
-[第一項](../src/v1/flow.rs#L410)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2482)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+[第一項](../src/v1/flow.rs#L410)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2482)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
 
 另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
 

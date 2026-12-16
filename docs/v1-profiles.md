@@ -11,7 +11,7 @@ Authenticate using the device's Bearer token in the `Authorization: Bearer <key>
 | `GET /v1/profiles` | Lists the device's available profiles and current status (`ready`, `pending`, `not_configured`). |
 | `GET /v1/profiles/policy/{profile}` | Returns ordered routing rules, nested selector groups, node metadata, private prefixes, and DNS settings. |
 | `GET /v1/profiles/sing-box/{profile}` | Returns the companion `sing-box` outbound & native DNS config (each node outbound tagged by policy node ID; the client attaches its own local inbound). |
-| `GET /v1/profiles/sing-box/wireguard` | Returns the device's isolated system WireGuard config (or `{"configured": false}`), independent of forward subscriptions. |
+| `GET /v1/profiles/sing-box/wireguard` | Returns the device's standalone WireGuard settings in `sing_box_config`, or `{"configured": false}` if absent. This endpoint is independent of Forward subscriptions. |
 
 ### Status Codes
 
@@ -25,7 +25,7 @@ Authenticate using the device's Bearer token in the `Authorization: Bearer <key>
 
 - Because a server refresh can occur between requests, fetch `/policy/{profile}` and `/sing-box/{profile}` as a pair and verify that every dial outbound tag exists in the policy node list (retry on skew).
 - Remote SRS rule-sets are decoded and cached server-side using the pinned `sing-box` binary (refreshed every 7 days; on refresh failure the last validated decode is retained and retried after 5 minutes).
-- Native bootstrap DNS in both `sing-box` projections connects directly without an outbound detour.
+- Both projections specify direct bootstrap DNS. The WireGuard endpoint keeps the [sing-box payload format](../server/v1_projection.py#L41), but Windows does not start a second `sing-box.exe`. Rust [validates the envelope](../client/src/v1/projection.rs#L263) and [translates the interface, peers and resolver](../client/src/v1/wg.rs#L63) for the native `wireguard-go` engine in `marko-capture.exe --wg`.
 
 ## Android (SFA) & Legacy Config Endpoints
 

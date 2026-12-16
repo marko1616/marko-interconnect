@@ -2,7 +2,7 @@
 
 English | [中文](README_zh.md)
 
-Personal proxy profile publisher and Windows portable desktop client built around **sing-box 1.14.2**.
+**Interconn** is a personal proxy profile publisher and portable Windows desktop client built around **sing-box 1.14.2**. The repository path remains `singbox-config-service`.
 
 - **Config Publisher (`server/` + `cli.py`)**: Runs on Linux via Docker Compose behind your HTTPS reverse proxy. Pulls one or more HTTPS node subscriptions, probes node health, and serves per-device profiles for Android (SFA) and Windows.
 - **Windows Portable Client (`client/` + `client/interconn-iced-ui/`)**: Green, zero-install desktop app (`interconn-client.exe`) with a GPU-accelerated `iced` UI. Stores everything inside its own `data/` folder, runs a local HTTP/SOCKS5 proxy (`127.0.0.1:10808`) alongside optional TUN system capture (Wintun + per-connection process names), and manages an independent WireGuard intranet interface.

@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-基於 **sing-box 1.14.2** 的個人配置發布服務與 Windows 綠色桌面客戶端。
+**Interconn** 是 marko-interconnect 的簡稱，包含基於 **sing-box 1.14.2** 的個人配置發布服務與 Windows 綠色桌面客戶端。倉庫路徑沿用 `singbox-config-service`。
 
 - **配置發布服務端（`server/` + `cli.py`）**：以 Docker Compose 跑在 Linux 主機上，由現有 HTTPS 反向代理對外轉發。負責拉取多份 HTTPS 節點訂閱、做健康探測與節點重命名，並按設備下發 Android（SFA）與 Windows 配置。
 - **Windows 綠色桌面客戶端（`client/` + `client/interconn-iced-ui/`）**：解壓即用（`interconn-client.exe`），採用 GPU 加速的 `iced` 介面，所有配置、日誌與憑證都放在目錄內的 `data/`。支援同時開啟本地 HTTP/SOCKS5 代理（預設 `127.0.0.1:10808`）、可選的 TUN 系統接管（Wintun，連線面板顯示 TCP/UDP 程序名）以及獨立的 WireGuard 內網介面。
