@@ -1,48 +1,31 @@
 """Lifecycle and capability contracts, using synthetic feeds and real core checks."""
-from management import settings as cli_settings
-from server import contracts as s_contracts
-from server import diagnostics as s_diagnostics
-from server import http_api as s_http_api
-from server import probes as s_probes
-from server.tests.reference import profiles as s_profiles
-from server import publisher as s_publisher
-from server import settings as s_settings
-from server import storage as s_storage
-from server import subscriptions as s_subscriptions
 import copy
-from http.server import ThreadingHTTPServer
 import itertools
 import json
-import os
-from pathlib import Path
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
-from server.tests.test_service import root_settings, settings, nodes, no_check
-
-
-def composed(names=('normal', 'sg-business', 'resolver', 'bypass')):
-    root = root_settings()
-    shared = root['shared']
-    shared.pop('subscription_url'); shared.pop('subscription_user_agent')
-    shared['subscriptions'] = [
-        {'name': 'tag', 'url': 'https://tag.example.invalid/secret', 'update_policy': 'startup'},
-        {'name': 'other', 'url': 'https://other.example.invalid/secret', 'update_policy': 'poll',
-         'interval_seconds': 120}]
-    root['services'] = {
-        'normal': {'type': 'proxy'},
-        'sg-business': {'type': 'singapore', 'rules': shared.pop('singapore')},
-        'resolver': {'type': 'dns', 'hosts': shared.pop('dns_hosts', {})},
-        'bypass': {'type': 'direct', 'rules': shared.pop('direct')},
-        'overlay': {'type': 'wireguard'}}
-    root['devices'][0].pop('wireguard')
-    root['devices'][0].update(services=list(names), mode='global', ingress='mixed')
-    shared['own_hy2'] = None
-    shared['probe_interval_seconds'] = 60
-    return root
+from management import settings as cli_settings
+from server import diagnostics as s_diagnostics
+from server import http_api as s_http_api
+from server import probes as s_probes
+from server import publisher as s_publisher
+from server import settings as s_settings
+from server import storage as s_storage
+from server import subscriptions as s_subscriptions
+from server.tests.fixtures import ROOT
+from server.tests.fixtures.config import (
+    composed,
+    no_check,
+    nodes,
+    settings,
+)
+from server.tests.reference import profiles as s_profiles
 
 
 class LifecycleTests(unittest.TestCase):
@@ -215,7 +198,7 @@ class LifecycleTests(unittest.TestCase):
 
 class CompositionTests(unittest.TestCase):
     def test_shipped_composition_example_validates_after_placeholder_fill(self):
-        root = json.loads((Path(__file__).resolve().parents[2] / 'docs/composition.example.json').read_bytes())
+        root = json.loads((ROOT / 'docs/composition.example.json').read_bytes())
         root['public_base_url'] = 'https://profiles.example.invalid/prefix'
         for index, client in enumerate(root['devices']):
             client['api_key'] = f'client_{index}_' + 'x' * 40
@@ -261,26 +244,6 @@ class CompositionTests(unittest.TestCase):
             self.assertEqual(bool(p['endpoints']), wireguard)
             self.assertEqual([i['type'] for i in p['inbounds']],
                              {'mixed': ['mixed'], 'tun': ['tun'], 'both': ['tun', 'mixed']}[ingress])
-
-    def test_bad_references_duplicate_kinds_and_conflicting_legacy_settings_rejected(self):
-        cases = [(['missing'], 'client_services'), (['normal', 'normal'], 'client_services'),
-                 (['normal', 'other-proxy'], 'duplicate_service_type')]
-        for names, code in cases:
-            root = composed(names); root['services']['other-proxy'] = {'type': 'proxy'}
-            with self.assertRaisesRegex(s_contracts.Invalid, code): s_settings.device_settings(root)
-        root = composed(); root['shared']['direct'] = copy.deepcopy(s_settings.EMPTY_RULES)
-        with self.assertRaisesRegex(s_contracts.Invalid, 'composition_legacy_conflict'): s_settings.device_settings(root)
-        root = composed(['overlay'])
-        with self.assertRaisesRegex(s_contracts.Invalid, 'wireguard_service_config'): s_settings.device_settings(root)
-        root = composed(['resolver']); root['devices'][0]['mode'] = 'blacklist'
-        with self.assertRaisesRegex(s_contracts.Invalid, 'mode_requires_proxy'): s_settings.device_settings(root)
-
-    def test_invalid_source_policy_and_startup_interval_rejected(self):
-        for fields, code in [({'update_policy': 'start'}, 'subscription_update_policy'),
-                             ({'update_policy': 'startup', 'interval_seconds': 60}, 'startup_interval_conflict'),
-                             ({'update_policy': 'poll', 'interval_seconds': True}, 'subscription_interval')]:
-            root = composed(); root['shared']['subscriptions'][0].update(fields)
-            with self.assertRaisesRegex(s_contracts.Invalid, code): s_settings.device_settings(root)
 
     def test_render_merges_builtin_direct_only_into_explicit_direct_service(self):
         with tempfile.TemporaryDirectory() as tmp:

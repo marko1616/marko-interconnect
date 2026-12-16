@@ -1,38 +1,21 @@
 """Country partition, route contracts, and private migration safety."""
-import copy
-import json
-from pathlib import Path
-import tempfile
 import unittest
-from server.countries import ROWS, classify, country_tag
+
 from server.contracts import Invalid
-from server.settings import device_settings
-from server.tests.reference.selection import select
-from server.tests.reference.profiles import build_profile, client_variant, client_contract
+from server.countries import country_tag
 from server.probes import check_profile
-from server.tests.test_composition import composed
-from server.tests.test_service import no_check
+from server.settings import device_settings
+from server.tests.fixtures import ROOT
+from server.tests.fixtures.config import composed, no_check
+from server.tests.reference.profiles import (
+    build_profile,
+    client_contract,
+    client_variant,
+)
+from server.tests.reference.selection import select
 
 
 class CountryTests(unittest.TestCase):
-    def test_complete_code_table(self):
-        self.assertEqual(len(ROWS), 249)
-        for row in ROWS:
-            for key in ('alpha_2', 'alpha_3'):
-                self.assertEqual(classify(row[key] + '-node'), row['alpha_2'])
-            self.assertEqual(classify('ISO:' + row['numeric']), row['alpha_2'])
-            for fmt, key in [('alpha2', 'alpha_2'), ('alpha3', 'alpha_3'), ('numeric', 'numeric')]:
-                self.assertEqual(country_tag(row['alpha_2'], {'country_selectors': {'format': fmt}}), 'country-' + row[key])
-
-    def test_names_and_ambiguity(self):
-        examples = {'日本-AWS-004':'JP', 'hk-own-hy2':'HK', '英国-普通':'GB', '印尼-棉兰':'ID',
-            '台湾-普通':'TW', '法属圭亚那-普通':'GF', '法属留尼汪-普通':'RE', '刚果（布）':'CG',
-            '赤道几内亚':'GQ', '几内亚比绍':'GW', '澳大利亚-悉尼':'AU', '波黑共和国':'BA',
-            '美国-日本':'ukn', 'HK-SG':'ukn', '科索沃':'ukn', 'XKX':'ukn', '剩余流量: 3.7 TB':'ukn',
-            '套餐到期:长期有效':'ukn', 'login AWS 004':'ukn', '🇯🇵 Japan':'JP', '🇺🇸 日本':'ukn'}
-        for name, expected in examples.items():
-            self.assertEqual(classify(name), expected, name)
-
     def sample(self):
         settings = device_settings(composed())['phone']
         nodes = [{'type':'socks', 'tag':name, 'server':'127.0.0.1', 'server_port':10000+i}
@@ -75,14 +58,6 @@ class CountryTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid,'policy_target_unavailable'):
             client_variant(build_profile(s,chosen),s)
 
-    def test_bad_config(self):
-        for value in ({'format':'bad'}, None, {'format':'alpha2','extra':1}):
-            root=composed();root['shared']['country_selectors']=value
-            with self.assertRaises(Invalid): device_settings(root)
-        for target in ('country:XK','country:XKX','country:ZZ','country:999'):
-            root=composed();root['devices'][0]['destination_rules']=[{'match':{'domain':['example.org'],'domain_suffix':[],'ip_cidr':[]},'route':target}]
-            with self.assertRaises(Invalid): device_settings(root)
-
     def test_country_from_original_not_renamed_and_no_tag_collision(self):
         s, _ = self.sample()
         s['features'] = ['proxy', 'dns']
@@ -104,7 +79,7 @@ class CountryTests(unittest.TestCase):
         self.assertEqual(set(chosen['countries']),{'HK','SG'})
 
     def test_country_data_explicitly_allowed_in_docker_context(self):
-        root = Path(__file__).resolve().parents[2]
+        root = ROOT
         patterns = (root / '.dockerignore').read_text().splitlines()
         self.assertIn('!server/', patterns)
         self.assertIn('!server/data/', patterns)

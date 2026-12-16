@@ -1,3 +1,20 @@
+"""Profile validation, publication, HTTP and management commands."""
+
+import base64
+import copy
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
 from management import docker as cli_docker
 from management import messages as cli_messages
 from management import settings as cli_settings
@@ -6,239 +23,25 @@ from server import constants as s_constants
 from server import contracts as s_contracts
 from server import diagnostics as s_diagnostics
 from server import http_api as s_http_api
-from server import nodes as s_nodes
 from server import probes as s_probes
-from server.tests.reference import profiles as s_profiles
 from server import publisher as s_publisher
-from server import redaction as s_redaction
-from server.tests.reference import selection as s_selection
 from server import settings as s_settings
 from server import storage as s_storage
 from server import subscriptions as s_subscriptions
 from server import transport as s_transport
-import base64
-import copy
-from http.server import ThreadingHTTPServer
-import json
-import os
-from pathlib import Path
-import re
-import shutil
-import tempfile
-import threading
-import unittest
-import urllib.error
-import urllib.request
-from unittest.mock import patch
-
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def settings():
-    root = json.loads((ROOT / 'server/templates/private-config/settings.json').read_bytes())
-    s = root['shared']
-    # Exercise legacy compatibility with the new composition-first template.
-    s['direct'] = root['services']['bypass']['rules']
-    s['dns_hosts'] = root['services']['resolver']['hosts']
-    s['own_hy2'] = {'server': '', 'server_port': 443, 'password': '', 'tls': {}}
-    s.pop('subscriptions', None)
-    s['subscription_user_agent'] = 'v2rayNG'
-    s.update(api_key='test_' + 'x' * 40, subscription_url='https://subscription.example.invalid/feed')
-    s['wireguard'] = {'address': '10.77.0.2/32', 'private_key': '', 'peer_public_key': '',
-                      'endpoint': 'wg.example.invalid', 'port': 51820, 'mtu': 1280}
-    s['wireguard'].update(address='10.77.0.2/32', private_key=base64.b64encode(bytes(range(32))).decode(),
-                          peer_public_key=base64.b64encode(bytes(range(1, 33))).decode(), endpoint='wg.example.invalid')
-    s['own_hy2'].update(server='hk.example.invalid', password='synthetic-password',
-                        tls={'enabled': True, 'server_name': 'hk.example.invalid'})
-    s['direct'] = json.loads((ROOT / 'server/data/direct.json').read_bytes())
-    s['singapore'] = {'domain': ['exact.example.invalid'], 'domain_suffix': ['sg.example.invalid'],
-                      'ip_cidr': ['203.0.113.0/24', '2001:db8::/32']}
-    return s
-
-
-def root_settings(s=None):
-    s = copy.deepcopy(s if s is not None else settings())
-    device = {'id': 'phone', 'api_key': s.pop('api_key')}
-    if 'wireguard' in s:
-        device['wireguard'] = s.pop('wireguard')
-    return {'devices': [device],
-            'shared': s}
-
-
-def add_second_device(root):
-    other = copy.deepcopy(root['devices'][0])
-    other.update(id='tablet', api_key='tablet_' + 'y' * 40)
-    other['wireguard'].update(address='10.77.0.3/32',
-                              private_key=base64.b64encode(bytes(range(32, 64))).decode())
-    root['devices'].append(other)
-    return root
-
-
-def nodes():
-    return [{'type': 'socks', 'tag': tag, 'server': '127.0.0.1', 'server_port': 9+i, 'version': '5'}
-            for i,tag in enumerate(['HK a', 'HK b', 'HK c', 'SG a', 'SG b'])]
-
-
-def no_check(p):
-    pass
-
-
-class SelectionTests(unittest.TestCase):
-    def test_node_fingerprint_is_stable_across_order_and_tag_changes(self):
-        original = {'type': 'vmess', 'tag': 'HK first', 'server': 'node.example.invalid',
-                    'server_port': 443, 'uuid': 'synthetic-private-uuid'}
-        reordered = {'uuid': 'synthetic-private-uuid', 'server_port': 443,
-                     'server': 'node.example.invalid', 'tag': 'HK renamed', 'type': 'vmess'}
-        changed = dict(original, server_port=8443)
-        self.assertEqual(s_nodes.node_fingerprint(original), s_nodes.node_fingerprint(reordered))
-        self.assertNotEqual(s_nodes.node_fingerprint(original), s_nodes.node_fingerprint(changed))
-        self.assertRegex(s_nodes.node_fingerprint(original), r'^[0-9a-f]{12}$')
-        self.assertNotIn('synthetic-private-uuid', s_nodes.node_log_tag(original))
-
-    def test_all_candidates_measured_topk_sorted_no_backup_competition(self):
-        s = settings(); s['top_k'] = 2
-        seen = []
-        def measure(n, s):
-            seen.append(n['tag'])
-            return {'hk-001': 90, 'hk-002': 10, 'hk-003': 30, 'sg-001': 20, 'sg-002': 15, 'hk-own-hy2': 999}[n['tag']]
-        c, info = s_selection.select(nodes(), s, measure, no_check)
-        self.assertEqual(len(seen), 12)  # Google and CacheFly stages for five candidates.
-        self.assertEqual(seen.count('hk-own-hy2'), 2)
-        self.assertEqual([n['tag'] for n in c['hk']], ['HK b', 'HK c', 'hk-own-hy2'])
-        self.assertFalse(info['hk_fallback'])
-        self.assertEqual(info['counts']['hk'], {'tested': 3, 'healthy': 3, 'retained': 2})
-        profile = s_profiles.build_profile(s, c)
-        self.assertFalse(any(n['tag'] == 'hk' for n in profile['outbounds']))
-        pool = next(n for n in profile['outbounds'] if n['tag'] == 'proxy')
-        self.assertEqual(pool['default'], 'HK b')
-        self.assertEqual(set(pool['outbounds']), {'HK a', 'HK b', 'HK c', 'SG a', 'SG b', 'hk-own-hy2', 'country-HKG', 'country-SGP'})
-
-    def test_partial_failure_does_not_trigger_backup(self):
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: 3 if n['tag'] in ['hk-002', 'sg-001'] else None, no_check)
-        self.assertEqual(c['hk'][0]['tag'], 'HK b')
-        self.assertFalse(info['hk_fallback'])
-
-    def test_cachefly_weight_changes_order_and_rejects_failed_download(self):
-        s = settings(); s['top_k'] = 1
-        google = {'hk-001': 100, 'hk-002': 150, 'hk-003': 300,
-                  'sg-001': 100, 'sg-002': 150}
-        download = {'hk-001': 800, 'hk-002': 100, 'hk-003': 10,
-                    'sg-001': None, 'sg-002': 100, 'hk-own-hy2': None}
-        seen = []
-        def measure_download(node, settings_arg):
-            seen.append(node['tag'])
-            return download[node['tag']]
-        chosen, info = s_selection.select(nodes(), s, lambda n, s: google[n['tag']], no_check,
-                                measure_download=measure_download)
-        self.assertEqual(chosen['hk'][0]['tag'], 'HK b')
-        self.assertEqual(chosen['sg'][0]['tag'], 'SG b')
-        self.assertEqual(info['counts']['sg']['healthy'], 1)
-        self.assertEqual(set(seen), set(download) - {'hk-own-hy2'})
-
-    def test_debug_explains_every_candidate_decision(self):
-        s = settings(); s['top_k'] = 1
-        candidates = nodes() + [
-            {'type': 'socks', 'tag': 'HK d', 'server': 'node.example.invalid',
-             'server_port': 1080, 'version': '5'},
-            {'type': 'socks', 'tag': 'HK e', 'server': 'other.example.invalid',
-             'server_port': 1080, 'version': '5'}]
-        google = {'hk-001': 100, 'hk-002': 150, 'hk-003': None, 'hk-004': 400,
-                  'hk-005': 500,
-                  'sg-001': 100, 'sg-002': 200}
-        download = {'hk-001': 500, 'hk-002': 100, 'hk-004': 200, 'hk-005': None,
-                    'sg-001': None, 'sg-002': 100, 'hk-own-hy2': None}
-        with self.assertLogs(s_constants.LOG, level='DEBUG') as captured:
-            chosen, _ = s_selection.select(candidates, s, lambda n, s: google[n['tag']], no_check,
-                                 measure_download=lambda n, s: download[n['tag']])
-        self.assertEqual([n['tag'] for n in chosen['hk'][:1]], ['HK b'])
-        self.assertEqual([n['tag'] for n in chosen['sg']], ['SG b'])
-        logs = '\n'.join(captured.output)
-        by_tag = {n['tag']: s_nodes.node_log_tag(n) for n in chosen['hk'] + chosen['sg']}
-        # The original node config, not the selected set, supplies identifiers
-        # for candidates excluded from the final profile.
-        for tag, node in [('hk-001', candidates[0]), ('hk-002', candidates[1]),
-                          ('hk-003', candidates[2]), ('sg-001', candidates[3]),
-                          ('sg-002', candidates[4]), ('hk-004', candidates[5]),
-                          ('hk-005', candidates[6])]:
-            by_tag[tag] = tag + '@' + s_nodes.node_fingerprint(node)
-        self.assertIn('tag=' + by_tag['hk-004'], logs)
-        for tag, result in [('hk-001', 'selected'), ('hk-002', 'selected'),
-                            ('hk-003', 'google_failed'), ('hk-005', 'cachefly_failed'),
-                            ('sg-001', 'cachefly_failed'), ('sg-002', 'selected')]:
-            self.assertIn('tag=' + by_tag[tag] + ' result=' + result, logs)
-        self.assertIn('cachefly tag=' + by_tag['hk-002'] +
-                      ' result=ok ms=100 score_ms=130.000', logs)
-        self.assertNotIn('synthetic-private-uuid', logs)
-
-    def test_all_hk_failed_backup_then_recovery(self):
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: None if n['tag'].startswith('hk-0') else 12, no_check)
-        self.assertTrue(info['hk_fallback'])
-        self.assertEqual(c['hk'][0]['tag'], 'hk-own-hy2')
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: 20, no_check)
-        self.assertFalse(info['hk_fallback'])
-        self.assertEqual(c['hk'][-1]['tag'], 'hk-own-hy2')
-        self.assertNotEqual(c['hk'][0]['tag'], 'hk-own-hy2')
-
-    def test_missing_region_policy(self):
-        hk_only = [n for n in nodes() if n['tag'].startswith('HK')]
-        sg_only = [n for n in nodes() if n['tag'].startswith('SG')]
-        # No Singapore candidates: fail closed, Singapore has no backup.
-        with self.assertRaisesRegex(s_contracts.Invalid, 'singapore_unavailable'):
-            s_selection.select(hk_only, settings(), lambda n, s: 2, no_check)
-        # No all-failed/failed SG: fail closed too.
-        with self.assertRaisesRegex(s_contracts.Invalid, 'singapore_unavailable'):
-            s_selection.select(nodes(), settings(), lambda n, s: None, no_check)
-        chosen, _ = s_selection.select(nodes(), settings(), lambda n, s: 2 if n['tag'].startswith('sg') else None, no_check)
-        self.assertEqual(chosen['hk'], [])
-        self.assertTrue(chosen['all'])
-
-    def test_no_hong_kong_candidates_uses_backup(self):
-        sg_only = [n for n in nodes() if n['tag'].startswith('SG')]
-        chosen, info = s_selection.select(sg_only, settings(), lambda n, s: 2, no_check)
-        self.assertTrue(info['hk_fallback'])
-        self.assertEqual([n['tag'] for n in chosen['hk']], ['hk-own-hy2'])
-        self.assertEqual(info['counts']['hk']['retained'], 0)
-        self.assertEqual(info['counts']['own_hy2']['retained'], 1)
-        self.assertEqual(info['counts']['hk']['tested'], 0)
-        # Backup unreachable as well: still fail closed.
-        chosen, _ = s_selection.select(sg_only, settings(),
-            lambda n, s: None if n['tag'] == 'hk-own-hy2' else 2, no_check)
-        self.assertEqual(chosen['hk'], [])
-        self.assertEqual(len(chosen['all']), 2)
-
-    def test_candidate_limit_refuses_truncation(self):
-        s = settings(); s['max_candidates'] = 2
-        with self.assertRaisesRegex(s_contracts.Invalid, 'candidate_limit'):
-            s_selection.select(nodes(), s, lambda n, s: self.fail('must not probe'), no_check)
+from server.tests.fixtures import ROOT
+from server.tests.fixtures.config import (
+    add_second_device,
+    no_check,
+    nodes,
+    root_settings,
+    settings,
+)
+from server.tests.reference import profiles as s_profiles
+from server.tests.reference import selection as s_selection
 
 
 class ConfigTests(unittest.TestCase):
-    def test_dns_hosts_legacy_and_validation(self):
-        s = settings(); s.pop('dns_hosts', None)
-        baseline = copy.deepcopy(s)
-        s_settings.validate(s)
-        self.assertNotIn('dns_hosts', s)
-        self.assertEqual(s, baseline)
-        s_settings.device_settings(root_settings(s))
-        s['dns_hosts'] = {'EXAMPLE.invalid.': ['192.0.2.9', '2001:0db8::9', '192.0.2.9']}
-        effective = s_settings.device_settings(root_settings(s))['phone']
-        self.assertEqual(effective['dns_hosts'], {'example.invalid': ['192.0.2.9', '2001:db8::9']})
-        bad = [([], 'object'), ({'https://secret.invalid': ['192.0.2.1']}, 'domain'),
-               ({'*.example.invalid': ['192.0.2.1']}, 'domain'),
-               ({'192.0.2.1': ['192.0.2.1']}, 'domain'),
-               ({'x.invalid': []}, 'addresses'), ({'x.invalid': '192.0.2.1'}, 'addresses'),
-               ({'x.invalid': [1]}, 'ip'), ({'x.invalid': ['192.0.2.1/32']}, 'ip'),
-               ({'x.invalid': ['fe80::1%eth0']}, 'ip'),
-               ({'x.invalid': ['secret-invalid-value']}, 'ip'),
-               ({'X.invalid.': ['::1'], 'x.invalid': ['::1']}, 'duplicate')]
-        for value, code in bad:
-            with self.subTest(value=value):
-                s['dns_hosts'] = value
-                with self.assertRaisesRegex(s_contracts.Invalid, '^dns_hosts_' + code + '$'):
-                    s_settings.device_settings(root_settings(s))
-                self.assertIn('dns_hosts_' + code, cli_messages.ERROR_HELP)
-
     def test_dns_hosts_all_variants_real_core_and_legacy_unchanged(self):
         s = settings(); s.pop('dns_hosts', None)
         chosen, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
@@ -259,21 +62,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(base, s_profiles.build_profile(s, chosen))
         s['dns_hosts'] = {}
         self.assertEqual(s_profiles.build_profile(s, chosen), legacy)
-
-    def test_public_base_url_with_proxy_prefix(self):
-        root = root_settings()
-        root['public_base_url'] = 'https://example.invalid/sfa/'
-        s_settings.device_settings(root)
-        self.assertEqual(s_profiles.foreign_rule_url('internal.invalid:8787', 'test_key', root['public_base_url']),
-                         'https://example.invalid/sfa/api/rules/geoip-foreign.srs?key=test_key')
-        self.assertEqual(s_profiles.foreign_rule_url('example.invalid', 'test_key'),
-                         'https://example.invalid/api/rules/geoip-foreign.srs?key=test_key')
-        for url in ('http://example.invalid/sfa/', 'https://example.invalid/sfa/?x=1',
-                    'https://example.invalid/sfa/../x', 'https://example.invalid:99999/sfa/',
-                    'https://user@example.invalid/sfa/'):
-            root['public_base_url'] = url
-            with self.assertRaisesRegex(s_contracts.Invalid, '^invalid_public_base_url$'):
-                s_settings.device_settings(root)
 
     def test_domain_regex_routes_dns_and_accepts_legacy_rule_shape(self):
         s = settings()
@@ -296,13 +84,6 @@ class ConfigTests(unittest.TestCase):
         s['direct'].pop('domain_regex')
         s['singapore'].pop('domain_regex')
         s_settings.validate(s)
-
-    def test_domain_regex_invalid_fails_with_static_error(self):
-        for value in ('[', '', 42, 'a' * 1025):
-            s = settings()
-            s['direct']['domain_regex'] = [value]
-            with self.assertRaisesRegex(s_contracts.Invalid, '^invalid_domain_regex$'):
-                s_settings.validate(s)
 
     def test_missing_wireguard_allows_only_proxyonly(self):
         s = settings()
@@ -354,47 +135,6 @@ class ConfigTests(unittest.TestCase):
         for query in ({'port': ['0']}, {'port': ['65536']}, {'listen': ['example.com']},
                       {'user': ['alice']}, {'port': ['10808', '10809']}):
             with self.assertRaises(s_contracts.Invalid): s_profiles.proxy_options(query)
-
-    def test_multidevice_identity_uniqueness_and_shape(self):
-        root = add_second_device(root_settings())
-        self.assertEqual(set(s_settings.device_settings(root)), {'phone', 'tablet'})
-        for field, value, error in [('api_key', root['devices'][0]['api_key'], 'duplicate_api_key'),
-                                    ('id', 'phone', 'device_id')]:
-            bad = copy.deepcopy(root); bad['devices'][1][field] = value
-            with self.assertRaisesRegex(s_contracts.Invalid, error): s_settings.device_settings(bad)
-        bad = copy.deepcopy(root)
-        bad['devices'][1]['wireguard']['address'] = '10.77.0.2'
-        with self.assertRaisesRegex(s_contracts.Invalid, 'duplicate_wireguard_address'): s_settings.device_settings(bad)
-        root['devices'].append({'id': 'server', 'api_key': 'server_' + 'z' * 40})
-        self.assertIsNone(s_settings.device_settings(root)['server']['wireguard'])
-        root['devices'][-1]['wireguard'] = None
-        self.assertIsNone(s_settings.device_settings(root)['server']['wireguard'])
-
-    def test_validate_rejects_placeholders_ipv4_endpoint_bad_key(self):
-        with self.assertRaises(s_contracts.Invalid):
-            s_settings.device_settings(json.loads((ROOT / 'server/templates/private-config/settings.json').read_bytes()))
-        s = settings(); s_settings.validate(s)
-        s['wireguard']['endpoint'] = '192.0.2.1'
-        with self.assertRaises(s_contracts.Invalid): s_settings.validate(s)
-        s = settings(); s['api_key'] = 'weak'
-        with self.assertRaises(s_contracts.Invalid): s_settings.validate(s)
-
-    def test_route_order_or_semantics_and_ipv6_only(self):
-        s = settings()
-        c, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        p = s_profiles.build_profile(s, c)
-        r = p['route']['rules']
-        self.assertEqual([x.get('outbound') for x in r[1:4]], ['wg-ipv6', 'direct', 'sg'])
-        self.assertEqual(p['route']['final'], 'proxy')
-        direct = p['route']['rule_set'][0]
-        self.assertEqual(direct['tag'], 'force-direct')
-        self.assertTrue(all(len(x) == 1 for x in direct['rules']))
-        self.assertNotIn('geosite', json.dumps(p))
-        w = p['endpoints'][0]
-        self.assertEqual(w['domain_resolver']['strategy'], 'ipv6_only')
-        self.assertEqual(w['peers'][0]['allowed_ips'], [s_constants.OVERLAY])
-        self.assertFalse(any(n['type'] == 'urltest' for n in p['outbounds']))
-        self.assertIn('hk-own-hy2', json.dumps(p))
 
     def test_real_core_normal_fallback_empty_whitelist(self):
         self.assertTrue(Path(s_constants.CORE).is_file(), 'real 1.14.2 core required')
@@ -720,7 +460,7 @@ class DeployTests(unittest.TestCase):
         for label, action, prompt in cli_ui.MENU:
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", (label or "") + (prompt or "")))
         self.assertEqual({a for _, a, _ in cli_ui.MENU} - {None},
-                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "build-capture", "fetch-assets", "windows-release", "migrate-v2"})
+                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "build-capture", "fetch-assets", "windows-release", "migrate-v2", "check-lean"})
 
     def test_diagnose_action_argv(self):
         calls = []
@@ -757,22 +497,6 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("DETAIL-ONLY-IN-LOGS", json.dumps(p.status()))
         self.assertIn("DETAIL-ONLY-IN-LOGS", "\n".join(captured.output))
         self.assertFalse((root / "snapshot.json").exists())
-
-    def test_register_secrets_covers_manual_credentials(self):
-        s = settings()
-        s["manual_nodes"] = ["hysteria2://sup3r-s3cret-pw@hk.example.invalid:443#HK own"]
-        s_settings.validate(s)
-        self.assertIn("sup3r-s3cret-pw", s_constants.SECRETS)
-        self.assertNotIn("sup3r-s3cret-pw", s_redaction.scrub("auth sup3r-s3cret-pw used"))
-
-    def test_scrub_hides_subscription_url_and_key(self):
-        s = settings()
-        text = "URLError: "
-        text += s["subscription_url"] + " with key " + s["api_key"]
-        out = s_redaction.scrub(text, s)
-        self.assertNotIn(s["subscription_url"], out)
-        self.assertNotIn(s["api_key"], out)
-        self.assertIn("<redacted>", out)
 
     def test_refresh_records_network_error_without_leaking_url(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
@@ -818,10 +542,6 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("settings unusable", text)
         self.assertNotIn("placeholder-value", text)
 
-    def test_file_based_diagnostics_are_fully_removed(self):
-        for gone in ("DEBUG_LOG", "FAILED_PROFILE", "record_failure", "check_profile_or_record"):
-            self.assertFalse(hasattr(s_constants, gone), gone + " should be gone")
-
     def test_final_check_failure_is_static_and_logged(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -859,23 +579,6 @@ class DiagnosticsTests(unittest.TestCase):
 
 
 class ManualNodeTests(unittest.TestCase):
-    def test_validate_manual_entries(self):
-        s = settings()
-        s["manual_nodes"] = ["vmess://example", "hysteria2://hk.example.invalid:443?sni=hk.example.invalid#HK own"]
-        s_settings.validate(s)
-        for bad in ([1], ["ftp://host"], ["vmess://a\nvmess://b"], "vmess://x", ["noscheme"], ["a" * 4097]):
-            s2 = settings(); s2["manual_nodes"] = bad
-            with self.subTest(bad=str(bad)[:20]), self.assertRaises(s_contracts.Invalid):
-                s_settings.validate(s2)
-        s3 = settings(); s3["manual_nodes"] = ["vmess://x"] * 201
-        with self.assertRaisesRegex(s_contracts.Invalid, "manual_nodes_list"):
-            s_settings.validate(s3)
-
-    def test_merge_nodes_keeps_tags_unique(self):
-        base = [{"type": "socks", "tag": "HK a", "server": "127.0.0.1", "server_port": 9, "version": "5"}]
-        merged = s_subscriptions.merge_nodes(base, [{"tag": "HK a"}, {"tag": "SG b"}])
-        self.assertEqual([n["tag"] for n in merged], ["HK a", "HK a -m1", "SG b"])
-
     def test_real_converter_manual_link_supplies_hong_kong(self):
         sub = b"trojan://synthetic@sg.example.invalid:443?sni=sg.example.invalid#SG sub\n"
         manual = b"trojan://synthetic@hk.example.invalid:443?sni=hk.example.invalid#HK manual\n"

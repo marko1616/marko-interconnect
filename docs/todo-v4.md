@@ -45,7 +45,7 @@
 
 **F1 進度（2026-12-16）。** 獨立證明稿第二版已通過文件一致性與可讀性複審。Video 引用 JP，Music 展開 JP 並手選 J1。JP 切到 J2 後，Video 跟到 J2，Music 留在 J1。已用這個例子核對 Lean 推導、[服務端投影](../server/v1_projection.py)與 [Windows 求值](../client/src/v1/policy.rs#L399)；把引用錯當展開時，Video 也留在 J1。
 
-**F1 仍待採納。** 先裁決深度預算的適用範圍，處理[組名排序造成的載入差異](modules/Selectors.md)。[F0 隨機測試](../formal/README.md) 已把獨立證明接到 Rust 測試，另以 `--depth` 重現載入差異。現有 `check-lean --audit` 仍檢查 IRM-1 四個模組。
+**F1 仍待採納。** 先裁決深度預算的適用範圍，處理[組名排序造成的載入差異](modules/Selectors.md)。[F0 隨機測試](../tests/formal/README.md) 已把獨立證明接到 Rust 測試，另以 `--depth` 重現載入差異。現有 `check-lean --audit` 仍檢查 IRM-1 四個模組。
 
 ### 已有定理，還缺哪些工程證據？
 

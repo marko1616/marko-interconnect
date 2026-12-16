@@ -1,17 +1,18 @@
 """New pipeline acceptance: closed input, shared IR, transactions and real core."""
 
-import base64
 import copy
-from dataclasses import replace
 import json
-from pathlib import Path
 import tempfile
 import time
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
-from server.catalog import CatalogService
+
+from management.migration import migrate_v2
+from management.settings import render
 from server.compiler import compile_artifact
-from server.configuration import normalize, bind_devices
+from server.configuration import bind_devices, normalize
 from server.contracts import Invalid
 from server.explain import decision
 from server.migration import migrate_document
@@ -19,54 +20,16 @@ from server.model import DraftBatch
 from server.probes import check_profile
 from server.publication import CoreValidator
 from server.publisher import Publisher
-from server.settings import load_model, decode
+from server.settings import decode, load_model
 from server.storage import atomic_write, encode
-from management.migration import migrate_v2
-from management.settings import render
-from server.tests.test_service import root_settings, nodes
-from server.tests.test_composition import composed
-from server.tests.test_application_policy import application_root
-
-
-def four_devices():
-    root = composed(("normal", "resolver", "bypass", "overlay"))
-    template = root_settings()["devices"][0]["wireguard"]
-    devices = []
-    for i in range(4):
-        d = copy.deepcopy(root["devices"][0])
-        d["id"] = f"device-{i}"
-        d["api_key"] = str(i) * 40
-        d["destination_rules"] = [
-            {
-                "match": {
-                    "domain": ["fixed.example.invalid"],
-                    "ip_cidr": [],
-                    "domain_suffix": [],
-                },
-                "route": "country:SGP",
-            }
-        ]
-        if i:
-            d["wireguard"] = dict(
-                template,
-                address=f"10.77.0.{i + 1}/32",
-                private_key=base64.b64encode(bytes([i]) * 32).decode(),
-            )
-            d["ingress"] = "both"
-            if i == 1:
-                d.update(platform="windows")
-                d["wireguard"].update(system=True, name="wg0")
-        else:
-            d["services"].remove("overlay")
-        devices.append(d)
-    root["devices"] = devices
-    return root
-
-
-def catalog(model, values=None):
-    return CatalogService(
-        lambda *_: 1, lambda *_: 1, lambda _: None, time.monotonic
-    ).build(model, (values or nodes(), {}, {}, []))
+from server.tests.fixtures import ROOT
+from server.tests.fixtures.catalog import catalog
+from server.tests.fixtures.config import (
+    application_root,
+    four_devices,
+    nodes,
+    root_settings,
+)
 
 
 class ModelTests(unittest.TestCase):
@@ -118,56 +81,6 @@ class ModelTests(unittest.TestCase):
             [compile_artifact(p, c) for p in bind_devices(right)],
         )
 
-    def test_snapshot_values_are_deeply_immutable(self):
-        m = normalize(root_settings())
-        d = m.document()
-        d["devices"].clear()
-        self.assertTrue(m.document()["devices"])
-        p = bind_devices(m)[0]
-        p.document()["policy"]["rules"].clear()
-        self.assertTrue(p.document()["policy"]["rules"])
-        with self.assertRaises(Exception):
-            p.contract = "forged"
-
-    def test_invalid_cross_references_and_unknown_fields(self):
-        cfg, secret = migrate_document(four_devices())
-        mutations = [
-            lambda c: c.update(typo=True),
-            lambda c: c["devices"]["device-0"].update(policy="missing"),
-            lambda c: c["devices"]["device-0"].update(api_key={"ref": "missing"}),
-            lambda c: c["devices"]["device-0"].update(platform="mac"),
-            lambda c: next(iter(c["routing"]["rules"].values())).update(
-                route={"kind": "network", "name": "missing"}
-            ),
-            lambda c: c["targets"]["selectors"].update(
-                direct=c["targets"]["selectors"]["proxy"]
-            ),
-        ]
-        for mutation in mutations:
-            c = copy.deepcopy(cfg)
-            mutation(c)
-            with self.subTest(mutation=mutation), self.assertRaises(Invalid):
-                normalize(c, secret)
-
-    def test_cycles_mandatory_order_and_attachment_violation(self):
-        cfg, secrets = migrate_document(application_root())
-        c = copy.deepcopy(cfg)
-        c["routing"]["rule_sets"]["cycle"] = {
-            "type": "inline",
-            "match": {"any": [{"rule_set": "cycle"}]},
-        }
-        with self.assertRaisesRegex(Invalid, "cycle"):
-            normalize(c, secrets)
-        c = copy.deepcopy(cfg)
-        p = next(iter(c["routing"]["policies"].values()))
-        p["rules"] = p["rules"][1:] + p["rules"][:1]
-        with self.assertRaisesRegex(Invalid, "mandatory"):
-            normalize(c, secrets)
-        c, secrets = migrate_document(four_devices())
-        c["devices"]["device-1"]["attachments"].clear()
-        with self.assertRaises(Invalid):
-            normalize(c, secrets)
-
     def test_no_nan_duplicate_keys_or_symlink_secrets(self):
         for raw in [b'{"x":1,"x":2}', b'{"x":NaN}', b'{"x":1e999}']:
             with self.assertRaises(Invalid):
@@ -180,13 +93,6 @@ class ModelTests(unittest.TestCase):
             atomic_write(p / "settings", encode(c))
             with self.assertRaisesRegex(Invalid, "symlink"):
                 load_model(p / "settings")
-
-    def test_conflicting_identity_is_unknown_and_not_double_counted(self):
-        m = normalize(root_settings())
-        n = nodes()[0]
-        c = catalog(m, [n, dict(n, tag="Singapore")]).document()["nodes"]
-        self.assertEqual(len(c), 1)
-        self.assertEqual(c[0]["country"], "ukn")
 
     def test_catalog_and_plan_versions_cannot_mix(self):
         m = normalize(root_settings())
@@ -221,14 +127,14 @@ class ModelTests(unittest.TestCase):
     def test_runtime_does_not_import_v1_compiler_or_test_oracle(self):
         import ast
 
-        for path in (Path(__file__).parents[1]).rglob("*.py"):
+        for path in (ROOT / "server").rglob("*.py"):
             if "tests" in path.parts:
                 continue
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.ImportFrom):
                     self.assertNotIn("reference", node.module or "")
-        self.assertFalse((Path(__file__).parents[1] / "profiles.py").exists())
-        self.assertFalse((Path(__file__).parents[1] / "selection.py").exists())
+        self.assertFalse((ROOT / "server" / "profiles.py").exists())
+        self.assertFalse((ROOT / "server" / "selection.py").exists())
 
 
 class TransactionTests(unittest.TestCase):
@@ -360,10 +266,11 @@ class TransactionTests(unittest.TestCase):
 
 class V2HttpTests(unittest.TestCase):
     def test_precompiled_delivery_v2_secrets_rotation_and_pending_contract(self):
-        from http.server import ThreadingHTTPServer
         import threading
-        import urllib.request
         import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
         from server.http_api import handler_for
 
         with tempfile.TemporaryDirectory() as tmp:

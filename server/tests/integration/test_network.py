@@ -1,14 +1,6 @@
 """Loopback-only runtime checks: genuine sing-box outbound and routing, no real nodes."""
-from server import constants as s_constants
-from server import nodes as s_nodes
-from server import probes as s_probes
-from server.tests.reference import profiles as s_profiles
-from server import settings as s_settings
-from server import storage as s_storage
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import os
-from pathlib import Path
 import socket
 import socketserver
 import struct
@@ -17,28 +9,17 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from server.tests.test_service import settings
-
-
-class Proxy(socketserver.StreamRequestHandler):
-    def handle(self):
-        self.connection.settimeout(5)
-        line = self.rfile.readline()
-        if not line:
-            return
-        while self.rfile.readline() not in (b'\r\n', b'\n', b''):
-            pass
-        self.server.hits.append(line)
-        if line.startswith(b'CONNECT '):
-            self.wfile.write(b'HTTP/1.1 200 Connection Established\r\n\r\n'); self.wfile.flush()
-            line = self.rfile.readline()
-            while self.rfile.readline() not in (b'\r\n', b'\n', b''):
-                pass
-        if line:
-            body = self.server.label.encode()
-            self.wfile.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+from server import constants as s_constants
+from server import nodes as s_nodes
+from server import probes as s_probes
+from server import settings as s_settings
+from server import storage as s_storage
+from server.tests.fixtures.config import settings
+from server.tests.fixtures.network import Proxy
+from server.tests.reference import profiles as s_profiles
 
 
 class LocalNetworkTests(unittest.TestCase):
@@ -89,7 +70,7 @@ class LocalNetworkTests(unittest.TestCase):
                         proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
     def test_composed_proxy_sg_and_dns_hosts_work_independently_at_runtime(self):
-        from server.tests.test_composition import composed
+        from server.tests.fixtures.config import composed
         direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
         chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
         chosen['all'] = chosen['hk'] + chosen['sg']
@@ -124,7 +105,7 @@ class LocalNetworkTests(unittest.TestCase):
                     proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
     def test_fixed_country_destination_at_runtime(self):
-        from server.tests.test_composition import composed
+        from server.tests.fixtures.config import composed
         direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
         chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
         chosen['all'] = chosen['hk'] + chosen['sg']

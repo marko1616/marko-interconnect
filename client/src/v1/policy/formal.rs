@@ -1,4 +1,4 @@
-//! Test-only observations for formal/run.py. No live sockets or credential exports.
+//! Test-only observations for tests/formal/run.py. No live sockets or credential exports.
 use super::*;
 use crate::v1::{
     diagnostics::ProcessName,
@@ -230,7 +230,7 @@ fn run(case: &Value) -> Value {
 }
 
 #[test]
-#[ignore = "run with formal/run.py (synthetic inputs only)"]
+#[ignore = "run with tests/formal/run.py (synthetic inputs only)"]
 fn observe() {
     use std::io::{BufRead, Write};
     let input = std::fs::File::open(std::env::var_os("IRM_INPUT").unwrap()).unwrap();

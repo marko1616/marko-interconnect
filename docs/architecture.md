@@ -16,7 +16,8 @@ server/                      Python profile publisher (python -m server)
   model.py, publication.py   Immutable byte-backed snapshots and atomic disk persistence
   explain.py, projection.py  Route explanation and bounded request projection
   publisher.py, http_api.py, runtime.py  Orchestration and HTTP handlers
-  data/, schema/, templates/, tests/
+  data/, schema/, templates/
+  tests/                     unit/ and integration/ suites; fixtures/ and reference/ support
 client/                      Rust client workspace
   src/contracts/             Opaque types, typestate transitions, restrictive traits
   src/implementation/        Filesystem, network, and core process implementations
@@ -32,6 +33,7 @@ client/                      Rust client workspace
   interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
   tests/                     Rust contract and integration tests
+tests/formal/                Python inputs, Rust observations and Lean contract checks
 skills/type-driven-development/  Static type-contract engineering rules (Rust/Haskell)
 ```
 
@@ -73,11 +75,20 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 
 ## Running Tests
 
-Run these Bash commands from the repository root. Use a Python environment with `requirements-menu.txt` installed. Tests that validate generated profiles run **sing-box 1.14.2**: set `SING_BOX` to its executable path if it is not at `/usr/local/bin/sing-box`. The [IRM-1 proof check](modules/README.md) needs Lean 4.19.0 on PATH.
+Run these Bash commands from the repository root. Use a Python environment with `requirements-menu.txt` installed. Tests that validate generated profiles run **sing-box 1.14.2**: set `SING_BOX` to its executable path if it is not at `/usr/local/bin/sing-box`. Set `SING_BOX_SUB` for the subscription converter if it is not at `/usr/local/bin/sing-box-sub`. The [IRM-1 proof check](modules/README.md) needs Lean 4.19.0 on PATH.
+
+The [server tests](../server/tests/README.md) exercise the Python service. The separate [cross-component checks](../tests/formal/README.md) generate inputs in Python and check Rust observations in Lean.
 
 ```bash
-# Python server & management tests
+# Prepare the rule asset once for integration tests (downloads the pinned DB)
+python3 -c 'from management.assets import ensure_geoip_foreign; ensure_geoip_foreign(".")'
+
+# Server: run both suites, or select just one
 python3 -m unittest discover -s server/tests -t .
+# python3 -m unittest discover -s server/tests/unit -t .
+# python3 -m unittest discover -s server/tests/integration -t .
+
+# Management
 python3 -m unittest discover -s management/tests -t .
 
 # Rebuild the IRM-1 modules and audit their axiom dependencies
@@ -86,8 +97,8 @@ python3 cli.py check-lean --audit
 # Rust client unit & contract tests
 (cd client && cargo test)
 
-# Randomized Rust contract checks, including F1 (see ../formal/README.md)
-python3 formal/run.py --seed 1616 --count 128
+# Randomized Rust contract checks, including F1
+python3 tests/formal/run.py --seed 1616 --count 128
 
 # Go TUN capture unit tests
 (cd client/capture && go test -tags with_gvisor ./...)

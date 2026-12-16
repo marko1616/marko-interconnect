@@ -4,64 +4,13 @@ import copy
 import json
 import time
 import unittest
-from server.configuration import normalize, bind_devices
-from server.migration import migrate_document
+
 from server.catalog import CatalogService
-from server.compiler import compile_artifact
-from server.selector_graph import SelectorGraph
+from server.configuration import normalize
 from server.contracts import Invalid
 from server.probes import check_profile
-from server.tests.test_v2 import four_devices
-
-
-def expanded(kind="pool", match=None, **fields):
-    v = {"expand": dict(kind=kind, **fields)}
-    if match is not None:
-        v["match"] = {"name_regex": match}
-    return v
-
-
-def selector(*members, strategy="first"):
-    return {
-        "members": list(members),
-        "default": {"strategy": strategy},
-        "on_empty": "error",
-    }
-
-
-def fixture():
-    c, s = migrate_document(four_devices())
-    c["targets"]["selectors"] = {
-        "hk-residential": selector(
-            expanded("country", "(家宽|住宅)", code="HKG"), strategy="lowest_latency"
-        ),
-        "proxy": selector(
-            {"ref": {"kind": "selector", "name": "hk-residential"}},
-            {"ref": {"kind": "country", "code": "SGP"}},
-        ),
-    }
-    nodes = [
-        dict(
-            type="socks",
-            tag=tag,
-            server="127.0.0.1",
-            server_port=10000 + i,
-            version="5",
-        )
-        for i, tag in enumerate(["香港-游戏", "香港-家宽", "新加坡-住宅", "日本-家宽"])
-    ]
-    return c, s, nodes
-
-
-def compile_config(c, s, nodes):
-    m = normalize(c, s)
-    cat = CatalogService(
-        lambda n, _: n["server_port"],
-        lambda n, _: n["server_port"],
-        lambda _: None,
-        time.monotonic,
-    ).build(m, (nodes, {}, {}, []))
-    return m, cat, [compile_artifact(p, cat) for p in bind_devices(m)]
+from server.selector_graph import SelectorGraph
+from server.tests.fixtures.selectors import compile_config, expanded, fixture, selector
 
 
 class SelectorGraphTests(unittest.TestCase):
@@ -137,55 +86,6 @@ class SelectorGraphTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(Invalid, "selector_empty_reference"):
             compile_config(c, s, n)
-
-    def test_cycles_ref_expand_mixed_and_unused(self):
-        for kind in ("ref", "expand"):
-            c, s, _ = fixture()
-            c["targets"]["selectors"]["unused-a"] = selector(
-                {kind: {"kind": "selector", "name": "unused-b"}}
-            )
-            c["targets"]["selectors"]["unused-b"] = selector(
-                {"ref": {"kind": "selector", "name": "unused-a"}}
-            )
-            with self.assertRaisesRegex(Invalid, "selector_cycle"):
-                normalize(c, s)
-
-    def test_missing_reference(self):
-        c, s, _ = fixture()
-        c["targets"]["selectors"]["proxy"] = selector(
-            expanded("selector", name="missing")
-        )
-        with self.assertRaisesRegex(Invalid, "unknown_selector_reference"):
-            normalize(c, s)
-
-    def test_invalid_regex(self):
-        c, s, _ = fixture()
-        c["targets"]["selectors"]["proxy"] = selector(expanded(match="["))
-        with self.assertRaisesRegex(Invalid, "selector_name_regex"):
-            normalize(c, s)
-
-    def test_latency_on_ref_is_rejected(self):
-        c, s, _ = fixture()
-        c["targets"]["selectors"]["proxy"]["default"]["strategy"] = "lowest_latency"
-        with self.assertRaisesRegex(Invalid, "selector_latency_requires_flat_members"):
-            normalize(c, s)
-
-    def test_source_shape_closed(self):
-        for bad in (
-            {"kind": "pool", "code": "HK"},
-            {"kind": "selector"},
-            {"kind": "country", "code": "ZZZ"},
-        ):
-            c, s, _ = fixture()
-            c["targets"]["selectors"]["proxy"] = selector({"expand": bad})
-            with self.assertRaises(Invalid):
-                normalize(c, s)
-
-    def test_match_on_ref_rejected(self):
-        c, s, _ = fixture()
-        c["targets"]["selectors"]["proxy"]["members"][0]["match"] = {"name_regex": "x"}
-        with self.assertRaises(Invalid):
-            normalize(c, s)
 
     def test_legacy_selector_can_be_expanded(self):
         c, s, n = fixture()
@@ -298,15 +198,10 @@ class SelectorGraphTests(unittest.TestCase):
         )
         self.assertEqual(g["outbounds"], ["country-HKG", "hk-residential"])
 
-    def test_secret_reference_still_required(self):
-        c, s, _ = fixture()
-        s.clear()
-        with self.assertRaisesRegex(Invalid, "missing_secret_ref"):
-            normalize(c, s)
-
     def test_failed_expansion_preserves_complete_last_good_generation(self):
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
+
         from server.publisher import Publisher
         from server.storage import atomic_write, encode
 
@@ -357,9 +252,10 @@ class SelectorGraphTests(unittest.TestCase):
         import tempfile
         import threading
         from pathlib import Path
+
         from server.constants import CORE
         from server.storage import encode
-        from server.tests.test_network import Proxy
+        from server.tests.fixtures.network import Proxy
 
         servers = []
         for label in ("GAME", "HOME", "SG"):
@@ -455,8 +351,9 @@ class SelectorGraphTests(unittest.TestCase):
         self.assertEqual(servers[0].hits, [])
 
     def test_download_only_selector_or_country_acquires_catalog(self):
-        from pathlib import Path
         import tempfile
+        from pathlib import Path
+
         from server.publisher import Publisher
         from server.storage import atomic_write, encode
 

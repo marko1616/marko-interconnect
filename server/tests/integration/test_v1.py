@@ -1,25 +1,25 @@
 """Loopback tests of the actual v1 publisher and HTTP response boundary."""
 
-from http.server import ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from server.constants import CORE
 from server.http_api import handler_for
-from server.publisher import Publisher
 from server.probes import check_profile
+from server.publisher import Publisher
 from server.rule_assets import RuleAssets, decode_rules
 from server.storage import atomic_write, encode
-from server.tests.test_selector_graph import fixture
+from server.tests.fixtures.selectors import fixture
 
 
 class FixtureAssets:

@@ -3,9 +3,10 @@
 import copy
 import json
 import time
+
 from server.catalog import CatalogService
-from server.configuration import normalize, bind_devices
 from server.compiler import compile_artifact
+from server.configuration import bind_devices, normalize
 
 
 def compile_effective(settings, chosen, inbound=None):

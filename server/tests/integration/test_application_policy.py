@@ -1,19 +1,6 @@
 """Application contracts and genuine loopback two-hop/process routing."""
-from server import constants as s_constants
-from server import contracts as s_contracts
-from server import http_api as s_http_api
-from server import probes as s_probes
-from server.tests.reference import profiles as s_profiles
-from server import publisher as s_publisher
-from server import redaction as s_redaction
-from server.tests.reference import selection as s_selection
-from server import settings as s_settings
-from server import storage as s_storage
-from server.tests.reference import queries as p_policy_queries
 import copy
-from http.server import ThreadingHTTPServer
 import json
-from pathlib import Path
 import select
 import socket
 import socketserver
@@ -25,23 +12,21 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
-from server.tests.test_composition import composed
-from server.tests.test_service import no_check, nodes
-from server.tests.test_network import Proxy
-from server.tests.v2_helpers import compile_effective
-
-
-def application_root(platform='linux'):
-    root = composed()
-    root['shared']['proxy_chains'] = {'private': {'hops': [
-        {'type': 'http', 'server': '127.0.0.1', 'server_port': 19001},
-        {'type': 'http', 'server': '127.0.0.1', 'server_port': 19002}]}}
-    matcher = 'package_name' if platform == 'android' else 'process_name'
-    root['devices'][0].update(platform=platform, application_rules=[
-        {'id': 'browser', matcher: ['org.example.browser' if platform == 'android' else 'curl'],
-         'route': 'chain:private', 'force_proxy_chain': True}])
-    return root
+from server import constants as s_constants
+from server import http_api as s_http_api
+from server import probes as s_probes
+from server import publisher as s_publisher
+from server import settings as s_settings
+from server import storage as s_storage
+from server.tests.fixtures.config import application_root, composed, no_check, nodes
+from server.tests.fixtures.network import Proxy
+from server.tests.fixtures.v2_helpers import compile_effective
+from server.tests.reference import profiles as s_profiles
+from server.tests.reference import queries as p_policy_queries
+from server.tests.reference import selection as s_selection
 
 
 class PolicyTests(unittest.TestCase):
@@ -61,43 +46,6 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(next(n for n in profile['outbounds'] if n['tag'] == 'dispatcher-chain-private-1')['detour'],
                                  'dispatcher-chain-private-0')
                 self.assertTrue(any(r.get('server') == 'dispatcher-dns-chain-private' for r in profile['dns']['rules']))
-
-    def test_invalid_policies_are_rejected(self):
-        mutations = [
-            lambda r: r['devices'][0].pop('platform'),
-            lambda r: r['devices'][0]['application_rules'][0].update(route='direct'),
-            lambda r: r['devices'][0]['application_rules'][0].update(route='chain:missing'),
-            lambda r: r['devices'][0]['application_rules'][0].update(force_proxy_chain='false'),
-            lambda r: r['devices'][0]['application_rules'][0].update(package_name=['org.example.app']),
-            lambda r: r['devices'][0]['application_rules'][0].update(process_name=[]),
-            lambda r: r['shared']['proxy_chains']['private']['hops'][0].update(type='direct'),
-            lambda r: r['shared']['proxy_chains']['private']['hops'][0].update(detour='direct'),
-            lambda r: r['shared']['proxy_chains']['private'].update(hops=[]),
-            lambda r: r['devices'][0]['services'].remove('resolver'),
-        ]
-        for mutation in mutations:
-            with self.subTest(mutation=mutation):
-                root = application_root(); mutation(root)
-                with self.assertRaises(s_contracts.Invalid): s_settings.device_settings(root)
-
-    def test_forced_rules_precede_soft_rules_and_api_matches(self):
-        root = application_root()
-        root['devices'][0]['application_rules'].insert(0, {'id': 'path-direct', 'process_path': ['/usr/bin/curl'],
-            'route': 'direct', 'force_proxy_chain': False})
-        settings = s_settings.device_settings(root)['phone']
-        result = p_policy_queries.decision(settings, {'process_name': ['curl'], 'process_path': ['/usr/bin/curl']})
-        self.assertTrue(result['force_proxy_chain'])
-        self.assertEqual(result['rule_id'], 'browser')
-        self.assertFalse(p_policy_queries.decision(settings, {'process_name': ['other']})['matched'])
-        with self.assertRaises(s_contracts.Invalid): p_policy_queries.decision(settings, {'process_name': ['curl', 'other']})
-        root['devices'][0]['application_rules'].append(dict(root['devices'][0]['application_rules'][1], id='duplicate'))
-        with self.assertRaisesRegex(s_contracts.Invalid, 'identity_conflict'): s_settings.device_settings(root)
-
-    def test_chain_secrets_redacted(self):
-        root = application_root()
-        root['shared']['proxy_chains']['private']['hops'][0]['password'] = 'secret-chain-password'
-        s_settings.device_settings(root)
-        self.assertNotIn('secret-chain-password', s_redaction.scrub('error secret-chain-password'))
 
 
 class PolicyApiTests(unittest.TestCase):

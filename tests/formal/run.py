@@ -1,18 +1,19 @@
 """Generate inputs and check observed terms. No expected Rust execution transcript."""
 
 import argparse
-from collections import Counter
-from copy import deepcopy
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+FORMAL = "tests/formal"
 sys.path.insert(0, str(ROOT))
-from cases import adapt, chains, generate  # noqa: E402
+from tests.formal.cases import adapt, chains, generate  # noqa: E402
 
 
 def call(*args, **kw):
@@ -25,7 +26,7 @@ def compile_lean(tmp):
     imports = []
     for folder, names in [
         ("docs/modules", "Configuration Routing Rules Execution"),
-        ("formal", "Selectors Contracts Inputs Verify"),
+        (FORMAL, "Selectors Contracts Inputs Verify"),
     ]:
         for name in names.split():
             call(
@@ -38,7 +39,7 @@ def compile_lean(tmp):
                 f"{folder}/{name}.lean",
                 env=env,
             )
-            if folder == "formal":
+            if folder == FORMAL:
                 imports.append(f"import {name}\n")
     audit = tmp / "Audit.lean"
     audit.write_text(
@@ -54,9 +55,9 @@ def check(path, env):
         os.environ.get("LEAN", "lean"),
         "-DwarningAsError=true",
         "-R",
-        "formal",
+        FORMAL,
         "--run",
-        "formal/Main.lean",
+        f"{FORMAL}/Main.lean",
         path.resolve(),
         env=env,
         stdout=subprocess.PIPE,
