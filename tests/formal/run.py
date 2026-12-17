@@ -25,8 +25,8 @@ def compile_lean(tmp):
     lean = os.environ.get("LEAN", "lean")
     imports = []
     for folder, names in [
-        ("docs/modules", "Configuration Routing Rules Execution"),
-        (FORMAL, "Selectors Contracts Inputs Verify"),
+        ("docs/modules", "Configuration Routing Rules Execution Selectors"),
+        (FORMAL, "Contracts Inputs Verify"),
     ]:
         for name in names.split():
             call(
@@ -234,7 +234,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--depth",
         action="store_true",
-        help="separate proposed loader criterion (currently expected to fail)",
+        help="check Windows 32-group implementation guardrail across isomorphic chain orders",
     )
     files.add_argument(
         "--replay",

@@ -4,7 +4,7 @@
 
 **配置者**請先看[如何阻止未授權的 DNS 查詢](Configuration.md)和[Windows 的兩個例子](../../client/docs/irm1.md)。**開發者**請先確定改動涉及哪個模組，再按下方的審查要求核對。
 
-IRM-1 規定配置交付與讀取、路由匹配、排序和執行。這四個模組的形式化部分是審查基準，不是現有各端的合規聲明。Windows 換核心後，舊連線下一次讀配置時也必須讀到新值，見[實現對照與回歸測試](../../client/docs/irm1.md)。Forward、DNS、選擇子在本倉庫記錄目前實現。[F1 選擇子](Selectors.md)已有獨立證明稿，尚未納入 IRM-1。
+IRM-1 規定配置交付與讀取、路由匹配、排序、執行與選擇子求值。這五個模組的形式化部分是審查基準，不是現有各端的合規聲明。Windows 換核心後，舊連線下一次讀配置時也必須讀到新值，見[實現對照與回歸測試](../../client/docs/irm1.md)。Forward 與 DNS 在本倉庫記錄目前實現，尚未各自形式化。
 
 ## 從問題找到模組
 
@@ -16,7 +16,7 @@ IRM-1 規定配置交付與讀取、路由匹配、排序和執行。這四個�
 | 外發前誰已勝出？分支、目標和路徑是否獲授權？ | [規則執行](Execution.md) | [Execution.lean](Execution.lean) |
 | 這一輪看到了什麼？取到 IP 後會不會再判？ | [Forward](Forward.md) | 暫無；其中的單輪競爭受路由契約約束 |
 | 查詢由誰發出？假地址和快取何時失效？ | [DNS](DNS.md) | 暫無 |
-| ref、expand、手選和預設怎麼互動？ | [選擇子](Selectors.md) | F1 待採納；由 [F0](../../tests/formal/README.md) 單獨編譯與審計 |
+| ref、expand、手選和預設怎麼互動？ | [選擇子](Selectors.md) | [Selectors.lean](Selectors.lean) |
 
 **路由三部分的推導順序。** 來源規則與本輪觀測 → 語義命中 → 按來源次序選出位置 → 依同一來源解釋動作，檢查每次外發。Lean 先編譯排序，因為排序能對任意候選成立；規則模組引用其勝出關係，執行再引用規則。三部分不是三次執行步驟。
 
@@ -63,7 +63,7 @@ IRM-1 規定配置交付與讀取、路由匹配、排序和執行。這四個�
 
 例：把規則存進雜湊表是實現選擇；若它服務於勝者計算，改動就要審查。可接受按來源位置取最小值；不可接受「雜湊遍歷先遇到誰就選誰」。把選擇子顯示從全名縮為簡稱而不影響任何鍵、順序或選擇，則不因本規則強制送審。
 
-## 檢查四個 Lean 模組
+## 檢查五個 Lean 模組
 
 在倉庫根目錄使用已安裝 `requirements-menu.txt` 的 Python 環境與 Lean 4.19.0：
 
@@ -72,7 +72,7 @@ python3 cli.py check-lean
 python3 cli.py check-lean --audit
 ```
 
-第一條按依賴順序重編四個模組，警告視為錯誤，任何一步失敗即停止並回傳非零狀態。每次使用獨立臨時目錄，不沿用使用者的 `LEAN_PATH`，也不在源碼旁留下 `.olean`。可用 `--lean /path/to/lean` 或環境變數 `LEAN` 指定編譯器，預設從 PATH 找 `lean`。
+第一條按依賴順序重編五個模組，警告視為錯誤，任何一步失敗即停止並回傳非零狀態。每次使用獨立臨時目錄，不沿用使用者的 `LEAN_PATH`，也不在源碼旁留下 `.olean`。可用 `--lean /path/to/lean` 或環境變數 `LEAN` 指定編譯器，預設從 PATH 找 `lean`。
 
 第二條和互動選單還會跑[依賴審計](../../scripts/CheckIRM.lean)。它拒絕模組直接公開宣告的公理，並檢查公開定理的遞迴依賴是否只使用目前基線的 `propext`、`Quot.sound` 或不使用公理。審計統計包含 Lean 自動生成的公開定理，不能直接當作手寫定理數。這是額外的回歸檢查，不是新的產品公理。
 
@@ -80,7 +80,7 @@ python3 cli.py check-lean --audit
 
 ```sh
 out=$(mktemp -d) || exit 1
-for m in Configuration Routing Rules Execution; do
+for m in Configuration Routing Rules Execution Selectors; do
   LEAN_PATH="$out" lean -DwarningAsError=true -o "$out/$m.olean" "$m.lean" || exit 1
 done
 ```

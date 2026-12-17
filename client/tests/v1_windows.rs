@@ -275,3 +275,86 @@ fn irm1_first_match_matrix() {
         }
     }
 }
+
+#[test]
+fn selector_depth_guardrail_is_order_independent() {
+    for size in [31usize, 32, 33, 40] {
+        for tail_first in [false, true] {
+            let (mut p, dial) = fixture();
+            let key = |i: usize| format!("g{:02}", if tail_first { i } else { size - 1 - i });
+            let mut groups = serde_json::Map::new();
+            for i in 0..size {
+                let member = if i == 0 {
+                    json!({"node": A})
+                } else {
+                    json!({"group": key(i - 1)})
+                };
+                groups.insert(key(i), json!({"members": [member], "default": member}));
+            }
+            p["groups"] = Value::Object(groups);
+            p["rules"] = json!([]);
+            p["final"] = json!({"group": key(size - 1)});
+            let parsed = parse(&p, &dial);
+            if size <= 32 {
+                let pair = parsed.expect("chains up to 32 groups must load in both orders");
+                let out = pair.policy().decide(
+                    Context {
+                        domain: Some("example.test"),
+                        ip: None,
+                        process_name: None,
+                        process_path: None,
+                    },
+                    false,
+                );
+                assert_eq!(
+                    out,
+                    Decision::Route {
+                        route: Route::Node(A.into()),
+                        dns: Dns::FollowRoute,
+                        address: None,
+                    },
+                    "size={size} tail_first={tail_first}"
+                );
+            } else {
+                assert_eq!(
+                    parsed.err(),
+                    Some("group depth or cycle"),
+                    "size={size} tail_first={tail_first}"
+                );
+            }
+        }
+    }
+
+    // Shared deep subgroup (height 20) referenced at depth 12 reaches 33 groups total.
+    for prefix in [("a", "z"), ("z", "a")] {
+        let (mut p, dial) = fixture();
+        let mut groups = serde_json::Map::new();
+        for i in 0..=20usize {
+            let member = if i == 0 {
+                json!({"node": A})
+            } else {
+                json!({"group": format!("{}_s{:02}", prefix.0, i - 1)})
+            };
+            groups.insert(
+                format!("{}_s{:02}", prefix.0, i),
+                json!({"members": [member], "default": member}),
+            );
+        }
+        let shared = format!("{}_s20", prefix.0);
+        for i in 0..12usize {
+            let member = if i == 0 {
+                json!({"group": shared})
+            } else {
+                json!({"group": format!("{}_p{:02}", prefix.1, i - 1)})
+            };
+            groups.insert(
+                format!("{}_p{:02}", prefix.1, i),
+                json!({"members": [member], "default": member}),
+            );
+        }
+        p["groups"] = Value::Object(groups);
+        p["rules"] = json!([]);
+        p["final"] = json!({"group": format!("{}_p11", prefix.1)});
+        assert_eq!(parse(&p, &dial).err(), Some("group depth or cycle"));
+    }
+}

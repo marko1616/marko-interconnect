@@ -225,17 +225,18 @@ class Journey(unittest.TestCase):
         with self.assertRaises(Invalid):
             windows_release.revision_for(self.root, "b" * 40)
 
-    def test_known_gap_is_not_any_failure(self):
-        gap = (
-            "\n".join(
-                f"1616:{i}:{n}:tail-first F1: loaded over-budget chain"
-                for i, n in [(2, 33), (3, 44)]
-            )
-            + "\nchains=8, failures=2\n"
-        )
-        self.assertTrue(verify.depth_expected(1, gap))
-        self.assertFalse(
-            verify.depth_expected(1, gap.replace("tail-first", "head-first"))
-        )
-        self.assertFalse(verify.depth_expected(1, "build failed"))
-        self.assertFalse(verify.depth_expected(0, gap))
+    def test_depth_samples_guardrail_validation(self):
+        good = [{"result": "a" * 64}] * 4 + [{"result": None}] * 4
+        self.assertTrue(verify.depth_samples_valid(good))
+        bad_runtime_reject = [{"result": "a" * 64}] * 4 + [
+            {"result": "reject"},
+            {"result": None},
+            {"result": "reject"},
+            {"result": None},
+        ]
+        self.assertFalse(verify.depth_samples_valid(bad_runtime_reject))
+        bad_bounded_reject = [{"result": None}] + [{"result": "a" * 64}] * 3 + [
+            {"result": None}
+        ] * 4
+        self.assertFalse(verify.depth_samples_valid(bad_bounded_reject))
+        self.assertFalse(verify.depth_samples_valid(good[:7]))

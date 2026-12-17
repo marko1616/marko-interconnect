@@ -3,6 +3,7 @@ import Configuration
 import Routing
 import Rules
 import Execution
+import Selectors
 
 /- Audit the public declarations of the directly imported IRM-1 modules, not Std
    or Lean itself. Include generated public theorems. A private lemma used in a

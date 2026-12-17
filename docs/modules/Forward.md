@@ -63,4 +63,4 @@ Windows TUN 只有取得有效的進程標記才填進程，名稱可有而路�
 
 將兩種分支壓縮為一個僅存出口的快取，可能丟失本版需要的再判資訊。如果也用它替代新一輪的勝者計算，就必須按路由條文審查。只修改首包等待時間，則不因這五條公理自動要求所有端同步修改。
 
-核對：[規劃](../../client/src/v1/flow.rs#L170) · [策略快照](../../client/src/v1/flow.rs#L109) · [前置判定](../../client/src/v1/policy.rs#L427) · [TCP 入口](../../client/src/v1/forward.rs#L671) · [首包上限](../../client/src/v1/sniff.rs#L95)
+核對：[規劃](../../client/src/v1/flow.rs#L170) · [策略快照](../../client/src/v1/flow.rs#L109) · [前置判定](../../client/src/v1/policy.rs#L450) · [TCP 入口](../../client/src/v1/forward.rs#L671) · [首包上限](../../client/src/v1/sniff.rs#L95)

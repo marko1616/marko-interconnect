@@ -64,9 +64,9 @@
 
 ### 3. 哪一條勝出？
 
-[Compiled::matches](../src/v1/policy.rs#L479) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
+[Compiled::matches](../src/v1/policy.rs#L502) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
 
-**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L427) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
+**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L450) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
 
 [Routing.lean](../../docs/modules/Routing.lean) 用 `prior` 表示來源列表先後，用 `win` 表示哪個位置能被採用。`standard_laws` 證明「取候選中最小的下標」滿足五條要求：
 

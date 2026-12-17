@@ -103,9 +103,9 @@ $$
 
 ### Windows Forward
 
-[`Policy::decide`](../../client/src/v1/policy.rs#L427) 在進入普通競爭後逐條掃描。到位置 i 返回時，前面都未命中，i 命中；遍歷完則返回 Final。這是對 RT-T3 的一種實現。前置地址拒絕與後續 `Route / Resolve` 分支的責任屬於 [Forward](Forward.md)。
+[`Policy::decide`](../../client/src/v1/policy.rs#L450) 在進入普通競爭後逐條掃描。到位置 i 返回時，前面都未命中，i 命中；遍歷完則返回 Final。這是對 RT-T3 的一種實現。前置地址拒絕與後續 `Route / Resolve` 分支的責任屬於 [Forward](Forward.md)。
 
-[匹配器](../../client/src/v1/policy.rs#L479) 以 `any` 取或；底層單個 Predicate 中要求的欄位缺失時先判假，再談反轉。這說明本版如何形成命中集合，五公理不替未來各端定義完整匹配語言。合併兩欄各自的勝者還需證明命中可按欄取聯集；單靠 First Match 不夠。例如同一原子要求進程和域名同時符合，分開看都不命中，合起來卻命中。
+[匹配器](../../client/src/v1/policy.rs#L502) 以 `any` 取或；底層單個 Predicate 中要求的欄位缺失時先判假，再談反轉。這說明本版如何形成命中集合，五公理不替未來各端定義完整匹配語言。合併兩欄各自的勝者還需證明命中可按欄取聯集；單靠 First Match 不夠。例如同一原子要求進程和域名同時符合，分開看都不命中，合起來卻命中。
 
 ### 原生配置生成與解釋工具
 

@@ -49,7 +49,7 @@ git clone https://github.com/marko1616/marko-interconnect.git && cd marko-interc
 - [工程驗收、CI 和發佈](docs/engineering.md) — `bash start.sh verify` 跑主機測試；`bash scripts/engineering.sh` 另做建置與驗包。
 
 - [IRM-1 模組規格與 Lean 證明](docs/modules/README.md) · [Windows 如何選出口、避免 DNS 洩漏與已知差異](client/docs/irm1.md)。
-  - 以 Lean 4.19.0 檢查四個 IRM-1 模組，並審計公理依賴: `bash start.sh check-lean --audit`.
+  - 以 Lean 4.19.0 檢查五個 IRM-1 模組，並審計公理依賴: `bash start.sh check-lean --audit`.
 
 - [Windows 綠色客戶端說明（英文）](docs/windows-desktop.md) — 啟動、代理與 TUN、連線面板、日誌與異常恢復（同時隨 ZIP 打包為 `START-HERE.md`）。
 - [服務端配置指南（v2）](docs/server-v2.md) — 多訂閱、重命名規則、國家／自訂選擇組、分流策略、DNS 與 WireGuard 網路。

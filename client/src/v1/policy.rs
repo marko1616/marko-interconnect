@@ -190,6 +190,9 @@ pub struct Policy {
     pools: [Prefix; 2],
 }
 
+/// Windows implementation guardrail for nested selector reads (not a cross-client IRM-1 axiom).
+const MAX_GROUP_READS: usize = 32;
+
 impl Policy {
     pub fn parse(bytes: &[u8], device: &str, profile: &str) -> Result<Self, &'static str> {
         let raw: RawPolicy = serde_json::from_slice(bytes).map_err(|_| "invalid v1 policy")?;
@@ -273,9 +276,10 @@ impl Policy {
             networks,
             pools,
         };
-        let mut done = std::collections::BTreeSet::new();
+        let mut visiting = std::collections::BTreeSet::new();
+        let mut heights = BTreeMap::new();
         for name in policy.raw.groups.keys() {
-            policy.validate_group(name, 0, &mut done)?;
+            policy.validate_group(name, 0, &mut visiting, &mut heights)?;
         }
         for action in policy
             .raw
@@ -303,27 +307,46 @@ impl Policy {
         &'a self,
         name: &'a str,
         depth: usize,
-        done: &mut std::collections::BTreeSet<&'a str>,
-    ) -> Result<(), &'static str> {
-        if depth >= 32 {
+        visiting: &mut std::collections::BTreeSet<&'a str>,
+        heights: &mut BTreeMap<&'a str, usize>,
+    ) -> Result<usize, &'static str> {
+        if depth >= MAX_GROUP_READS || visiting.contains(name) {
             return Err("group depth or cycle");
         }
-        if done.contains(name) {
-            return Ok(());
+        if let Some(&height) = heights.get(name) {
+            if depth + height >= MAX_GROUP_READS {
+                return Err("group depth or cycle");
+            }
+            return Ok(height);
         }
         let group = self.raw.groups.get(name).ok_or("unknown group")?;
         if !group.members.contains(&group.default) {
             return Err("invalid group default");
         }
+        visiting.insert(name);
+        let mut height = 0usize;
         for m in &group.members {
             match m {
-                Member::Node(n) if !self.raw.nodes.contains_key(n) => return Err("unknown node"),
-                Member::Group(g) => self.validate_group(g, depth + 1, done)?,
+                Member::Node(n) if !self.raw.nodes.contains_key(n) => {
+                    visiting.remove(name);
+                    return Err("unknown node");
+                }
+                Member::Group(g) => {
+                    let child = match self.validate_group(g, depth + 1, visiting, heights) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            visiting.remove(name);
+                            return Err(err);
+                        }
+                    };
+                    height = height.max(child + 1);
+                }
                 _ => (),
             }
         }
-        done.insert(name);
-        Ok(())
+        visiting.remove(name);
+        heights.insert(name, height);
+        Ok(height)
     }
     #[cfg(any(windows, test))]
     pub(super) fn selector_view(&self) -> serde_json::Value {
@@ -410,7 +433,7 @@ impl Policy {
             Action::PrivateNetwork(_) => Route::Reject,
             Action::Group(g) => {
                 let mut group = g;
-                for _ in 0..32 {
+                for _ in 0..MAX_GROUP_READS {
                     match self
                         .selected
                         .get(group)

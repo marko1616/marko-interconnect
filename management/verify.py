@@ -154,25 +154,25 @@ def tls(directory):
     )
 
 
-def depth_expected(code, output):
-    # Do not turn a missing dependency, arbitrary failure or new counterexample into a pass.
-    errors = re.findall(r"^1616:.*$", output, re.M)
-    return (
-        code == 1
-        and output.rstrip().endswith("chains=8, failures=2")
-        and errors
-        == [
-            f"1616:{i}:{n}:tail-first F1: loaded over-budget chain"
-            for i, n in [(2, 33), (3, 44)]
-        ]
-    )
+def depth_samples_valid(rows):
+    """Windows 32-group guardrail: 31/32 chains resolve in both orders; 33/44 reject at load."""
+    if len(rows) != 8:
+        return False
+    bounded = [row.get("result") for row in rows[:4]]
+    over = [row.get("result") for row in rows[4:]]
+    return all(isinstance(v, str) and v and v != "reject" for v in bounded) and over == [
+        None,
+        None,
+        None,
+        None,
+    ]
 
 
 def suites(root, tmp):
     env = dict(os.environ)
     client = root / "client"
 
-    def run(*cmd, cwd=root, expect=None, depth=False, extra=None):
+    def run(*cmd, cwd=root, expect=None, extra=None):
         print("\n+", *cmd, flush=True)
         result = subprocess.run(
             cmd,
@@ -184,13 +184,7 @@ def suites(root, tmp):
         )
         text = result.stdout
         print(text, flush=True)
-        if depth:
-            if not depth_expected(result.returncode, text):
-                raise Invalid(
-                    "F1 depth results changed; review the loader and policy before promotion."
-                )
-
-        elif result.returncode or (expect and not re.search(expect, text)):
+        if result.returncode or (expect and not re.search(expect, text)):
             raise Invalid(f"Failed or missing cases: {' '.join(map(str, cmd))}")
         return text
 
@@ -286,22 +280,22 @@ def suites(root, tmp):
         expect="revalidated: 128",
     )
     probes = tmp / "depth"
-    run(*formal, "--depth", "--count", "4", "--save", probes, depth=True)
+    run(
+        *formal,
+        "--depth",
+        "--count",
+        "4",
+        "--save",
+        probes,
+        expect=r"chains=8, failures=0",
+    )
     rows = [
         json.loads(line) for line in (probes / "samples.jsonl").read_text().splitlines()
     ]
-    if len(rows) != 8 or [row["result"] for row in rows[4:]] != [
-        "reject",
-        None,
-        "reject",
-        None,
-    ]:
+    if not depth_samples_valid(rows):
         raise Invalid(
-            "F1 load versus runtime rejection changed; review the named chains."
+            "Windows 32-group guardrail probe mismatch: expected 31/32 resolved and 33/44 rejected at load."
         )
-    print(
-        "KNOWN GAP: only the two documented tail-first chains violate the proposed bound."
-    )
     run(
         "cargo",
         "test",
@@ -320,7 +314,5 @@ def verify(root):
     except (Invalid, OSError, subprocess.CalledProcessError) as exc:
         print("Verification incomplete:", exc, file=sys.stderr)
         return 1
-    print(
-        "Linux checks complete. F1 depth gap tracked separately. Windows runtime not tested."
-    )
+    print("Linux checks complete. Windows runtime not tested.")
     return 0
