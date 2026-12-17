@@ -47,7 +47,7 @@ class ReleaseTests(unittest.TestCase):
                     patch.object(w, 'build_clients') as rust, \
                     patch.object(w, 'build_capture', return_value=release / 'marko-capture.exe'), \
                     patch.object(w, 'build_iced_ui', return_value=release / w.ICED_UI):
-                package = Path(w.build_windows_release(root))
+                package = Path(w.build_windows_release(root, source_revision="a"*40))
                 self.assertEqual(package.name, w.RELEASE_ZIP)
                 self.assertEqual(rust.call_count, 2)
                 original = package.read_bytes()
@@ -58,12 +58,13 @@ class ReleaseTests(unittest.TestCase):
                         'licenses/Inter-OFL.txt', 'licenses/JetBrainsMono-OFL.txt', 'bin/MANIFEST.json',
                         'START-HERE.md','SOURCE.txt','SHA256SUMS'})
                     self.assertNotIn('not-for-release.key', z.namelist())
+                    self.assertEqual(z.read('SOURCE.txt'), b'a'*40 + b'\n')
                     for line in z.read('SHA256SUMS').decode().splitlines():
                         digest, name = line.split('  ',1)
                         self.assertEqual(digest,hashlib.sha256(z.read(name)).hexdigest())
                 (release / w.GUI).unlink()
                 with self.assertRaises(FileNotFoundError):
-                    w.build_windows_release(root)
+                    w.build_windows_release(root, source_revision="a"*40)
                 self.assertEqual(package.read_bytes(), original)
 
     def test_ensure_iced_fonts_extracts_all_verified_ttfs(self):

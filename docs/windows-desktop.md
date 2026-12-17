@@ -2,19 +2,30 @@
 
 ## Extract and Launch
 
-1. Extract the entire ZIP archive into any writable folder.
+1. Get `interconn-client-windows-x64.zip` from the approved release. For an Actions download, unpack `windows-x64.zip` first. Extract the entire client ZIP into a new writable folder.
 2. Double-click **`interconn-client.exe`**.
 
 Portable mode is the default: no CLI flags, installer, or Windows services are required.
-- Binaries live in `bin/` (`interconn-iced-ui.exe`, `marko-interconnect-dispatcher-client.exe`, `marko-capture.exe`, `sing-box.exe`, `wintun.dll`).
+- Binaries live in `bin/` (`interconn-iced-ui.exe`, `marko-interconnect-dispatcher-client.exe`, `marko-capture.exe`, `sing-box.exe`, `libcronet.dll`, `wintun.dll`).
 - All runtime state, preferences, encrypted credentials, and logs stay inside `data/` next to `interconn-client.exe`.
 - Do not separate `interconn-client.exe` from `bin/`, and do not move the folder while the client is running.
 
 ## First-Time Setup
 
 1. On startup, the client verifies component integrity and scans local network adapters and routes (read-only).
-2. Paste an `interconn://` connection string, or enter your HTTPS API base URL and device token (shared by Forward and WireGuard).
-3. Select the physical uplink adapter (for example Wi-Fi, Ethernet, or a bridge vNIC such as `vEthernet (Bridge)`). Selecting an adapter does not alter Windows networking until you click **Start** or **Apply**.
+2. On the publisher run `bash start.sh pair`, choose **windows**, and confirm in a private terminal. Paste the entire `interconn://` line into **Server URL or Connection String**. Leave **Device Token** blank. The alternative is an HTTPS base URL and a separate device token.
+3. Check **Network Uplink**. Use the adapter that reaches the Internet (Wi-Fi, Ethernet or an uplink bridge). Click **Connect & Verify**. If no profiles are ready, check `bash start.sh status` on the publisher and retry.
+4. Keep a ready profile selected (for example `global-proxyonly` on a new publisher). Leave **System Capture** off. Click **Start Interconn**. For a default local-only setup, open PowerShell and paste:
+
+```powershell
+curl.exe --fail --show-error --proxy http://127.0.0.1:10808 https://example.com/
+```
+
+Look for **Example Domain** and the connection in the client. This sends a real HTTPS request through the selected policy. If it fails, check that Forward is running, the displayed port matches, and the publisher is ready. Click **Stop** when done. If you changed the port or enabled authentication, use those settings instead of the default example.
+
+## Upgrade and go back
+
+Stop Forward and WireGuard, exit the application and keep the old folder intact. Extract the new ZIP beside it. On the same PC and Windows account, copy the closed client's `data/` folder to the new directory if you want to retain settings. Never mix the two `bin/` folders. Launch only the new copy and repeat the check above. If it fails, stop and exit it before reopening the original executable in the old directory. Keep both copies private.
 
 ## Local Proxy, TUN Capture, and WireGuard
 

@@ -16,14 +16,18 @@ pub(super) struct Capture {
     diag: Option<super::diagnostics::ChildDiagnostics>,
 }
 impl Capture {
-    #[cfg(test)]
-    pub(super) fn start(
+    #[cfg(all(test, unix))]
+    fn start(
         exe: &Path,
         port: u16,
         password: &str,
         private: Vec<String>,
     ) -> Result<Self, &'static str> {
-        Self::start_bound(exe, port, "marko", password, private, "")
+        // A parallel fork can briefly inherit the writer of a fresh script.
+        // Read it as data, rather than exec'ing that inode (ETXTBSY).
+        let mut shell = Command::new("/bin/sh");
+        shell.arg(exe);
+        Self::launch(shell, port, "marko", password, private, "")
     }
     pub(super) fn start_bound(
         exe: &Path,
@@ -33,7 +37,16 @@ impl Capture {
         private: Vec<String>,
         egress: &str,
     ) -> Result<Self, &'static str> {
-        let mut cmd = Command::new(exe);
+        Self::launch(Command::new(exe), port, username, password, private, egress)
+    }
+    fn launch(
+        mut cmd: Command,
+        port: u16,
+        username: &str,
+        password: &str,
+        private: Vec<String>,
+        egress: &str,
+    ) -> Result<Self, &'static str> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -43,7 +56,10 @@ impl Capture {
             cmd.creation_flags(0x08000000);
         }
         let mut child = Self {
-            child: cmd.spawn().map_err(|_| "capture helper unavailable")?,
+            child: cmd.spawn().map_err(|error| {
+                eprintln!("could not start capture helper: {error}");
+                "capture helper unavailable"
+            })?,
             input: None,
             adapter_name: None,
             diag: None,

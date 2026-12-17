@@ -117,7 +117,7 @@ def compose_prefix(root=ROOT):
     return docker + ['compose', '--project-directory', str(root), '-f', str(root / 'compose.yml')], elevated
 
 
-def deploy(action, root=ROOT, run=subprocess.run):
+def deploy(action, root=ROOT, run=subprocess.run, *, wait=0):
     if action not in DEPLOY_ACTIONS:
         raise Invalid('unknown_action')
     env = _child_environment()
@@ -133,4 +133,13 @@ def deploy(action, root=ROOT, run=subprocess.run):
     extra = {'build': ['build'], 'up': ['up', '--detach'], 'down': ['down'],
              'logs': ['logs', '--tail', '100'], 'logs-follow': ['logs', '--follow', '--tail', '100'],
              'status': ['ps'], 'diagnose': ['exec', '-T', 'config', 'python3', '-m', 'server', 'diagnose']}[action]
-    return run(prefix + extra, env=env, cwd=root)
+    result = run(prefix + extra, env=env, cwd=root)
+    if action == "status" and result.returncode == 0:
+        from .health import report
+        running = run(prefix + ["ps", "--status", "running", "--services", "config"],
+                      env=env, cwd=root, capture_output=True, text=True)
+        if running.returncode or "config" not in running.stdout.splitlines():
+            print("Publisher stopped. Run bash start.sh setup.")
+            return subprocess.CompletedProcess(result.args, 1)
+        return subprocess.CompletedProcess(result.args, report(wait))
+    return result

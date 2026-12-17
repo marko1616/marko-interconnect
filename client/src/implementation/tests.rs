@@ -47,10 +47,15 @@ fn verified(s: &Settings, doc: BundleDocument) -> Bundle<Verified> {
 }
 #[cfg(unix)]
 fn fake_core(s: &Settings, check_ok: bool) -> CheckedCore {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(&s.document.sing_box, format!("#!/bin/sh\ncase \"$1\" in\nversion) echo 'sing-box version 1.14.2';;\ncheck) exit {};;\n*) exit 1;;\nesac\n", if check_ok {0} else {1})).unwrap();
-    fs::set_permissions(&s.document.sing_box, fs::Permissions::from_mode(0o700)).unwrap();
-    CheckedCore::inspect(s).unwrap()
+    let dir = s.document.sing_box.parent().unwrap();
+    let mut fake = settings(dir);
+    fake.document.sing_box = dir.join(if check_ok { "accept" } else { "reject" });
+    std::os::unix::fs::symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-core.sh"),
+        &fake.document.sing_box,
+    )
+    .unwrap();
+    CheckedCore::inspect(&fake).unwrap()
 }
 #[test]
 fn bundle_integrity_device_platform_and_scope() {
@@ -77,6 +82,9 @@ fn exclusive_lock_and_corrupt_cache() {
     assert!(LockedStore::acquire(&s).is_err());
     write_atomic(&s.state_dir().join("current.json"), b"broken").unwrap();
     assert!(store.current().is_err());
+    // A simultaneous fork can retain this description until its child execs.
+    #[cfg(unix)]
+    let _inherited = store._lock.try_clone().unwrap();
     drop(store);
     assert!(LockedStore::acquire(&s).is_ok());
 }

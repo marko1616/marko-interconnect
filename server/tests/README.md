@@ -1,6 +1,6 @@
 # Server tests
 
-Run from the repository root. Keep `-t .` so discovery imports the two suites
+For automatic tools and fixtures use [the engineering entrypoint](../../docs/engineering.md): `bash start.sh verify`. For focused runs, use `bash start.sh --help` then `source .venv/interconn/bin/activate` from the repository root. Keep `-t .` so discovery imports the two suites
 under distinct package names, even when their test filenames match.
 
 ```sh
@@ -22,7 +22,7 @@ fresh checkout, build it once from the pinned GeoIP database before running
 the integration or combined suite:
 
 ```sh
-python3 -c 'from management.assets import ensure_geoip_foreign; ensure_geoip_foreign(".")'
+bash start.sh fetch-assets
 ```
 
 Put reusable builders and test doubles in [fixtures](fixtures/). Do not import

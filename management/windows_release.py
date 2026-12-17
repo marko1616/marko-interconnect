@@ -69,10 +69,27 @@ def verified_asset(cache, url, digest):
     return _verified_asset(cache, url, digest)
 
 
+def revision_for(root, explicit=None):
+    """Only the checkout itself or a git-archive stamp may supply provenance."""
+    if (root / ".git").exists():
+        revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                                           text=True).strip()
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=root):
+            raise Invalid("Uncommitted files. Use a clean checkout to package Windows.")
+    else:
+        stamp = root / ".source-revision"
+        revision = stamp.read_text().strip() if stamp.is_file() else explicit
+    if (not revision or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision)
+            or (explicit is not None and explicit != revision)):
+        raise Invalid("Missing or inconsistent source revision. Use a clean git checkout or git archive.")
+    return revision
+
+
 def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
     if Path(output_name).name != output_name or not output_name.endswith('.zip'):
         raise Invalid('Windows release output must be a ZIP filename')
     root = Path(root).resolve()
+    revision = revision_for(root, source_revision)
     dist = root / 'dist'
     cache = root / 'client/target/runtime-downloads'
     assets = [(verified_asset(cache, url, sha), members) for url, sha, members in ASSETS]
@@ -113,9 +130,8 @@ def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
         shutil.copy2(root / 'docs/licenses/Inter-OFL.txt', stage / 'licenses/Inter-OFL.txt')
         shutil.copy2(root / 'docs/licenses/JetBrainsMono-OFL.txt', stage / 'licenses/JetBrainsMono-OFL.txt')
         shutil.copy2(root / 'docs/windows-desktop.md', stage / 'START-HERE.md')
-        revision = source_revision or subprocess.run(['git','rev-parse','HEAD'],cwd=root,capture_output=True,text=True,check=False).stdout.strip()
-        if source_revision and (len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision)):
-            raise Invalid('invalid explicit source revision')
+        if revision_for(root, source_revision) != revision:
+            raise Invalid("Source revision changed during the build")
         (stage / 'SOURCE.txt').write_text(revision + '\n')
         hashes = {p.relative_to(stage).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in sorted(stage.rglob('*')) if p.is_file()}

@@ -3,7 +3,8 @@
 ## Module Layout
 
 ```text
-cli.py                       Thin CLI entrypoint
+start.sh / cli.py            Private CLI bootstrap and menu
+scripts/                     Toolchain, docs, proof audit, package checks
 management/                  Interactive menu, Docker runner, private settings, Windows release packaging
 server/                      Python profile publisher (python -m server)
   contracts.py               Injectable ports and validation error types
@@ -75,40 +76,13 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 
 ## Running Tests
 
-Run these Bash commands from the repository root. Use a Python environment with `requirements-menu.txt` installed. Tests that validate generated profiles run **sing-box 1.14.2**: set `SING_BOX` to its executable path if it is not at `/usr/local/bin/sing-box`. Set `SING_BOX_SUB` for the subscription converter if it is not at `/usr/local/bin/sing-box-sub`. The [IRM-1 proof check](modules/README.md) needs Lean 4.19.0 on PATH.
-
-The [server tests](../server/tests/README.md) exercise the Python service. The separate [cross-component checks](../tests/formal/README.md) generate inputs in Python and check Rust observations in Lean.
+Follow [engineering acceptance and release](engineering.md) for prerequisites, the three consistency checks, CI/CD and real-device acceptance. From the repository root:
 
 ```bash
-# Prepare the rule asset once for integration tests (downloads the pinned DB)
-python3 -c 'from management.assets import ensure_geoip_foreign; ensure_geoip_foreign(".")'
-
-# Server: run both suites, or select just one
-python3 -m unittest discover -s server/tests -t .
-# python3 -m unittest discover -s server/tests/unit -t .
-# python3 -m unittest discover -s server/tests/integration -t .
-
-# Management
-python3 -m unittest discover -s management/tests -t .
-
-# Rebuild the IRM-1 modules and audit their axiom dependencies
-python3 cli.py check-lean --audit
-
-# Rust client unit & contract tests
-(cd client && cargo test)
-
-# Randomized Rust contract checks, including F1
-python3 tests/formal/run.py --seed 1616 --count 128
-
-# Go TUN capture unit tests
-(cd client/capture && go test -tags with_gvisor ./...)
-
-# Desktop GUI host tests (layout, offscreen rendering, virtualization)
-(cd client/interconn-iced-ui && cargo test --bin interconn-iced-ui)
-
-# Focused Windows packaging checks: file allowlist, checksums and asset cache
-python3 -m unittest management.tests.test_windows_release
+bash scripts/engineering.sh
 ```
+
+For a prepared toolchain, `bash start.sh verify` runs just the [verification suites](../management/verify.py), including asset preparation, [server](../server/tests/README.md), management, [IRM-1](modules/README.md), Go, Rust, external fixtures, [Rust/Lean contracts](../tests/formal/README.md) and GUI. The menu and `bash start.sh fetch-assets` share the fonts, winit and optional GeoIP steps. A focused test is not the release check.
 
 ## Routing contracts
 

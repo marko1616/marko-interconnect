@@ -8,6 +8,8 @@
 
 ## 執行
 
+[完整工程入口](../../docs/engineering.md)的 `bash start.sh verify` 會跑下列固定種子測試、重放與深度探針。深度探針單跑仍以非零狀態如實回報兩個已知反例；整合入口只容許已登記的差異。
+
 在倉庫根目錄，使用專案 Python 環境（含 jsonschema）、Rust 1.85.1、系統 C 編譯器與 Lean 4.19.0（PATH 或 LEAN）。首次 Cargo 建置要能取得鎖定依賴。測試資料為合成值，不需核心、帳戶、Windows 服務或實際網路。保留既有測試入口：
 
 ```sh

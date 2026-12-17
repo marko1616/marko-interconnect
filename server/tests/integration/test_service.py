@@ -424,8 +424,15 @@ class DeployTests(unittest.TestCase):
             with self.subTest(action=action):
                 calls = []
                 with patch.object(cli_docker, "compose_prefix", lambda root=None: (["docker", "compose", "-f", "x.yml"], False)):
-                    cli_docker.deploy(action, self.root, run=lambda argv, **k: calls.append((argv, k.get("env"))) or __import__("subprocess").CompletedProcess(argv, 0))
-                argv, env = calls[-1]
+                    def runner(argv, **kwargs):
+                        calls.append((argv, kwargs["env"]))
+                        return __import__("subprocess").CompletedProcess(argv, 0, stdout="config\n")
+                    with patch("management.health.report", return_value=0) as health:
+                        self.assertEqual(cli_docker.deploy(action, self.root, run=runner).returncode, 0)
+                        if action == "status":
+                            health.assert_called_once_with(0)
+                            self.assertEqual(calls[-1][0][4:], ["ps", "--status", "running", "--services", "config"])
+                argv, env = calls[-2 if action == "status" else -1]
                 self.assertEqual(argv, ["docker", "compose", "-f", "x.yml"] + extra)
                 self.assertIsInstance(env, dict)
 
@@ -460,7 +467,7 @@ class DeployTests(unittest.TestCase):
         for label, action, prompt in cli_ui.MENU:
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", (label or "") + (prompt or "")))
         self.assertEqual({a for _, a, _ in cli_ui.MENU} - {None},
-                         {"init", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "build-capture", "fetch-assets", "windows-release", "migrate-v2", "check-lean"})
+                         {"setup", "init", "pair", "verify", "render", "build", "up", "down", "logs", "logs-follow", "status", "diagnose", "build-clients", "build-capture", "fetch-assets", "windows-release", "migrate-v2", "check-lean"})
 
     def test_diagnose_action_argv(self):
         calls = []

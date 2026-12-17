@@ -13,4 +13,5 @@ dist/
 client-state/
 dispatcher-client.json
 client.key
-.venv/
+client/interconn-iced-ui/target/
+client/windows-selector-pipe/target/

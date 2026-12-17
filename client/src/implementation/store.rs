@@ -3,6 +3,17 @@ use super::files::{private_dir, read_bounded, write_atomic};
 use fs2::FileExt;
 use std::fs::{self, OpenOptions};
 
+// On Unix a concurrent fork can keep the open file description alive until exec.
+// Release the lock at the end of the owner's lifetime, not the last inherited fd.
+#[cfg(unix)]
+impl Drop for LockedStore<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = FileExt::unlock(&self._lock) {
+            eprintln!("could not explicitly release client lock: {error}");
+        }
+    }
+}
+
 impl sealed::Store for LockedStore<'_> {}
 impl<'s> LockedStore<'s> {
     pub fn acquire(s: &'s Settings) -> Result<Self> {

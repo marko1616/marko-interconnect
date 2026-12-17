@@ -16,7 +16,8 @@ Authenticate using the device's Bearer token in the `Authorization: Bearer <key>
 ### Status Codes
 
 - `200 OK`: Ready projection returned.
-- `401 / 403`: Missing or invalid Bearer token.
+- `400 Bad Request`: A v1 path carries a query string; use the header instead.
+- `401 Unauthorized`: Missing or invalid Bearer token. A `403` may come from the reverse proxy, not this [handler](../server/http_api.py).
 - `404 Not Found`: Unknown path or profile name.
 - `409 Conflict`: Known profile variant that is not configured for this device.
 - `503 Service Unavailable`: Configured profile does not yet have a validated candidate.

@@ -318,7 +318,7 @@ mod tests {
                 r.read_exact(&mut body).unwrap();
             }
             let q = dns_wire::Question::request(&body).unwrap();
-            assert!(q.name.ends_with(".marko-preflight.invalid"));
+            assert!(q.name.ends_with(".interconn-preflight.invalid"));
             let response = q.response(&body, &[], 3);
             write!(tls,"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).unwrap();
             tls.write_all(&response).unwrap();

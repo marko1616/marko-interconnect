@@ -1,6 +1,6 @@
 # Server Configuration Guide (v2)
 
-The server (`python -m server`) pulls HTTPS node subscriptions, probes node health with **sing-box 1.14.2**, compiles per-device routing policies, and serves profiles over HTTP on `127.0.0.1:8787` (behind your HTTPS reverse proxy).
+The server (`python -m server`) pulls HTTPS node subscriptions, probes node health with **sing-box 1.14.2**, compiles per-device routing policies, and listens on `0.0.0.0:8787` inside the container. [Compose](../compose.yml) publishes it on the host at `127.0.0.1:8787` only. Use Linux x86-64 and Docker Compose v2.
 
 Reference files:
 - JSON Schema: [`server/schema/config-v2.json`](../server/schema/config-v2.json)
@@ -31,18 +31,45 @@ A v2 configuration splits cleanly into six pieces:
 
 If a name misses all rules, Windows may query DNS via the default route before classifying the returned IP. Rejecting that IP cannot undo the query. To prevent disclosure, supply a domain or reliable TUN process identity and reject the request before any rule can authorize resolution. Cover missing evidence and separate application DNS requests as well. See the [guard example](modules/Configuration.md) and [Windows behavior](../client/docs/irm1.md).
 
-## Typical Workflow
+## First publication
+
+Use a domain pointing to this host and an HTTPS reverse proxy. If you already run one, forward requests unchanged to `127.0.0.1:8787`; do not cache profiles or log request URLs with keys. If using a path prefix, strip that prefix before forwarding. Use the domain root for the simplest setup.
+
+For a dedicated host with Caddy installed, public DNS pointing here and ports 80/443 available to Caddy, paste the following in Bash. Enter just the hostname. This creates a new local [Caddyfile](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy), not a replacement for an existing service. Keep this first terminal open for the trial. Use your service manager for a permanent site.
 
 ```bash
-python3 cli.py init      # Create private-config/settings.json
-python3 cli.py render    # Validate schema & render private runtime files
-python3 cli.py build     # Build Docker image with pinned sing-box 1.14.2
-python3 cli.py up        # Start container (listens on 127.0.0.1:8787)
-python3 cli.py status    # Check /healthz and source status
-python3 cli.py logs      # Inspect container logs
+(
+  set -eu
+  read -rp 'Public hostname: ' domain
+  [[ "$domain" =` ^[a-zA-Z0-9.-]+$ ]] || { echo 'Use just the hostname.'; exit 1; }
+  site=$(mktemp -d)
+  printf '%s {\n  reverse_proxy 127.0.0.1:8787\n}\n' "$domain" > "$site/Caddyfile"
+  caddy run --config "$site/Caddyfile" --adapter caddyfile
+)
 ```
 
-After editing `private-config/settings.json`, run `python3 cli.py render` and wait for the next publish cycle (or restart if you changed a `startup`-only source). Always verify `/healthz` reports `"ready": true`.
+In a second terminal at the checkout root:
+
+```bash
+bash start.sh setup
+```
+
+Paste your domain and subscription. Input for the subscription is hidden. Type `:back`, `:save` (private draft) or `:quit` at an input prompt. Confirm the file preview. New settings are v2 in `private-config/settings.json` with a separate private secrets file and independent phone and Windows keys. Existing settings are reused. When prompted, check the current service first; if ready, you can go straight to pairing without a restart. Otherwise confirm the render, Docker build and service start. Wait for **Ready**. Check the same domain in a browser at `/healthz`: look for `"ready": true` and `"stale": false`. If local status succeeds but the browser fails, check DNS, HTTPS and proxy forwarding.
+
+Select **windows** to copy the connection string into the desktop client; for **phone** import the URL into SFA. Use `bash start.sh pair` to show it again in a private terminal. The pairing data comes from rendered settings, so publish changes before sharing. Treat the entire line as a secret.
+
+## Resume or diagnose
+
+| Command | Result or next action |
+| --- | --- |
+| `bash start.sh` | Open the menu, including migration for existing private settings. |
+| `bash start.sh init` | New v2 settings and render only. Does not start Docker. Run `bash start.sh setup` to continue. |
+| `bash start.sh status` | Shows Compose state, publication stage, last success and sources. Ready: 0. Stopped/unreachable/pending: 1. Stale but usable: 2. |
+| `bash start.sh diagnose` | Inspect a degraded publication. Check source availability. If the source requires restart, restart the service after confirming disruption. |
+| `bash start.sh logs` | Inspect startup problems locally. If stopped or setup timed out, check status, then resume setup when needed. |
+| `bash start.sh render` | Re-render after advanced edits; wait for publication and recheck status. |
+
+If Compose cannot read a damaged project configuration, use `docker ps --filter label=com.docker.compose.service=config`. Check the exact project directory with `docker inspect` before using `docker stop` on that single container ID. Do not stop other projects or remove data. Repair the settings and resume setup as the original user.
 
 ## Safety & Failure Behavior
 

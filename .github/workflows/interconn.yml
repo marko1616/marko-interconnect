@@ -1,0 +1,62 @@
+name: Interconn
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Stage a draft release from this exact build (main only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.25.0'
+          cache-dependency-path: client/capture/go.sum
+      - name: Check contracts and build this revision
+        run: bash scripts/engineering.sh
+      - name: Verify server build context and startup imports
+        run: |
+          docker build -t interconn:check .
+          docker run --rm --network none interconn:check python3 -c 'from server.runtime import main'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64
+          path: dist/interconn-client-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+  draft:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-x64
+          path: dist
+      - name: Check downloaded bytes
+        run: python3 scripts/verify_package.py dist/interconn-client-windows-x64.zip "$GITHUB_SHA"
+      - name: Stage only; publishing requires separate human review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum interconn-client-windows-x64.zip > SHA256SUMS
+          gh release create "interconn-$GITHUB_SHA" --target "$GITHUB_SHA" --draft \
+            --title "Interconn $(git rev-parse --short HEAD)" --notes "Windows x64 · $GITHUB_SHA" \
+            interconn-client-windows-x64.zip SHA256SUMS

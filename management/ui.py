@@ -10,21 +10,26 @@ from .windows_release import build_windows_release
 from .lean_check import check_lean
 from .paths import ROOT
 from .docker import DEPLOY_ACTIONS, deploy
-from .settings import initialize, render
+from .settings import render
+from .onboarding import pair, setup
 from .migration import migrate_v2
 from .messages import explain
 
 
 MENU = [
+    ("Set up or resume the publisher (recommended)", "setup",
+     "Review settings first? Starting Docker requires a separate confirmation."),
+    ("Pair a device", "pair", "Use this private terminal for pairing?"),
+    ("Run all engineering checks", "verify", "Run the local suites and download missing test assets?"),
     (
         "Preview/migrate private settings to v2",
         "migrate-v2",
         "Preview the v2 migration? No deployment or container changes will be made.",
     ),
     (
-        "Initialize private settings template",
+        "Create and render new v2 settings only",
         "init",
-        "Create private-config/settings.json from the placeholder template? An existing file is never overwritten.",
+        "Create v2 settings? Existing files are never overwritten.",
     ),
     (
         "Render private runtime settings",
@@ -36,13 +41,13 @@ MENU = [
     ("Stop service", "down", "Stop and remove the Compose service now?"),
     ("Show service logs", "logs", "Show the last 100 log lines?"),
     ("Follow service logs", "logs-follow", "Stream logs until you press Ctrl+C?"),
-    ("Show service status", "status", "Show Compose service status?"),
+    ("Show service status", "status", "Show Compose, publication and source status?"),
     (
         "Show last refresh error detail",
         "diagnose",
         "Print the container's recorded tool-failure detail? It can contain node names and endpoints.",
     ),
-    ("Download verified build assets (fonts & GeoIP)", "fetch-assets",
+    ("Download verified build assets (fonts, winit & GeoIP)", "fetch-assets",
      "Download checksum-pinned UI fonts and GeoIP database locally?"),
     ("Build complete Windows x64 package (ZIP)", "windows-release",
      "Build all clients and download checksum-pinned runtime dependencies? No services or drivers are installed."),
@@ -59,19 +64,37 @@ MENU = [
 ]
 
 
+def prepare_assets(geoip=True):
+    from rich.console import Console
+    fonts = ensure_iced_fonts(ROOT)
+    Console().print(f"UI fonts ready: {fonts}", markup=False)
+    winit = ensure_patched_winit(ROOT)
+    Console().print(f"Patched winit ready: {winit}", markup=False)
+    if geoip:
+        if find_sing_box():
+            srs = ensure_geoip_foreign(ROOT)
+            Console().print(f"GeoIP rule-set ready: {srs}", markup=False)
+        else:
+            Console().print(
+                "Local sing-box not found; skipped server/data/geoip-foreign.srs "
+                "(built automatically inside Docker during `cli.py build`).",
+                markup=False,
+            )
+
+
 def menu():
     try:
         import questionary
         from rich.console import Console
     except ImportError:
         print(
-            "The menu needs the optional dependencies in requirements-menu.txt "
-            "(install them in a virtual environment). Install requirements-menu.txt in a virtual environment."
+            "Missing CLI dependencies. "
+            "Run: bash start.sh"
         )
         return 1
     console = Console()
     while True:
-        console.print("[bold]marko-interconnect-dispatcher - local operations[/bold]")
+        console.print("[bold]Interconn - local operations[/bold]")
         labels = [entry[0] for entry in MENU]
         label = questionary.select("Select an action", choices=labels).ask()
         if not label or label == "Exit":
@@ -82,20 +105,11 @@ def menu():
         try:
             if action == "migrate-v2":
                 migration_wizard(console, questionary)
-            elif action in ("init", "render"):
-                console.print(str(initialize() if action == "init" else render()))
+            elif action in ("setup", "init", "pair", "verify", "render"):
+                if execute_action(action):
+                    console.print("Operation not completed.", style="yellow")
             elif action == "fetch-assets":
-                fonts = ensure_iced_fonts(ROOT)
-                console.print(f"UI fonts ready: {fonts}", markup=False)
-                if find_sing_box():
-                    geoip = ensure_geoip_foreign(ROOT)
-                    console.print(f"GeoIP rule-set ready: {geoip}", markup=False)
-                else:
-                    console.print(
-                        "Local sing-box not found; skipped server/data/geoip-foreign.srs "
-                        "(built automatically inside Docker during `cli.py build`).",
-                        markup=False,
-                    )
+                prepare_assets()
             elif action == "check-lean":
                 try:
                     console.print(check_lean(ROOT, os.environ.get("LEAN", "lean"), audit=True),
@@ -131,7 +145,8 @@ def menu():
                 )
                 console.print(build_clients(ROOT, platform, backend, bool(install)))
             else:
-                deploy(action)  # Compose and the service print through inherited stdio.
+                if deploy(action).returncode:
+                    console.print("Not ready. Check messages above.", style="yellow")
         except subprocess.CalledProcessError as exc:
             console.print(f"Command failed (exit {exc.returncode}); see tool output above.")
         except FileExistsError:
@@ -171,8 +186,17 @@ def execute_action(action):
     try:
         if action == "menu":
             return menu()
-        if action == "init":
-            print(initialize())
+        if action in ("init", "setup", "pair"):
+            import questionary
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise Invalid("Use an interactive terminal for setup and pairing.")
+            if action == "pair":
+                pair(ROOT, questionary)
+            else:
+                setup(ROOT, questionary, start=action == "setup")
+        elif action == "verify":
+            from .verify import verify
+            return verify(ROOT)
         elif action == "render":
             print(render())
         else:
@@ -181,7 +205,7 @@ def execute_action(action):
         print("failed: " + explain(str(exc)), file=sys.stderr)
         return 1
     except FileExistsError:
-        print("failed: private settings already exist; left untouched", file=sys.stderr)
+        print("Private settings exist; left untouched. Run bash start.sh setup to resume.", file=sys.stderr)
         return 1
     except Exception:
         print(
@@ -199,12 +223,12 @@ def main():
         from rich.console import Console
     except ImportError:
         print(
-            "CLI dependencies are missing; use requirements-menu.txt in a virtual environment.",
+            "CLI dependencies are missing; run bash start.sh.",
             file=sys.stderr,
         )
         return 1
     app = typer.Typer(
-        help="marko-interconnect-dispatcher service and Rust client builds.",
+        help="Interconn service and Rust client builds.",
         no_args_is_help=False,
         invoke_without_command=True,
     )
@@ -220,7 +244,7 @@ def main():
 
         return command
 
-    for action in ("init", "render", "menu", *DEPLOY_ACTIONS):
+    for action in ("setup", "init", "pair", "verify", "render", "menu", *DEPLOY_ACTIONS):
         app.command(name=action)(command_for(action))
 
     @app.command("migrate-v2")
@@ -243,22 +267,9 @@ def main():
     def fetch_assets(
         geoip: bool = typer.Option(True, "--geoip/--no-geoip"),
     ):
-        """Download checksum-pinned UI fonts and (when sing-box is available) build geoip-foreign.srs."""
+        """Download UI fonts, prepare patched winit and (when sing-box is available) build geoip-foreign.srs."""
         try:
-            fonts = ensure_iced_fonts(ROOT)
-            Console().print(f"UI fonts ready: {fonts}", markup=False)
-            winit = ensure_patched_winit(ROOT)
-            Console().print(f"Patched winit ready: {winit}", markup=False)
-            if geoip:
-                if find_sing_box():
-                    srs = ensure_geoip_foreign(ROOT)
-                    Console().print(f"GeoIP rule-set ready: {srs}", markup=False)
-                else:
-                    Console().print(
-                        "Local sing-box not found; skipped server/data/geoip-foreign.srs "
-                        "(built automatically inside Docker during `cli.py build`).",
-                        markup=False,
-                    )
+            prepare_assets(geoip)
         except (Invalid, OSError, subprocess.CalledProcessError) as exc:
             Console(stderr=True).print(f"Asset fetch failed: {exc}", markup=False)
             raise typer.Exit(1)
