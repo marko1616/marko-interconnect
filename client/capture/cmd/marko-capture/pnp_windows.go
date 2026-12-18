@@ -246,6 +246,13 @@ func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
 		return false, fmt.Errorf("ambiguous PnP handle count (%d) for %s; refusing uninstall", matchCount, expected.InstanceID)
 	}
 
+	return uninstallDevice(devInfo, matchedData, expected.InstanceID)
+}
+
+func uninstallDevice(devInfo windows.DevInfo, matchedData *windows.DevInfoData, instance string) (bool, error) {
+	if err := procDiUninstallDevice.Find(); err != nil {
+		return false, fmt.Errorf("DiUninstallDevice unavailable: %w", err)
+	}
 	var needReboot uint32
 	r1, _, callErr := syscall.SyscallN(
 		procDiUninstallDevice.Addr(),
@@ -258,7 +265,7 @@ func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
 	runtime.KeepAlive(matchedData)
 	runtime.KeepAlive(&needReboot)
 	if r1 == 0 {
-		return false, fmt.Errorf("DiUninstallDevice(%s): %w", expected.InstanceID, callErr)
+		return false, fmt.Errorf("DiUninstallDevice(%s): %w", instance, callErr)
 	}
 	return needReboot != 0, nil
 }

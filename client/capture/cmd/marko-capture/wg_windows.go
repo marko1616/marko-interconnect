@@ -27,14 +27,25 @@ import (
 type wgPlatform struct{ logf func(string, ...any) }
 
 type wgDevice struct {
-	tun  tun.Device
-	dev  *device.Device
-	bind conn.Bind
-	luid winipcfg.LUID
-	idx  uint32
+	tun   tun.Device
+	dev   *device.Device
+	bind  conn.Bind
+	luid  winipcfg.LUID
+	idx   uint32
+	lease windows.Handle
 }
 
 func (p wgPlatform) Open(name string, mtu int) (wgengine.Device, error) {
+	lease, err := reserveWG(name)
+	if err != nil {
+		return nil, err
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			windows.CloseHandle(lease)
+		}
+	}()
 	tun.WintunTunnelType = "InterconnWG"
 	t, err := tun.CreateTUN(name, mtu)
 	if err != nil {
@@ -56,7 +67,8 @@ func (p wgPlatform) Open(name string, mtu int) (wgengine.Device, error) {
 		Errorf:   func(f string, a ...any) { p.logf("wg: "+f, a...) },
 	}
 	bind := conn.NewDefaultBind()
-	return &wgDevice{tun: t, dev: device.NewDevice(t, bind, logger), bind: bind, luid: luid, idx: row.InterfaceIndex}, nil
+	transferred = true
+	return &wgDevice{lease: lease, tun: t, dev: device.NewDevice(t, bind, logger), bind: bind, luid: luid, idx: row.InterfaceIndex}, nil
 }
 
 func (d *wgDevice) IpcSet(uapi string) error {
@@ -140,7 +152,7 @@ func (d *wgDevice) Identity() (uint64, uint32) { return uint64(d.luid), d.idx }
 
 func (d *wgDevice) Close() error {
 	d.dev.Close() // closes the TUN, which removes the Wintun adapter
-	return nil
+	return windows.CloseHandle(d.lease)
 }
 
 // boundDialer pins DoH TCP sockets to the uplink, matching the outer WG UDP.
@@ -177,5 +189,13 @@ func (p wgPlatform) Resolver(r wgengine.Resolver, up wgengine.Uplink) wgengine.L
 func runWG() error {
 	logf := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
 	engine := wgengine.NewEngine(wgPlatform{logf: logf}, logf)
-	return wgengine.Serve(context.Background(), engine, bufio.NewReaderSize(os.Stdin, 65536), os.Stdout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	watchSessionEnd(func() {
+		cancel() // interrupt endpoint lookup before waiting on the engine lock
+		if err := engine.Close(); err != nil {
+			logf("shutdown: %v", err)
+		}
+	})
+	return wgengine.Serve(ctx, engine, bufio.NewReaderSize(os.Stdin, 65536), os.Stdout)
 }

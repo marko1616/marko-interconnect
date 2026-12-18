@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"sync"
 
 	"golang.org/x/net/proxy"
 	"marko.local/capture"
@@ -50,7 +51,16 @@ func run(input *bufio.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer ring.Close()
+	// Join concurrent closes: ring.Close alone lets a second caller
+	// return before the first caller has finished releasing Wintun.
+	release := sync.OnceFunc(func() {
+		cancel()
+		if err := ring.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	})
+	defer release()
+	watchSessionEnd(release)
 	errs := make(chan error, 3)
 	go func() { _, err := io.Copy(io.Discard, input); errs <- err }()
 	go func() {

@@ -1165,7 +1165,7 @@ impl Broker {
                 let is_up = existing["up"].as_bool().unwrap_or(false);
                 if is_up {
                     return Err(format!(
-                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, up); another WireGuard instance is actively holding it. Use Settings -> Debug to inspect/kill stray processes or run Recover."
+                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, up); left untouched. Stop its owning VPN before retrying Start."
                     ));
                 }
                 let mut stray = stray_sing_box_pids(&own_pids);
@@ -1185,15 +1185,18 @@ impl Broker {
                         "INFO",
                         "wg",
                         "adapter.orphan_cleanup",
-                        format!("Removing orphaned down WireGuard adapter '{name}' (ifIndex={idx}) before startup"),
+                        format!("Checking ownership of down WireGuard adapter '{name}' (ifIndex={idx}) before startup"),
                     );
                     if let Err(e) = remove_wintun_adapter(&name) {
                         diagnostics::event(
                             "WARN",
                             "wg",
                             "adapter.cleanup_failed",
-                            format!("Orphaned WireGuard adapter '{name}' cleanup returned: {e}"),
+                            format!("WireGuard adapter '{name}' cleanup returned: {e}"),
                         );
+                        return Err(format!(
+                            "WireGuard adapter '{name}' (ifIndex={idx}): {e}"
+                        ));
                     }
                     t = topology(&payload("marko-capture.exe")?)?;
                     if let Some(still) = t["adapters"]
@@ -1202,7 +1205,7 @@ impl Broker {
                     {
                         let still_idx = still["index"].as_u64().unwrap_or(idx);
                         return Err(format!(
-                            "WireGuard adapter '{name}' (ifIndex={still_idx}, down) still exists after Wintun cleanup; it may belong to another WireGuard driver/service or require removing the adapter in Device Manager."
+                            "WireGuard adapter '{name}' reappeared after cleanup (ifIndex={still_idx}); left untouched. Check other VPN instances before retrying Start."
                         ));
                     }
                 } else {

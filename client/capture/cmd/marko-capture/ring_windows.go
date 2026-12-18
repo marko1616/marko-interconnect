@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -307,51 +308,92 @@ var guidDevClassNet = windows.GUID{
 	Data4: [8]byte{0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18},
 }
 
-// uninstallWintunDeviceByGUID removes an orphaned Wintun PnP adapter using SetupAPI DIF_REMOVE.
-// In Wintun 0.14+, WintunOpenAdapter + WintunCloseAdapter only closes the handle without deleting
-// the device node; DIF_REMOVE matches Wintun's internal AdapterRemoveInstance behavior.
-func uninstallWintunDeviceByGUID(targetGUID string) error {
-	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "", 0, windows.DIGCF_PRESENT, 0, "")
+// Include non-present nodes: a stale IP Helper row may outlive DIGCF_PRESENT.
+func uninstallWG(target topology.Adapter) error {
+	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "", 0, 0, 0, "")
 	if err != nil {
-		return fmt.Errorf("SetupDiGetClassDevsEx: %w", err)
+		return fmt.Errorf("enumerate network devices: %w", err)
 	}
 	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
-
+	var match *windows.DevInfoData
 	for i := 0; ; i++ {
-		devData, err := windows.SetupDiEnumDeviceInfo(devInfo, i)
-		if err != nil {
-			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
-				return nil
-			}
-			return fmt.Errorf("SetupDiEnumDeviceInfo: %w", err)
+		data, err := windows.SetupDiEnumDeviceInfo(devInfo, i)
+		if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+			break
 		}
-		hKey, err := windows.SetupDiOpenDevRegKey(devInfo, devData, windows.DICS_FLAG_GLOBAL, 0, windows.DIREG_DRV, windows.KEY_READ)
+		if err != nil {
+			return fmt.Errorf("enumerate device %d: %w", i, err)
+		}
+		h, err := windows.SetupDiOpenDevRegKey(devInfo, data, windows.DICS_FLAG_GLOBAL, 0, windows.DIREG_DRV, windows.KEY_READ)
 		if err != nil {
 			continue
 		}
-		k := registry.Key(hKey)
-		netCfgID, _, errID := k.GetStringValue("NetCfgInstanceId")
-		compID, _, _ := k.GetStringValue("ComponentId")
-		matchingID, _, _ := k.GetStringValue("MatchingDeviceId")
-		_ = k.Close()
-		if errID != nil || !strings.EqualFold(strings.TrimSpace(netCfgID), strings.TrimSpace(targetGUID)) {
+		k := registry.Key(h)
+		id, _, err := k.GetStringValue("NetCfgInstanceId")
+		k.Close()
+		if err != nil || !strings.EqualFold(id, target.Guid) {
 			continue
 		}
-		if !strings.Contains(strings.ToLower(compID), "wintun") && !strings.Contains(strings.ToLower(matchingID), "wintun") {
-			return fmt.Errorf("refusing to remove non-Wintun adapter %s (component=%q)", targetGUID, compID)
+		if match != nil {
+			return fmt.Errorf("multiple PnP devices for GUID %s; refusing cleanup", id)
 		}
-		params := windows.RemoveDeviceParams{
-			ClassInstallHeader: *windows.MakeClassInstallHeader(windows.DIF_REMOVE),
-			Scope:              windows.DI_REMOVEDEVICE_GLOBAL,
-		}
-		if err := windows.SetupDiSetClassInstallParams(devInfo, devData, &params.ClassInstallHeader, uint32(unsafe.Sizeof(params))); err != nil {
-			return fmt.Errorf("SetupDiSetClassInstallParams(DIF_REMOVE): %w", err)
-		}
-		if err := windows.SetupDiCallClassInstaller(windows.DIF_REMOVE, devInfo, devData); err != nil {
-			return fmt.Errorf("SetupDiCallClassInstaller(DIF_REMOVE): %w", err)
-		}
-		return nil
+		match = data
 	}
+	if match == nil {
+		return fmt.Errorf("no readable PnP device for %s GUID %s", target.Name, target.Guid)
+	}
+	rows, err := adapterRows()
+	if err != nil {
+		return err
+	}
+	current, err := topology.DownWG(rows, target.Name)
+	if err != nil {
+		return err
+	}
+	if current.Index != target.Index || current.Guid != target.Guid {
+		return fmt.Errorf("%s identity changed before removal", target.Name)
+	}
+	instance, err := windows.SetupDiGetDeviceInstanceId(devInfo, match)
+	if err != nil {
+		return fmt.Errorf("read PnP identity: %w", err)
+	}
+	device := topology.PnPDevice{InstanceID: instance, WintunName: readDeviceStringProp(devInfo, match, &devpkeyWintunName), Description: readDeviceDesc(devInfo, match)}
+	if err := topology.CheckWGDevice(current, device, target.Guid); err != nil {
+		return err
+	}
+	reboot, err := uninstallDevice(devInfo, match, instance)
+	if err != nil {
+		return err
+	}
+	if reboot {
+		return fmt.Errorf("Windows requires a restart to finish removing %s", instance)
+	}
+	return nil
+}
+
+func adapterRows() ([]topology.Adapter, error) {
+	inv, err := collectNativeInventory()
+	if err != nil {
+		return nil, fmt.Errorf("adapter inventory: %w", err)
+	}
+	return inv.Adapters, nil
+}
+
+// Existence, not thread-affine mutex ownership, excludes another helper
+// (including another portable folder) for the whole device lifetime.
+func reserveWG(name string) (windows.Handle, error) {
+	key, err := windows.UTF16PtrFromString(`Global\InterconnWG-` + name)
+	if err != nil {
+		return 0, err
+	}
+	h, err := windows.CreateMutex(nil, false, key)
+	if err != nil {
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		return 0, fmt.Errorf("cannot reserve %s for exclusive use: %w", name, err)
+	}
+	return h, nil
 }
 
 func removeOwnedAdapter(name string) error {
@@ -365,55 +407,22 @@ func removeOwnedAdapter(name string) error {
 	if !isWireGuardAdapterName(name) {
 		return fmt.Errorf("refusing to remove non-owned adapter name")
 	}
-	exe, err := os.Executable()
+	lease, err := reserveWG(name)
 	if err != nil {
 		return err
 	}
-	dll := windows.NewLazyDLL(filepath.Join(filepath.Dir(exe), "wintun.dll"))
-	if err = dll.Load(); err != nil {
-		return err
-	}
-	procOpen, err := resolveProc(dll, "WintunOpenAdapter")
+	defer windows.CloseHandle(lease)
+	rows, err := adapterRows()
 	if err != nil {
 		return err
 	}
-	procGetLUID, err := resolveProc(dll, "WintunGetAdapterLUID")
-	if err != nil {
+	target, err := topology.DownWG(rows, name)
+	if err != nil || target.Index == 0 {
 		return err
 	}
-	procClose, err := resolveProc(dll, "WintunCloseAdapter")
-	if err != nil {
-		return err
-	}
-
-	n, _ := windows.UTF16PtrFromString(name)
-	adapter, _, callErr := syscall.SyscallN(procOpen, uintptr(unsafe.Pointer(n)))
-	runtime.KeepAlive(n)
-	if adapter != 0 {
-		var luid uint64
-		_, _, _ = syscall.SyscallN(procGetLUID, adapter, uintptr(unsafe.Pointer(&luid)))
-		runtime.KeepAlive(&luid)
-		_, _, _ = syscall.SyscallN(procClose, adapter)
-		if luid != 0 {
-			guid, err := luidToGUID(luid)
-			if err != nil {
-				return err
-			}
-			return uninstallWintunDeviceByGUID(guid.String())
-		}
-	} else if callErr != windows.ERROR_FILE_NOT_FOUND && callErr != windows.ERROR_NOT_FOUND {
-		return fmt.Errorf("WintunOpenAdapter(%s): %w", name, callErr)
-	}
-
-	// Fallback: check native inventory for an orphaned present Wintun adapter matching name.
-	inv, err := collectNativeInventory()
-	if err != nil {
-		return nil
-	}
-	for _, a := range inv.Adapters {
-		if strings.EqualFold(a.Name, name) && a.Guid != "" {
-			return uninstallWintunDeviceByGUID(a.Guid)
-		}
+	removeErr := uninstallWG(target)
+	if err := topology.AwaitWGRemoval(target, adapterRows, time.Sleep); err != nil {
+		return errors.Join(removeErr, err)
 	}
 	return nil
 }

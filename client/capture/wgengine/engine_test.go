@@ -372,3 +372,14 @@ func TestServeProtocolRoundTrip(t *testing.T) {
 
 var _ = tls.VersionTLS13
 var _ net.Conn
+
+func TestShutdownPreventsLateOpen(t *testing.T) {
+	p := &fakePlatform{failDNS: true}
+	e := NewEngine(p, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := e.Init(ctx, mustSpec(t, specJSON("gw.example")), Uplink{Index: 7, IPv6: true})
+	if !errors.Is(err, context.Canceled) || p.opened != 0 {
+		t.Fatalf("opened=%d err=%v", p.opened, err)
+	}
+}

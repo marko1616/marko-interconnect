@@ -91,6 +91,9 @@ func (e *Engine) Init(ctx context.Context, s Spec, up Uplink) (Result, error) {
 	}
 	lookup := e.platform.Resolver(s.Resolver, up)
 	eps, pending := e.resolve(ctx, s, lookup)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	dev, err := e.platform.Open(s.Interface.Name, s.Interface.MTU)
 	if err != nil {
 		return Result{}, fmt.Errorf("create %s: %w", s.Interface.Name, err)
