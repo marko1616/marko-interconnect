@@ -48,7 +48,7 @@
 
 1. [Configuration.lean](../../docs/modules/Configuration.lean) 的 `File` 指**服務端原始配置**。[綁定器](../../server/configuration.py#L385)依裝置和版本選項（variant）找到列表，按引用順序取回規則並補齊預設值，這就是 `Bound` 要求的對應關係。`Valid` 另要求至多 256 個引用、不重複、mandatory 在 normal 之前。
 2. `Config.rows` 依次記錄規則鍵和內容（`Body`）：匹配條件、指定動作、DNS 模式、是否強制。這裡記的是配置指定的組，不是最後選到的節點。位置（`Slot`）從 0 起算：login 是 0，guard 是 1，Final 是 2。
-3. [Windows 投影](../../server/v1_projection.py#L116)把這份列表轉成客戶端 JSON，規則集展開後仍在原規則的 `match.any` 內。顯示標籤可能覆蓋輸出 id，客戶端也不保留強制標記。要檢查 CFG-A1，必須對照原始列表、規則集內容和生成結果，不能只讀客戶端 JSON。
+3. [Windows 投影](../../server/v1_projection.py#L119)把這份列表轉成客戶端 JSON，規則集展開後仍在原規則的 `match.any` 內。顯示標籤可能覆蓋輸出 id，客戶端也不保留強制標記。要檢查 CFG-A1，必須對照原始列表、規則集內容和生成結果，不能只讀客戶端 JSON。
 
 ### 2. 這一輪知道什麼？
 
@@ -64,9 +64,9 @@
 
 ### 3. 哪一條勝出？
 
-[Compiled::matches](../src/v1/policy.rs#L502) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
+[Compiled::matches](../src/v1/policy.rs#L575) 對應 `Predicate` 和 `test`。同欄多個值任一符合即可；不同欄位要同時符合。缺少必要欄位或條件本身為空，直接不匹配，設定 `invert` 也不會反轉。例如不知道進程時，「進程不是 P」並不成立。域名去尾點並轉 ASCII 小寫；進程名和路徑按 ASCII 忽略大小寫。同一規則的多個條件只要一個成立，就算命中（`hit`）。
 
-**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L450) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
+**命中可以有多條，採用的只有一條。** [Policy::decide](../src/v1/policy.rs#L523) 依序掃描，第一條命中就返回，全部落空才選 Final。這符合 RR-A 的 `prefix_iff`：被採用的位置合資格，前面沒有真命中。Rust 返回動作，不另存位置。兩條規則都可能指向 Direct 卻指定不同 DNS 模式，所以要核對迴圈從哪裡返回，不能靠出口反推。
 
 [Routing.lean](../../docs/modules/Routing.lean) 用 `prior` 表示來源列表先後，用 `win` 表示哪個位置能被採用。`standard_laws` 證明「取候選中最小的下標」滿足五條要求：
 
@@ -127,7 +127,7 @@ cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ig
 |---|---|
 | CFG-A1 | 以配置警告中的 guard 做三種排列，核對服務端綁定、Windows 生成順序和 12 組決策；未逐份驗證全部規則資產、離線來源。 |
 | CFG-A2 | 原地更新、換核心後的重新讀取及本機跨核心流量測試通過。這些案例不涵蓋所有並發歷史，也不是對整個客戶端的形式化證明。 |
-| OBS-A/C/D | [觀測規格](../../docs/modules/Observation.md)對照 [還原與規劃](../src/v1/flow.rs#L181) 及 [decide 入口](../src/v1/policy.rs#L450)。[測試探針](../../tests/formal/observation/Probe.rs)只在臨時副本記錄每輪四欄及最終業務地址。兩條流同 IP、異名，交換結果必須被拒絕；同值異源仍需干預才可辨識。交付邊來自合成案例，不是 Windows 驅動實測。 |
+| OBS-A/C/D | [觀測規格](../../docs/modules/Observation.md)對照 [還原與規劃](../src/v1/flow.rs#L181) 及 [decide 入口](../src/v1/policy.rs#L523)。[測試探針](../../tests/formal/observation/Probe.rs)只在臨時副本記錄每輪四欄及最終業務地址。兩條流同 IP、異名，交換結果必須被拒絕；同值異源仍需干預才可辨識。交付邊來自合成案例，不是 Windows 驅動實測。 |
 | RR-A、RT-A | 普通決策的掃描順序和上述匹配子集相符。測試直接提供 Rust 可接受的欄位組合，不代表服務端開放所有組合。 |
 | EX-A | 已核對普通分支到發起點的控制流程。Lean 的動作類型 `Target` 沒有獨立的指定節點或私網動作。節點選擇、地址來源、核心實際出口與完整事件順序仍缺端到端驗證。 |
 

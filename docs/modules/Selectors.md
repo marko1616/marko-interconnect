@@ -210,12 +210,16 @@ $$
 - `expand jp` 在編譯期展開可達葉節點，可套用名稱篩選並依連線身份去重，不複製 JP 的當前手選。**去重鍵與手選重放鍵須分開核對。**
 - 服務端 [validate_selectors](../../server/selector_graph.py#L12) 檢查無環與非空引用，不強制跨端 32 層深度限制。
 
+### Windows 預選（實作，不增加公理）
+
+SEL-D1 從已編譯圖開始，未要求刪除或公開未引用的來源組。Windows v1 把可用的具名組加進[預選選單](../v1-profiles.md#preselection-windows-forward)，不新增規則、Final、父組成員或撥號憑據。未引用且無合法預設、空引用或超出 32 層的組不提供預選；必要組仍嚴格檢查。以此設定檔的所有規則動作與 Final 為根，沿所有直接組邊可達即算引用，不看目前手選；僅被 expand 展開不算。選擇仍按原有交集重放，預選組獲正式引用後才可能影響流量。
+
 ### Windows Forward 實作護欄（32 層讀取預算）
 
-- **32 層讀取預算僅作為 Windows 客戶端的實作護欄**（[`MAX_GROUP_READS = 32`](../../client/src/v1/policy.rs#L194)），用來保護運行時求值迴圈 [`for _ in 0..MAX_GROUP_READS`](../../client/src/v1/policy.rs#L436) 不因極端配置耗盡步數。
-- **按高度檢查（與組名排序無關）**：[`Policy::validate_group`](../../client/src/v1/policy.rs#L306) 記錄訪問中集合 `visiting`（即時攔環）與已計算高度表 `heights`（即 $h(k)$）。每次從深度 $d$ 進入組 $k$，若 $d\ge 32$、成環或 $d+h(k)\ge 32$ 即回傳 `Err("group depth or cycle")`；同時以 `!group.members.contains(&group.default)` 確保非空且預設合法。
-- **不經過組的動作**：[`Policy::route`](../../client/src/v1/policy.rs#L422) 直接處理 `Direct`、`Reject`、`Node(n)` 與 `PrivateNetwork(name)`（需介面可用且目的 IP 落於該網路，否則拒絕）。組動作若讀完預算仍無葉（理論上已被載入期高度檢查攔下）回 `Reject`，且因普通規則已命中不改走 Final。
-- **寫讀與重放**：[`Policy::select`](../../client/src/v1/policy.rs#L383) 檢查直接成員後寫入稀疏 `BTreeMap`（即使等於預設也寫入）；[`selector_view`](../../client/src/v1/policy.rs#L352) 以 `unwrap_or(&group.default)` 產出壓扁後的視圖。[`retain_selection`](../../client/src/v1/policy.rs#L378) 在空表的新策略上逐筆呼叫 `select` 實現 $I\cap A_G$；[`Selection::replace` / `refresh`](../../client/src/v1/selection.rs#L58) 在寫鎖內完成重放再發布。
+- **32 層讀取預算僅作為 Windows 客戶端的實作護欄**（[`MAX_GROUP_READS = 32`](../../client/src/v1/policy.rs#L203)），用來保護運行時求值迴圈 [`for _ in 0..MAX_GROUP_READS`](../../client/src/v1/policy.rs#L509) 不因極端配置耗盡步數。
+- **按高度檢查（與組名排序無關）**：[`Policy::validate_group`](../../client/src/v1/policy.rs#L333) 記錄訪問中集合 `visiting`（即時攔環）與已計算高度表 `heights`（即 $h(k)$）。每次從深度 $d$ 進入組 $k$，若 $d\ge 32$、成環或 $d+h(k)\ge 32$ 即回傳 `Err("group depth or cycle")`；同時以 `!group.members.contains(&group.default)` 確保非空且預設合法。
+- **不經過組的動作**：[`Policy::route`](../../client/src/v1/policy.rs#L495) 直接處理 `Direct`、`Reject`、`Node(n)` 與 `PrivateNetwork(name)`（需介面可用且目的 IP 落於該網路，否則拒絕）。組動作若讀完預算仍無葉（理論上已被載入期高度檢查攔下）回 `Reject`，且因普通規則已命中不改走 Final。
+- **寫讀與重放**：[`Policy::select`](../../client/src/v1/policy.rs#L455) 檢查直接成員後寫入稀疏 `BTreeMap`（即使等於預設也寫入）；[`selector_view`](../../client/src/v1/policy.rs#L391) 以 `unwrap_or(&group.default)` 產出壓扁後的視圖。[`retain_selection`](../../client/src/v1/policy.rs#L450) 在空表的新策略上逐筆呼叫 `select` 實現 $I\cap A_G$；[`Selection::replace` / `refresh`](../../client/src/v1/selection.rs#L58) 在寫鎖內完成重放再發布。
 
 ### 符號速查
 
@@ -229,4 +233,4 @@ $$
 | $\mathcal I, i_G, A_G, R_G$ | 跨圖偏函數空間、嵌入、新圖合法對集合、最大合法重放（右伴隨） |
 | $W_e(b,k), \mathrm{fits}(b,k)$ | 有界讀取結果、全分支在預算 $b$ 內通過的判定 |
 
-核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L72) · [載入高度檢查](../../client/src/v1/policy.rs#L306) · [UI 視圖](../../client/src/v1/policy.rs#L352) · [重放](../../client/src/v1/policy.rs#L378) · [手選](../../client/src/v1/policy.rs#L383) · [葉節點求值](../../client/src/v1/policy.rs#L422) · [熱更新](../../client/src/v1/selection.rs#L58) · [跨元件契約回歸](../../tests/formal/README.md)
+核對：[成員展開](../../server/selector_graph.py#L66) · [Windows 投影](../../server/v1_projection.py#L75) · [載入高度檢查](../../client/src/v1/policy.rs#L333) · [UI 視圖](../../client/src/v1/policy.rs#L391) · [重放](../../client/src/v1/policy.rs#L450) · [手選](../../client/src/v1/policy.rs#L455) · [葉節點求值](../../client/src/v1/policy.rs#L495) · [熱更新](../../client/src/v1/selection.rs#L58) · [跨元件契約回歸](../../tests/formal/README.md)

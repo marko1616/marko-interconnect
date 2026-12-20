@@ -82,7 +82,8 @@ impl Selection {
                     .inspect(Policy::selector_view)
                     .map_err(|_| "selector unavailable")?;
                 let bytes = serde_json::to_vec(&view).map_err(|_| "selector view unavailable")?;
-                if bytes.len() > 65536 {
+                // Reserve room for the portable broker envelope in the 1 MiB pipe.
+                if bytes.len() > 1024 * 1024 - 4096 {
                     return Err("selector view too large");
                 }
                 Ok(bytes)
@@ -122,6 +123,29 @@ fn publisher_gui_protocol_round_trip() {
         v
     };
     let before = view();
+    assert_eq!(before["groups"]["proxy"]["referenced"], true);
+    assert_eq!(before["groups"]["country-SGP"]["referenced"], true);
+    assert_eq!(before["groups"]["flat"]["referenced"], false);
+    assert_eq!(before["groups"]["nested"]["referenced"], false);
+    assert_eq!(before["groups"]["spare"]["referenced"], false);
+    let member = &before["groups"]["spare"]["members"][1];
+    let id = member["node"].as_str().unwrap();
+    assert!(before["names"][id].is_string());
+    let decide = || {
+        selector
+            .inspect(|p| p.decide(Default::default(), false))
+            .unwrap()
+    };
+    let original = decide();
+    let request = serde_json::json!({"op":"select","group":"spare","member":member});
+    selector
+        .dispatch(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    assert_eq!(view()["groups"]["spare"]["selected"], *member);
+    assert_eq!(decide(), original);
+    assert!(selector
+        .dispatch(br#"{"op":"select","group":"proxy","member":{"group":"spare"}}"#)
+        .is_err());
     assert_eq!(
         before["groups"]["proxy"]["selected"]["group"],
         "hk-residential"
@@ -156,6 +180,7 @@ fn publisher_gui_protocol_round_trip() {
     )
     .unwrap();
     selector.refresh(active).unwrap();
+    assert_eq!(view()["groups"]["spare"]["selected"], *member);
     assert_eq!(
         view()["groups"]["proxy"]["selected"]["group"],
         "country-SGP"
@@ -182,4 +207,59 @@ fn publisher_gui_protocol_round_trip() {
         view()["groups"]["proxy"]["selected"]["group"],
         "country-SGP"
     );
+
+    // A preview-only reference cannot authorize any dial, even indirectly.
+    use serde_json::{json, Value};
+    let policy: Value = serde_json::from_slice(&read("policy")).unwrap();
+    let parse = |p: &Value, d: &[u8]| {
+        Pair::parse(
+            &serde_json::to_vec(p).unwrap(),
+            d,
+            &catalog.device_id,
+            "blacklist-full",
+        )
+    };
+    for action in [member.clone(), json!({"group":"spare"})] {
+        let mut bad = policy.clone();
+        bad["final"] = action.clone();
+        assert!(parse(&bad, &read("dial")).is_err());
+        let mut bad = policy.clone();
+        bad["groups"]["proxy"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(action);
+        assert!(parse(&bad, &read("dial")).is_err());
+    }
+    let mut bad = policy.clone();
+    bad["preselection"]["groups"]["proxy"] = policy["groups"]["proxy"].clone();
+    assert!(parse(&bad, &read("dial")).is_err());
+    let mut bad = policy.clone();
+    bad["preselection"]["groups"]["spare"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"group":"nested"}));
+    assert!(parse(&bad, &read("dial")).is_err());
+
+    // A subsequent publication promotes the group with matching dial authority.
+    let mut next = policy.clone();
+    next["groups"]["spare"] = next["preselection"]["groups"]
+        .as_object_mut()
+        .unwrap()
+        .remove("spare")
+        .unwrap();
+    next["final"] = json!({"group":"spare"});
+    let mut dial: Value = serde_json::from_slice(&read("dial")).unwrap();
+    for (n, metadata) in next["preselection"]["nodes"].take().as_object().unwrap() {
+        next["nodes"][n] = metadata.clone();
+        dial["outbounds"].as_array_mut().unwrap().push(
+            json!({"type":"socks","tag":n,"server":"127.0.0.1","server_port":10009,"version":"5","domain_resolver":"bootstrap"}));
+    }
+    next["preselection"]["nodes"] = json!({});
+    assert!(parse(&next, &read("dial")).is_err());
+    let promoted = parse(&next, &serde_json::to_vec(&dial).unwrap()).unwrap();
+    let dial = Arc::new(promoted.prepare_dial(2.try_into().unwrap()).unwrap());
+    selector.replace(promoted, dial).unwrap();
+    assert_eq!(view()["groups"]["spare"]["referenced"], true);
+    assert_eq!(view()["groups"]["spare"]["selected"], *member);
+    assert!(matches!(decide(), super::Decision::Route {route:super::Route::Node(n),..} if n == id));
 }

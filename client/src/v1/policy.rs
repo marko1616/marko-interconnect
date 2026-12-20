@@ -41,6 +41,13 @@ struct Node {
     display_name: String,
 }
 
+// Metadata only. These names must never enter Policy::names (dial authority).
+#[derive(Clone, Default, Deserialize)]
+struct Preselection {
+    groups: BTreeMap<String, Group>,
+    nodes: BTreeMap<String, Node>,
+}
+
 #[derive(Clone, Deserialize)]
 struct RawPolicy {
     format_version: u32,
@@ -48,6 +55,8 @@ struct RawPolicy {
     profile_key: String,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    preselection: Preselection,
     rules: Vec<RawRule>,
     #[serde(rename = "final")]
     fallback: Action,
@@ -199,7 +208,20 @@ impl Policy {
         if raw.format_version != 1 || raw.device_id != device || raw.profile_key != profile {
             return Err("policy identity mismatch");
         }
-        for (id, node) in &raw.nodes {
+        if raw
+            .preselection
+            .nodes
+            .keys()
+            .any(|n| raw.nodes.contains_key(n))
+            || raw
+                .preselection
+                .groups
+                .keys()
+                .any(|g| raw.groups.contains_key(g))
+        {
+            return Err("duplicate preselection key");
+        }
+        for (id, node) in raw.nodes.iter().chain(&raw.preselection.nodes) {
             if id.len() != 64
                 || !id
                     .bytes()
@@ -278,7 +300,12 @@ impl Policy {
         };
         let mut visiting = std::collections::BTreeSet::new();
         let mut heights = BTreeMap::new();
-        for name in policy.raw.groups.keys() {
+        for name in policy
+            .raw
+            .groups
+            .keys()
+            .chain(policy.raw.preselection.groups.keys())
+        {
             policy.validate_group(name, 0, &mut visiting, &mut heights)?;
         }
         for action in policy
@@ -319,7 +346,13 @@ impl Policy {
             }
             return Ok(height);
         }
-        let group = self.raw.groups.get(name).ok_or("unknown group")?;
+        let preview = self.raw.preselection.groups.get(name);
+        let group = self
+            .raw
+            .groups
+            .get(name)
+            .or(preview)
+            .ok_or("unknown group")?;
         if !group.members.contains(&group.default) {
             return Err("invalid group default");
         }
@@ -327,11 +360,17 @@ impl Policy {
         let mut height = 0usize;
         for m in &group.members {
             match m {
-                Member::Node(n) if !self.raw.nodes.contains_key(n) => {
+                Member::Node(n)
+                    if !self.raw.nodes.contains_key(n)
+                        && !(preview.is_some() && self.raw.preselection.nodes.contains_key(n)) =>
+                {
                     visiting.remove(name);
                     return Err("unknown node");
                 }
                 Member::Group(g) => {
+                    if preview.is_none() && !self.raw.groups.contains_key(g) {
+                        return Err("unknown group");
+                    }
                     let child = match self.validate_group(g, depth + 1, visiting, heights) {
                         Ok(h) => h,
                         Err(err) => {
@@ -350,21 +389,54 @@ impl Policy {
     }
     #[cfg(any(windows, test))]
     pub(super) fn selector_view(&self) -> serde_json::Value {
+        // Structural reachability, independent of the current/default branch.
+        let mut referenced = std::collections::BTreeSet::new();
+        let mut pending: Vec<_> = self
+            .raw
+            .rules
+            .iter()
+            .map(|r| &r.action)
+            .chain([&self.raw.fallback])
+            .filter_map(|a| match a {
+                Action::Group(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        while let Some(id) = pending.pop() {
+            if referenced.insert(id) {
+                for member in &self.raw.groups[id].members {
+                    if let Member::Group(child) = member {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
         let groups: BTreeMap<_, _> = self
             .raw
             .groups
             .iter()
+            .chain(&self.raw.preselection.groups)
             .map(|(id, group)| {
                 (
                     id,
                     serde_json::json!({
                         "members": group.members,
+                        "referenced": referenced.contains(id),
                         "selected": self.selected.get(id).unwrap_or(&group.default)
                     }),
                 )
             })
             .collect();
-        let names: BTreeMap<_, _> = self.names().collect();
+        let names: BTreeMap<_, _> = self
+            .names()
+            .chain(
+                self.raw
+                    .preselection
+                    .nodes
+                    .iter()
+                    .map(|(id, node)| (id.as_str(), node.display_name.as_str())),
+            )
+            .collect();
         serde_json::json!({"groups":groups,"names":names})
     }
     pub(super) fn private_prefixes(&self) -> Vec<String> {
@@ -385,6 +457,7 @@ impl Policy {
             .raw
             .groups
             .get(group)
+            .or_else(|| self.raw.preselection.groups.get(group))
             .is_some_and(|g| g.members.contains(&member))
         {
             return Err("not a group member");

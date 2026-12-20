@@ -17,7 +17,9 @@ pub(super) fn object(raw: &[u8], boundary: &str) -> Result<Value, String> {
         "{boundary}: JSON decode failed (encoding={encoding}, bytes={}, category={:?}, line={}, column={}). Payload content was not logged; retry in the window.",
         raw.len(), e.classify(), e.line(), e.column()))?;
     if !v.is_object() {
-        return Err(format!("{boundary}: expected a JSON object (content not logged)"));
+        return Err(format!(
+            "{boundary}: expected a JSON object (content not logged)"
+        ));
     }
     Ok(v)
 }
@@ -58,10 +60,18 @@ mod tests {
 /// The receiver detects a missing mirror prefix via sequence numbers.
 #[cfg(any(windows, test))]
 pub(super) fn portable_reply(mut reply: Value, is_status: bool) -> Vec<u8> {
-    const MAX: usize = 65_536;
+    // Only a selector view gets the larger frame, not status/log traffic.
+    let limit = if !is_status
+        && reply["value"]["groups"].is_object()
+        && reply["value"]["names"].is_object()
+    {
+        1024 * 1024
+    } else {
+        65_536
+    };
     loop {
         if let Ok(bytes) = serde_json::to_vec(&reply) {
-            if bytes.len() <= MAX {
+            if bytes.len() <= limit {
                 return bytes;
             }
         }
@@ -117,4 +127,22 @@ fn oversized_status_preserves_runtime_and_mirror_sequence() {
     let events = v["value"]["log_events"].as_array().unwrap();
     assert!(events[0]["seq"].as_u64().unwrap() > 1);
     assert_eq!(events.last().unwrap()["seq"], 64);
+}
+
+#[test]
+fn selector_view_can_cross_the_status_limit_but_remains_bounded() {
+    let menu =
+        |size| serde_json::json!({"ok":true,"value":{"groups":{},"names":{"id":"x".repeat(size)}}});
+    let raw = portable_reply(menu(90_000), false);
+    assert!(raw.len() > 65_536);
+    assert_eq!(object(&raw, "IPC").unwrap(), menu(90_000));
+    for v in [
+        menu(1_048_576),
+        serde_json::json!({"ok":true,"value":"x".repeat(90_000)}),
+    ] {
+        assert_eq!(
+            object(&portable_reply(v, false), "IPC").unwrap()["ok"],
+            false
+        );
+    }
 }

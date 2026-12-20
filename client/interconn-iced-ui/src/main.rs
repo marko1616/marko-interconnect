@@ -1795,10 +1795,9 @@ impl InterconnApp {
                 let parsed = SelectorNodes::parse(&v);
                 if !parsed.groups.contains_key(&self.selected_group) {
                     self.selected_group = parsed
-                        .groups
-                        .keys()
+                        .ordered()
                         .next()
-                        .cloned()
+                        .map(|(id, _)| id.clone())
                         .unwrap_or_default();
                 }
                 self.nodes = Some(parsed);
@@ -1806,10 +1805,10 @@ impl InterconnApp {
                 if kind == "select" {
                     self.banner = Some((
                         BannerKind::Success,
-                        "Node Switched".into(),
+                        "Selection Verified".into(),
                         "Selection verified by read-back from Forward.".into(),
                     ));
-                    self.push_local_log(LogLevel::Info, "selector", "node.selected", "Switched active node");
+                    self.push_local_log(LogLevel::Info, "selector", "node.selected", "Verified group selection");
                 }
             }
             "proxy" => {
@@ -3095,13 +3094,13 @@ impl InterconnApp {
         .spacing(8);
 
         if let Some(ref nodes) = self.nodes {
-            for (gname, group) in nodes.groups.iter().take(4) {
+            for (gname, group) in nodes.ordered().take(4) {
                 let resolved = nodes.resolve_label(&group.selected);
                 let gclone = gname.clone();
                 quick_nodes = quick_nodes.push(
                     button(
                         row![
-                            text(gname).size(13).font(font_ui(Weight::Medium)),
+                            text(group.label(gname)).size(13).font(font_ui(Weight::Medium)),
                             horizontal_space(),
                             text(resolved).size(13).color(p.primary),
                         ]
@@ -3197,10 +3196,10 @@ impl InterconnApp {
 
         // Group selector pills
         let mut group_pills = Row::new().spacing(8);
-        for gname in nodes.groups.keys() {
+        for (gname, group) in nodes.ordered() {
             let active = *gname == self.selected_group;
             group_pills = group_pills.push(
-                button(text(gname).size(13))
+                button(text(group.label(gname)).size(13))
                     .padding(Padding::from([6, 14]))
                     .style(theme::filter_pill_btn(p, active))
                     .on_press(Message::SelectProxyGroup(gname.clone())),
@@ -3220,7 +3219,13 @@ impl InterconnApp {
             body = body.push(
                 container(
                     row![
-                        text("Active Path").size(12).color(p.text_secondary),
+                        text(if group.referenced {
+                            "Selected Path"
+                        } else {
+                            "Preselected · no route uses this group"
+                        })
+                        .size(12)
+                        .color(p.text_secondary),
                         text(format!("{} -> {}", self.selected_group, current_path))
                             .size(13)
                             .color(p.primary)

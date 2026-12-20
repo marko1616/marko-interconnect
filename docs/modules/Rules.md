@@ -68,6 +68,6 @@ $$
 
 ## 二、實現部分
 
-[Windows Context 與掃描](../../client/src/v1/policy.rs#L450) 和 [Compiled::matches](../../client/src/v1/policy.rs#L502) 是定義參考，非機器精化證明。核對來源原子、規範化及投影後的欄位組合，不得只拿執行器自己的匹配輸出當期望。真 IP 前置拒絕、是否再次求值見 [Forward](Forward.md)。
+[Windows Context 與掃描](../../client/src/v1/policy.rs#L523) 和 [Compiled::matches](../../client/src/v1/policy.rs#L575) 是定義參考，非機器精化證明。核對來源原子、規範化及投影後的欄位組合，不得只拿執行器自己的匹配輸出當期望。真 IP 前置拒絕、是否再次求值見 [Forward](Forward.md)。
 
 審查最小對照：兩條同時真、刪掉較早者的證據、只有反轉謂詞且缺欄、兩次同輸入但第一次網路失敗、兩條動作相同但模式不同，以及只檢查到第一條就停止的合法短路。記錄來源位置而不只記最終出口。

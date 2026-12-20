@@ -165,6 +165,31 @@ class SelectorGraphTests(unittest.TestCase):
             g.entries("all")[0][1]["id"], g.default_entry("all")[1]["id"]
         )
 
+    def test_metadata_only_menu_matches_legacy_preference_and_depth_boundary(self):
+        from server.v1_projection import preselection
+
+        c, s, n = fixture()
+        selectors = c["targets"]["selectors"]
+        selectors["legacy"] = {
+            "members": {"healthy_only": True, "filter": {"country": "HK"}},
+            "initial_preference": [{"any": True}],
+            "include_country_groups": True,
+        }
+        selectors["g01"] = selector(expanded())
+        for i in range(2, 34):
+            selectors[f"g{i:02}"] = selector(
+                {"ref": {"kind": "selector", "name": f"g{i-1:02}"}}
+            )
+        m, cat, artifacts = compile_config(c, s, n)
+        preview = preselection(m.document()["targets"], cat.document()["nodes"], {}, {})
+        groups = preview["groups"]
+        self.assertIn("g32", groups)
+        self.assertNotIn("g33", groups)
+        self.assertEqual(groups["legacy"]["default"], groups["legacy"]["members"][0])
+        self.assertIn({"group": "country-HKG"}, groups["legacy"]["members"])
+        self.assertEqual(groups["country-HKG"]["members"], groups["legacy"]["members"][:-1])
+        self.assertNotIn("legacy", [o["tag"] for o in json.loads(artifacts[0].profile)["outbounds"]])
+
     def test_unused_empty_definition_is_not_emitted(self):
         c, s, n = fixture()
         c["targets"]["selectors"]["unused"] = selector(expanded(match="NEVER_MATCH"))

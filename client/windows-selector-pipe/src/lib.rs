@@ -58,6 +58,8 @@ mod native {
     };
 
     type Handle = *mut c_void;
+    // One bounded reply, including large selector menus. Requests stay at 4 KiB.
+    const REPLY_LIMIT: usize = 1024 * 1024;
     const INVALID: Handle = -1_isize as Handle;
 
     #[repr(C)]
@@ -354,7 +356,7 @@ mod native {
                     0x0008_0003,
                     0x0f,
                     1,
-                    65540,
+                    (REPLY_LIMIT + 4) as u32,
                     4096,
                     0,
                     &mut attributes,
@@ -449,7 +451,7 @@ mod native {
                 return Ok(());
             }
             let reply = decide(&buffer[..count as usize]);
-            if reply.is_empty() || reply.len() > 65536 {
+            if reply.is_empty() || reply.len() > REPLY_LIMIT {
                 self.disconnect();
                 return Ok(());
             }
@@ -576,7 +578,7 @@ mod native {
             let mut length = [0; 4];
             file.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
-            if length == 0 || length > 65536 {
+            if length == 0 || length > REPLY_LIMIT {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             wait_bytes(handle, length as u32, deadline)?;
@@ -789,7 +791,7 @@ mod native {
             let mut length = [0; 4];
             file.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
-            if length == 0 || length > 65536 {
+            if length == 0 || length > REPLY_LIMIT {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             wait_bytes(handle, length as u32, deadline)?;

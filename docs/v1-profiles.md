@@ -13,6 +13,12 @@ Authenticate using the device's Bearer token in the `Authorization: Bearer <key>
 | `GET /v1/profiles/sing-box/{profile}` | Returns the companion `sing-box` outbound & native DNS config (each node outbound tagged by policy node ID; the client attaches its own local inbound). |
 | `GET /v1/profiles/sing-box/wireguard` | Returns the device's standalone WireGuard settings in `sing_box_config`, or `{"configured": false}` if absent. This endpoint is independent of Forward subscriptions. |
 
+### Preselection (Windows Forward)
+
+The optional policy object `preselection` contains additional `groups` (same member/default format) and `nodes` (ID → display name only). Group and node keys must not shadow their respective top-level keys. The extension can reference the main graph, never the reverse. Neither a rule nor Final may point into this extension. The dial tag set still matches only top-level nodes plus direct. Older Windows clients ignore the extension; update both server and client to preselect a dormant group.
+
+Configured selector names, memberships and candidate IDs/display names are visible to authenticated Windows profiles even when no rule uses them. Treat names as shared metadata; do not put secrets there. No extra connection objects or credentials are included. Legacy native profiles are unchanged.
+
 ### Status Codes
 
 - `200 OK`: Ready projection returned.
@@ -26,7 +32,7 @@ Authenticate using the device's Bearer token in the `Authorization: Bearer <key>
 
 - Because a server refresh can occur between requests, fetch `/policy/{profile}` and `/sing-box/{profile}` as a pair and verify that every dial outbound tag exists in the policy node list (retry on skew).
 - Remote SRS rule-sets are decoded and cached server-side using the pinned `sing-box` binary (refreshed every 7 days; on refresh failure the last validated decode is retained and retried after 5 minutes).
-- Both projections specify direct bootstrap DNS. The WireGuard endpoint keeps the [sing-box payload format](../server/v1_projection.py#L41), but Windows does not start a second `sing-box.exe`. Rust [validates the envelope](../client/src/v1/projection.rs#L286) and [translates the interface, peers and resolver](../client/src/v1/wg.rs#L61) for the native `wireguard-go` engine in `marko-capture.exe --shared` (portable client). The profile name is logical; the shared adapter is allocated by the broker. The legacy service still uses `--wg`.
+- Both projections specify direct bootstrap DNS. The WireGuard endpoint keeps the [sing-box payload format](../server/v1_projection.py#L44), but Windows does not start a second `sing-box.exe`. Rust [validates the envelope](../client/src/v1/projection.rs#L286) and [translates the interface, peers and resolver](../client/src/v1/wg.rs#L61) for the native `wireguard-go` engine in `marko-capture.exe --shared` (portable client). The profile name is logical; the shared adapter is allocated by the broker. The legacy service still uses `--wg`.
 
 ## Android (SFA) & Legacy Config Endpoints
 

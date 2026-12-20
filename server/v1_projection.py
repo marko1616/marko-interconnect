@@ -3,7 +3,10 @@
 import copy
 import json
 
+from .compiler import selector_members
+from .contracts import Invalid
 from .countries import country_tag
+from .selector_graph import SelectorGraph
 from .validation import require
 
 MATCH_FIELDS = {
@@ -150,6 +153,72 @@ def project_forward(plan, catalog, artifact, assets):
             "fake_ip": {"ipv4_pool": "198.18.0.0/15", "ipv6_pool": "fd00:198:18::/48"},
         },
     }
+    preview = preselection(doc["targets"], list(records.values()), groups, nodes)
+    if preview["groups"]:
+        policy["preselection"] = preview
     dial = {"format_version": 1, **dial_base(dns["bootstrap"])}
     dial["outbounds"].extend(outbounds[k] for k in sorted(outbounds))
     return policy, dial
+
+
+def preselection(targets, records, active_groups, active_nodes):
+    """Extend only the Windows menu, never native outbounds or dial credentials."""
+    if not targets.get("selectors"):
+        return {"groups": {}, "nodes": {}}
+    selection = SelectorGraph(targets["selectors"], records)
+    fmt = {"country_selectors": {"format": targets["countries"]["label_format"]}}
+    groups, nodes = {}, {}
+    heights = {}
+
+    def node(record):
+        return {"node": record["id"]}
+
+    def height(member):
+        return heights[member["group"]] if "group" in member else 0
+
+    def register(name, members, default):
+        depth = 1 + max(map(height, members))
+        require(depth <= 32, "preview_depth")
+        heights[name] = depth
+        if name not in active_groups:
+            groups[name] = {"members": members, "default": default}
+        return {"group": name}
+
+    def country(code, members):
+        name = country_tag(code, fmt)
+        if name in heights:
+            return {"group": name}
+        require(members, "country_unavailable")
+        tags = list(map(node, members))
+        return register(name, tags, tags[0])
+
+    def target(source):
+        if source["kind"] == "country":
+            return country(source["code"], selection.source(source))
+        name = source["name"]
+        if name in heights:
+            return {"group": name}
+        members, default = selector_members(selection, name, node, target, country)
+        return register(name, members, default)
+
+    for name in targets["selectors"]:
+        if name in active_groups:
+            continue
+        try:
+            target({"kind": "selector", "name": name})
+        except Invalid as exc:
+            # Required selectors already compiled strictly. An unavailable
+            # optional group must not invalidate this device's live policy.
+            if str(exc) not in {
+                "selector_empty", "selector_empty_reference", "country_unavailable",
+                "singapore_unavailable", "proxy_unavailable", "selector_default_unavailable",
+                "selector_member_limit", "preview_depth",
+            }:
+                raise
+
+    ids = {m["node"] for g in groups.values() for m in g["members"] if "node" in m}
+    for record in records:
+        ident = record["id"]
+        if ident in ids and ident not in active_nodes:
+            nodes[ident] = {"display_name": record["display_name"]}
+    return {"groups": groups, "nodes": nodes}

@@ -36,6 +36,44 @@ def matches_filter(node, filt):
     )
 
 
+def selector_members(selection, name, add_node, target, group):
+    """Use identical ordering and defaults for dial and metadata-only groups."""
+    sel = selection.selectors[name]
+    if isinstance(sel["members"], list):
+        entries = selection.entries(name)
+        tags = [
+            add_node(value) if kind == "node" else target(value)
+            for kind, value in entries
+        ]
+        # A selector with refs cannot compare runtime selections by latency.
+        chosen = selection.default_entry(name)
+        default = (
+            add_node(chosen[1]) if chosen[0] == "node" else target(chosen[1])
+        )
+    else:
+        members = selection.leaves(name)
+        require(
+            members,
+            "singapore_unavailable" if name == "sg" else "proxy_unavailable",
+        )
+        tags = [add_node(n) for n in members]
+        default = None
+        for preference in sel["initial_preference"]:
+            chosen = next(
+                (n for n in members if matches_filter(n, preference)), None
+            )
+            if chosen:
+                default = add_node(chosen)
+                break
+        require(default is not None, "selector_default_unavailable")
+        if sel.get("include_country_groups"):
+            for code in sorted({n["country"] for n in members}):
+                country_members = [n for n in selection.nodes if n["country"] == code]
+                if all(n in members for n in country_members):
+                    tags.append(group(code, country_members))
+    return tags, default
+
+
 def wireguard_endpoints(networks):
     endpoints = []
     for name, network in networks.items():
@@ -137,39 +175,7 @@ def compile_artifact(plan, catalog):
         if kind == "selector":
             if name in used:
                 return name
-            sel = targets["selectors"][name]
-            if isinstance(sel["members"], list):
-                entries = selection.entries(name)
-                tags = [
-                    add_node(value) if kind == "node" else target(value)
-                    for kind, value in entries
-                ]
-                # A selector with refs cannot compare runtime selections by latency.
-                chosen = selection.default_entry(name)
-                default = (
-                    add_node(chosen[1]) if chosen[0] == "node" else target(chosen[1])
-                )
-            else:
-                members = selection.leaves(name)
-                require(
-                    members,
-                    "singapore_unavailable" if name == "sg" else "proxy_unavailable",
-                )
-                tags = [add_node(n) for n in members]
-                default = None
-                for preference in sel["initial_preference"]:
-                    chosen = next(
-                        (n for n in members if matches_filter(n, preference)), None
-                    )
-                    if chosen:
-                        default = chosen["display_name"]
-                        break
-                require(default is not None, "selector_default_unavailable")
-                if sel.get("include_country_groups"):
-                    for code in sorted({n["country"] for n in members}):
-                        country_members = [n for n in nodes if n["country"] == code]
-                        if all(n in members for n in country_members):
-                            tags.append(group(code, country_members))
+            tags, default = selector_members(selection, name, add_node, target, group)
             outbounds.append(
                 {"type": "selector", "tag": name, "outbounds": tags, "default": default}
             )

@@ -162,7 +162,7 @@ $$
 - [v2 schema](../../server/schema/config-v2.json#L2170) 將 `routing.policies[k].rules` 定為有序、唯一引用的陣列，另列 final。[驗證](../../server/configuration.py#L242) 拒絕 mandatory 落在 normal 後，並不替使用者重排。
 - [裝置綁定](../../server/configuration.py#L385) 分別處理 canonical 與各 variant，沿策略列表取規則，展開匹配項，補上缺省的 normal 和 follow-route。`label` 可以覆蓋輸出 `id`，不可把輸出顯示名等同來源鍵。
 - [舊版遷移](../../server/migration.py#L233) 先產生來源列表：強制鏈應用、其餘應用、目的地、適用的 network、direct、domestic、sg、foreign，再另給 Final。實際項目依啟用狀態與模式而定。**這是產生特定配置的方法，不是所有裝置都要採用的謂詞類別優先序。**
-- [Windows 投影](../../server/v1_projection.py#L116) 與[原生生成](../../server/compiler.py#L235) 可把同一來源展開為不同數目的指令。跨端如何比較見路由 RT-T4、RT-T7。
+- [Windows 投影](../../server/v1_projection.py#L119) 與[原生生成](../../server/compiler.py#L241) 可把同一來源展開為不同數目的指令。跨端如何比較見路由 RT-T4、RT-T7。
 
 **強制審查示例。** 改寫綁定器，先把字典按文字排序以便儲存，再按引用陣列取回，可以符合 CFG-A1；若直接按排序後的字典交付，則違反 CFG-D2、CFG-A1。兩者都涉及契約，都要代碼審查。至少測試引用序與宣告序相反、空列表、缺失引用、非法 mandatory 次序，並保留原始輸入供比對。
 

@@ -19,7 +19,7 @@ A v2 configuration splits cleanly into six pieces:
 2. **Targets (`targets`)**:
    - **Country groups**: Built-in ISO 3166-1 country recognition (offline Debian `iso-codes` table; supports Alpha2, Alpha3, numeric codes, English/Chinese names, flags).
    - **Custom selectors**: Named selector groups filtered by source/country/pattern, optionally referencing other selectors (validated acyclic).
-   - **Proxy chains**: The [native sing-box compiler](../server/compiler.py#L178) links ordered hops with `detour`. The [Windows v1 Forward projection](../server/v1_projection.py#L113) rejects a `chain` route target with `v1_unsupported_target`.
+   - **Proxy chains**: The [native sing-box compiler](../server/compiler.py#L184) links ordered hops with `detour`. The [Windows v1 Forward projection](../server/v1_projection.py#L116) rejects a `chain` route target with `v1_unsupported_target`.
 3. **Routing (`routing`)**: Reusable match atoms (domains, suffixes, IPs/CIDRs, remote rule-sets, app/process matchers), named rules (`match.any -> route`), and ordered policies evaluated first-match with an explicit `final` target.
 4. **Networks & Device Attachments (`networks` / `devices`)**: Shared WireGuard server peer definitions and per-device addresses/private keys. System WireGuard interfaces are validated independently from forward subscriptions.
 5. **DNS (`dns`)**:
@@ -74,6 +74,7 @@ If Compose cannot read a damaged project configuration, use `docker ps --filter 
 ## Safety & Failure Behavior
 
 - Every generated profile is validated against the real `sing-box check` binary before publication.
+- Windows v1 publishes usable named selectors for preselection even when no rule uses them. Group names, membership and node display names are shared metadata, not credentials; see [profile scope](v1-profiles.md#preselection-windows-forward). Unavailable optional groups are omitted; required groups remain strict.
 - Mixed subscriptions: explicit excluded/unsupported protocol skips from the pinned converter (e.g. Clash SSR alongside VMess) are counted in the server log. Other conversion warnings, tool failures and empty results still fail that source. Converted nodes still pass the usual validation and health checks; converted does not mean healthy.
 - If a refresh fails or a required country/selector group has zero healthy nodes, the server **refuses the broken candidate** and keeps serving the last known-good publication (marking sources `stale` in `/healthz`).
 - Rotating a device API key revokes the old key immediately on the next control sync.

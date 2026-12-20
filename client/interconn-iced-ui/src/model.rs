@@ -115,11 +115,29 @@ pub struct SelectorNodes {
 
 #[derive(Debug, Clone)]
 pub struct SelectorGroup {
+    pub referenced: bool,
     pub selected: Value,
     pub members: Vec<Value>,
 }
 
+impl SelectorGroup {
+    pub fn label(&self, name: &str) -> String {
+        if self.referenced {
+            name.to_owned()
+        } else {
+            format!("{name} · Unreferenced")
+        }
+    }
+}
+
 impl SelectorNodes {
+    pub fn ordered(&self) -> impl Iterator<Item = (&String, &SelectorGroup)> {
+        self.groups
+            .iter()
+            .filter(|(_, g)| g.referenced)
+            .chain(self.groups.iter().filter(|(_, g)| !g.referenced))
+    }
+
     pub fn parse(v: &Value) -> Self {
         let mut names = BTreeMap::new();
         if let Some(obj) = v["names"].as_object() {
@@ -134,7 +152,15 @@ impl SelectorNodes {
             for (k, g) in obj {
                 let selected = g["selected"].clone();
                 let members = g["members"].as_array().cloned().unwrap_or_default();
-                groups.insert(k.clone(), SelectorGroup { selected, members });
+                let referenced = g["referenced"].as_bool().unwrap_or(true);
+                groups.insert(
+                    k.clone(),
+                    SelectorGroup {
+                        selected,
+                        members,
+                        referenced,
+                    },
+                );
             }
         }
         Self { groups, names }
@@ -892,4 +918,15 @@ fn traffic_snapshot_parses_process_or_null() {
     assert_eq!(snap.connections[1].process, None);
     assert_eq!(snap.connections[2].process, None);
     assert_eq!(snap.connections[2].inbound, "tun/udp");
+}
+
+#[test]
+fn unreferenced_groups_keep_their_id_and_follow_existing_groups() {
+    let nodes = SelectorNodes::parse(&serde_json::json!({"groups":{
+        "a":{"referenced":false, "selected":{"node":"n"}, "members":[{"node":"n"}]},
+        "z":{"selected":{"node":"n"}, "members":[{"node":"n"}]}
+    }}));
+    let labels: Vec<_> = nodes.ordered().map(|(id, g)| g.label(id)).collect();
+    assert_eq!(labels, ["z", "a · Unreferenced"]);
+    assert_eq!(nodes.groups["a"].members.len(), 1);
 }

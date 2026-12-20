@@ -19,7 +19,7 @@ from server.probes import check_profile
 from server.publisher import Publisher
 from server.rule_assets import RuleAssets, decode_rules
 from server.storage import atomic_write, encode
-from server.tests.fixtures.selectors import fixture
+from server.tests.fixtures.selectors import expanded, fixture, selector
 
 
 class FixtureAssets:
@@ -46,6 +46,12 @@ class V1Tests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.path = p = Path(tmp)
         settings, secrets, nodes = fixture()
+        settings["targets"]["selectors"].update({
+            "spare": selector(expanded("pool", "游戏|日本")),
+            "nested": selector({"ref": {"kind": "selector", "name": "spare"}}),
+            "flat": selector(expanded("selector", name="spare")),
+            "empty": selector(expanded("pool", "not-in-catalog")),
+        })
         for network in settings["networks"].values():
             network["peer"].update(endpoint="wg.example.invalid", strategy="ipv6_only")
         settings["dns"]["hosts"]["overlay.example.invalid"] = ["10.77.0.1"]
@@ -129,6 +135,14 @@ class V1Tests(unittest.TestCase):
         self.assertEqual(
             set(policy["nodes"]) | {"direct"}, {o["tag"] for o in dial["outbounds"]}
         )
+        preview = policy["preselection"]
+        self.assertEqual(set(preview["groups"]), {"spare", "nested", "flat"})
+        self.assertEqual(preview["groups"]["nested"]["members"], [{"group": "spare"}])
+        self.assertEqual(preview["groups"]["flat"], preview["groups"]["spare"])
+        self.assertEqual(len(preview["groups"]["spare"]["members"]), 2)
+        self.assertTrue(preview["nodes"])
+        self.assertTrue(all(set(n) == {"display_name"} for n in preview["nodes"].values()))
+        self.assertTrue(set(preview["nodes"]).isdisjoint(policy["nodes"]))
         self.assertTrue(any(r["dns"] == "follow-route" for r in policy["rules"]))
         self.assertTrue(
             any("ip_cidr" in a for r in policy["rules"] for a in r["match"]["any"])
