@@ -63,17 +63,18 @@
 
 - [ ] **P1｜節點與整組測速。** Proxies 頁可手動測單節點或整組，顯示測試目標、耗時、失敗原因和結果時間；可取消，避免無界並行。驗收同組部分失敗、重複節點、測試中切換配置、不暗改手選。測速本身有外發，先說清測什麼、經哪個出口；[啟動路徑檢查](../client/src/v1/path_probe.rs) 不是使用者測速。
 - [x] **P2｜G4，新建 v2 設定。** [引導入口](../management/onboarding.py)以舊範本提供相容預設，在記憶體完成轉換，首次落盤即為 v2，另存私密欄位。`init`、`render`、既有設定保留及配對見[測試](../management/tests/test_delivery.py)。舊版遷移入口保留。
+- [ ] **P3｜Windows WFP 攔截繞過路由的流量。** 在受管範圍內攔截未進入 Forward 路由決策的外發，區分已授權出口與真正繞行，避免核心、WG 和控制面回環。驗收 IPv4／IPv6、TCP／UDP、DNS、綁定其他介面及路由切換；覆蓋啟停、崩潰與恢復，確認合法連線不被誤攔、攔截原因可查、退出後不遺留規則。
 - [ ] **工程交付驗收。** 按[工程手冊](engineering.md)完成遠端 CI、Docker、真機連通、更新與回退；不得以本機交叉編譯代替。
 
 以下只要求**作出決定並記錄取捨**，不代表同意開發。對照 [ICR1 原答](routing-review-icr1.md)、[工程評議](routing-contract-review.md) 和 [UB-001](undefined-behavior.md)。
 
 - [ ] **Q1｜Mixed 的能力。** 分別決定是否支援明文 HTTP 正向代理、IPv6 監聽、本機進程辨認。現有 SOCKS5／HTTP CONNECT、IPv4 監聽與 TUN 進程證據不能相互替代；IPv6 目的地支援也不等於 IPv6 監聽。
-- [ ] **Q2｜配置是否開放進程 AND 域名？** 以「只有 P 登入走 SG，P 更新與瀏覽器登入走 HK」驗收表達力。現有 `match.any` 為 OR，不能當成 AND。若暫不支援，明列替代方案及無法滿足之處，不借 mandatory 改寫第一命中。
+- [x] **Q2｜不新增「進程 AND 域名」配置。** 不再列為待開發需求。保留 `match.any` 的原子間析取，不以 AND 重解既有配置或改寫第一命中。[RR-D2／D3](modules/Rules.md) 定義原子內合取，不要求產品開放此語法。
 - [ ] **Q3｜使用者能看到哪種失敗？** 分開裁決 SOCKS5／CONNECT 在等待首包時的成功回覆、策略拒絕和撥號失敗；第一個 A 不可達但還有 A／AAAA 時，是否可重試、如何維持原授權。另決定是否提供遠端解析選項，不把它寫成 EX-A 的既有義務。
 
 ## 明確不排入本輪
 
-- [TODO-001](todo.md) 仍封存：WireGuard 服務開機自啟不是 G2 的缺件。Portable 預設不變，不恢復強制常駐服務或 OS 級 WFP Kill Switch。
+- [TODO-001](todo.md) 仍封存：WireGuard 服務開機自啟不是 G2 的缺件。Portable 預設不變，不恢復強制常駐服務。受管流量的 WFP 攔截另見 P3。
 - 暫緩 Windows Forward（v1）的多跳代理鏈支援。[服務端原生 sing-box 產物](server-v2.md)已支援有序多跳。
 - 其他暫緩項目：每應用獨立 DNS／Fake-IP、跨重啟保存手選或假地址、ICMP ping、遊戲 UDP NAT 調優、自研 Android 客戶端。
 - 更上層的全網互連與備路、健康監測通知、限時資源授權另行規劃，不併入本輪 Windows 驗收。
