@@ -1,4 +1,4 @@
-# F0｜讓 Lean 檢查 Rust 的答案
+# F0–F2｜讓 Lean 檢查 Rust 的答案
 
 切換配置時，兩個讀者都拿到舊值、都拿到新值，或各拿到一份，都可能合法。
 但如果只有一次從 A 到 B 的切換，第一個讀者已經拿到 B 並返回，第二個讀者才開始讀，卻拿到 A，就找不到共同的先後順序了。
@@ -8,16 +8,19 @@
 
 ## 執行
 
-[完整工程入口](../../docs/engineering.md)的 `bash start.sh verify` 會跑下列固定種子測試、重放與深度探針。深度探針單跑仍以非零狀態如實回報兩個已知反例；整合入口只容許已登記的差異。
+[完整工程入口](../../docs/engineering.md)的 `bash start.sh verify` 會跑下列固定種子測試、重放、深度探針及 F2 觀測檢查。8 組深度探針均須通過。
 
 在倉庫根目錄，使用專案 Python 環境（含 jsonschema）、Rust 1.85.1、系統 C 編譯器與 Lean 4.19.0（PATH 或 LEAN）。首次 Cargo 建置要能取得鎖定依賴。測試資料為合成值，不需核心、帳戶、Windows 服務或實際網路。保留既有測試入口：
 
 ```sh
 cargo test --locked --manifest-path client/Cargo.toml --lib
 python3 tests/formal/run.py --seed 1616 --count 128
+python3 tests/formal/observation/run.py
 ```
 
-單獨執行 Rust 的 ignored 測試只會產生觀測，**以 Python 命令退出碼為準**。它每次重編 IRM-1 五模組（含選擇子）和檢查器，重用 [CheckIRM](../../scripts/CheckIRM.lean) 審計公理依賴。正常案例全被接受，且錯誤對照都在指定檢查被拒絕，才返回 0。缺資料、建置失敗與未找到見證也會讓命令失敗；這些不自動構成產品違規的證明。
+**F2 是獨立的[即時驗收](observation/run.py)。** 從目前檢出的源碼建立臨時測試副本，使用獨立 Cargo target，不切換 Git 版本。[輸入](observation/cases.py)在 Rust 運行前建立；[探針](observation/Probe.rs)只記合成流，不從選中的出口推測規則看見的值。[檢查器](observation/Verify.lean)依[觀測契約](../../docs/modules/Observation.md)檢查每輪原件、合法變體、負對照、16 對雙流與刻意錯讀。僅在臨時副本變異，既有回歸必須在原版通過、在錯讀版因預期斷言失敗。看到 `PASS F2 (live)` 才算通過。下列保存、重放與深度選項屬於 F0/F1。
+
+單獨執行 Rust 的 ignored 測試只會產生觀測，**以 Python 命令退出碼為準**。它每次重編 IRM-1 六模組和檢查器，重用 [CheckIRM](../../scripts/CheckIRM.lean) 審計公理依賴。正常案例全被接受，且錯誤對照都在指定檢查被拒絕，才返回 0。缺資料、建置失敗與未找到見證也會讓命令失敗；這些不自動構成產品違規的證明。
 
 ```sh
 # 保留實際事件。目錄須尚未存在；不指定 --save 時只用臨時目錄。

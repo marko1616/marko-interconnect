@@ -4,13 +4,14 @@
 
 **配置者**請先看[如何阻止未授權的 DNS 查詢](Configuration.md)和[Windows 的兩個例子](../../client/docs/irm1.md)。**開發者**請先確定改動涉及哪個模組，再按下方的審查要求核對。
 
-IRM-1 規定配置交付與讀取、路由匹配、排序、執行與選擇子求值。這五個模組的形式化部分是審查基準，不是現有各端的合規聲明。Windows 換核心後，舊連線下一次讀配置時也必須讀到新值，見[實現對照與回歸測試](../../client/docs/irm1.md)。Forward 與 DNS 在本倉庫記錄目前實現，尚未各自形式化。
+IRM-1 規定配置交付與讀取、觀測、路由匹配、排序、執行與選擇子求值。這六個模組的形式化部分是審查基準，不是現有各端的合規聲明。Windows 換核心後，舊連線下一次讀配置時也必須讀到新值，見[實現對照與回歸測試](../../client/docs/irm1.md)。Forward 與 DNS 在本倉庫記錄目前實現，尚未各自形式化。
 
 ## 從問題找到模組
 
 | 問題 | 自然語言（形式化部分如有，另列實現部分） | Lean 定義與證明 |
 |---|---|---|
 | 交付是否忠實？更新期間能讀到哪份配置？ | [配置文件](Configuration.md) | [Configuration.lean](Configuration.lean) |
+| 哪些資料屬於本流、已交付且可用於本輪？ | [觀測](Observation.md) | [Observation.lean](Observation.lean) |
 | 哪些規則按觀測應命中？成功決策是否忠實？ | [路由規則](Rules.md) | [Rules.lean](Rules.lean) |
 | 給定一輪命中，誰勝出？ | [路由排序](Routing.md) | [Routing.lean](Routing.lean)，原 V、T、P、H、C |
 | 外發前誰已勝出？分支、目標和路徑是否獲授權？ | [規則執行](Execution.md) | [Execution.lean](Execution.lean) |
@@ -47,6 +48,7 @@ IRM-1 規定配置交付與讀取、路由匹配、排序、執行與選擇子�
 **同編號 Lean 的解釋文字與 Markdown 形式化部分共同限定工程含義。** 每個新對象須交代現實對應、身份/相等性、作用域、排除項與審查證據；可由機器表達的約束寫成類型、定義或命題，不能只留註解。例子、證明見證及反模型不是規範。Lean 不會檢查自然語言，改動這些解釋即使不改定理型別，也須與公理變更等級相同的審查。
 
 - 配置：保留原始輸入與實際成功交付的對照；不能把產物重命名為來源。CFG-A2 另外要求對照同一運行域的全部相關歷史，不得虛構生效事件、隱去失敗後仍交出的配置或按讀者拆域。
+- 觀測：獨立記下入口、流身分、來源及交付關係，再核對停止或四欄及業務地址。不要把日誌順序當因果，或從同名推斷解析資格。見[合成流驗收](../../tests/formal/README.md)。
 - 路由：給出具體配置、來源位置和獨立的命中證據。先核對這些對象能代表實際程式，再引用定理；不可用「存在一個合規抽象模型」取代這一步。
 - Windows 的對照、驗證範圍和測試命令在 [client/docs/irm1.md](../../client/docs/irm1.md)。其他端應分別提供證據，不能沿用 Windows 結論。
 
@@ -63,7 +65,7 @@ IRM-1 規定配置交付與讀取、路由匹配、排序、執行與選擇子�
 
 例：把規則存進雜湊表是實現選擇；若它服務於勝者計算，改動就要審查。可接受按來源位置取最小值；不可接受「雜湊遍歷先遇到誰就選誰」。把選擇子顯示從全名縮為簡稱而不影響任何鍵、順序或選擇，則不因本規則強制送審。
 
-## 檢查五個 Lean 模組
+## 檢查六個 Lean 模組
 
 在倉庫根目錄使用已安裝 `requirements-menu.txt` 的 Python 環境與 Lean 4.19.0：
 
@@ -72,7 +74,7 @@ python3 cli.py check-lean
 python3 cli.py check-lean --audit
 ```
 
-第一條按依賴順序重編五個模組，警告視為錯誤，任何一步失敗即停止並回傳非零狀態。每次使用獨立臨時目錄，不沿用使用者的 `LEAN_PATH`，也不在源碼旁留下 `.olean`。可用 `--lean /path/to/lean` 或環境變數 `LEAN` 指定編譯器，預設從 PATH 找 `lean`。
+第一條按依賴順序重編六個模組，警告視為錯誤，任何一步失敗即停止並回傳非零狀態。每次使用獨立臨時目錄，不沿用使用者的 `LEAN_PATH`，也不在源碼旁留下 `.olean`。可用 `--lean /path/to/lean` 或環境變數 `LEAN` 指定編譯器，預設從 PATH 找 `lean`。
 
 第二條和互動選單還會跑[依賴審計](../../scripts/CheckIRM.lean)。它拒絕模組直接公開宣告的公理，並檢查公開定理的遞迴依賴是否只使用目前基線的 `propext`、`Quot.sound` 或不使用公理。審計統計包含 Lean 自動生成的公開定理，不能直接當作手寫定理數。這是額外的回歸檢查，不是新的產品公理。
 
@@ -80,7 +82,7 @@ python3 cli.py check-lean --audit
 
 ```sh
 out=$(mktemp -d) || exit 1
-for m in Configuration Routing Rules Execution Selectors; do
+for m in Configuration Routing Rules Execution Selectors Observation; do
   LEAN_PATH="$out" lean -DwarningAsError=true -o "$out/$m.olean" "$m.lean" || exit 1
 done
 ```

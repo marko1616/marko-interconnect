@@ -23,7 +23,7 @@ class LeanCheckTests(unittest.TestCase):
         version, *builds, audit = self.run.call_args_list
         self.assertEqual(version.args[0][-1], "--version")
         self.assertEqual([c.args[0][-1] for c in builds],
-                         ["Configuration.lean", "Routing.lean", "Rules.lean", "Execution.lean", "Selectors.lean"])
+                         ["Configuration.lean", "Routing.lean", "Rules.lean", "Execution.lean", "Selectors.lean", "Observation.lean"])
         self.assertEqual(Path(audit.args[0][-1]), ROOT / "scripts/CheckIRM.lean")
         tmp = Path(audit.kwargs["env"]["LEAN_PATH"])
         self.assertNotEqual(str(tmp), "stale")
@@ -34,6 +34,13 @@ class LeanCheckTests(unittest.TestCase):
             self.assertTrue(call.kwargs["check"])
             self.assertEqual(call.args[0][1:4],
                              ["-DwarningAsError=true", "-o", str(tmp / f"{name}.olean")])
+
+    def test_audit_imports_every_contract_directly(self):
+        # CheckIRM inspects direct imports only, not their transitive dependencies.
+        lines = (ROOT / "scripts/CheckIRM.lean").read_text(encoding="utf8").splitlines()
+        self.assertEqual({line.removeprefix("import ") for line in lines
+                          if line.startswith("import ")}, {"Lean", *MODULES})
+        self.assertEqual({p.stem for p in (ROOT / "docs/modules").glob("*.lean")}, set(MODULES))
 
     def test_failure_stops_before_dependants_and_cleans_up(self):
         self.run.side_effect = [self.run.return_value, subprocess.CalledProcessError(1, "lean")]

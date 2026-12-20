@@ -13,41 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FORMAL = "tests/formal"
 sys.path.insert(0, str(ROOT))
+from tests.formal.compiler import compile_lean  # noqa: E402
 from tests.formal.cases import adapt, chains, generate  # noqa: E402
 
 
 def call(*args, **kw):
     return subprocess.run(args, cwd=ROOT, check=True, text=True, **kw)
-
-
-def compile_lean(tmp):
-    env = dict(os.environ, LEAN_PATH=str(tmp))
-    lean = os.environ.get("LEAN", "lean")
-    imports = []
-    for folder, names in [
-        ("docs/modules", "Configuration Routing Rules Execution Selectors"),
-        (FORMAL, "Contracts Inputs Verify"),
-    ]:
-        for name in names.split():
-            call(
-                lean,
-                "-DwarningAsError=true",
-                "-R",
-                folder,
-                "-o",
-                tmp / f"{name}.olean",
-                f"{folder}/{name}.lean",
-                env=env,
-            )
-            if folder == FORMAL:
-                imports.append(f"import {name}\n")
-    audit = tmp / "Audit.lean"
-    audit.write_text(
-        "".join(imports) + (ROOT / "scripts/CheckIRM.lean").read_text(encoding="utf8"),
-        encoding="utf8",
-    )
-    call(lean, "-DwarningAsError=true", audit, env=env)
-    return env
 
 
 def check(path, env):

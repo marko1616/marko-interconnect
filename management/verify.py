@@ -279,6 +279,7 @@ def suites(root, tmp):
         tmp / "proofs/samples.jsonl",
         expect="revalidated: 128",
     )
+    run(PY, "tests/formal/observation/run.py", expect=r"PASS F2 \(live\)")
     probes = tmp / "depth"
     run(
         *formal,

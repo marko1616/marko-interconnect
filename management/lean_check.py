@@ -7,7 +7,7 @@ import tempfile
 
 from server.contracts import Invalid
 
-MODULES = ("Configuration", "Routing", "Rules", "Execution", "Selectors")
+MODULES = ("Configuration", "Routing", "Rules", "Execution", "Selectors", "Observation")
 
 
 def check_lean(root, lean="lean", audit=False, run=subprocess.run):

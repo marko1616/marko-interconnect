@@ -127,9 +127,10 @@ cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ig
 |---|---|
 | CFG-A1 | 以配置警告中的 guard 做三種排列，核對服務端綁定、Windows 生成順序和 12 組決策；未逐份驗證全部規則資產、離線來源。 |
 | CFG-A2 | 原地更新、換核心後的重新讀取及本機跨核心流量測試通過。這些案例不涵蓋所有並發歷史，也不是對整個客戶端的形式化證明。 |
+| OBS-A/C/D | [觀測規格](../../docs/modules/Observation.md)對照 [還原與規劃](../src/v1/flow.rs#L170) 及 [decide 入口](../src/v1/policy.rs#L450)。[測試探針](../../tests/formal/observation/Probe.rs)只在臨時副本記錄每輪四欄及最終業務地址。兩條流同 IP、異名，交換結果必須被拒絕；同值異源仍需干預才可辨識。交付邊來自合成案例，不是 Windows 驅動實測。 |
 | RR-A、RT-A | 普通決策的掃描順序和上述匹配子集相符。測試直接提供 Rust 可接受的欄位組合，不代表服務端開放所有組合。 |
 | EX-A | 已核對普通分支到發起點的控制流程。Lean 的動作類型 `Target` 沒有獨立的指定節點或私網動作。節點選擇、地址來源、核心實際出口與完整事件順序仍缺端到端驗證。 |
 
 ## 現行驗收入口
 
-在倉庫根目錄執行 `bash start.sh verify`，一次執行 IRM-1、F1 固定種子檢查與重放、一般和具備本機夾具的 Rust 測試。詳見[工程驗收](../../docs/engineering.md)。以上實作行號按所標基線保留。
+在倉庫根目錄執行 `bash start.sh verify`，一次執行 IRM-1、F1 固定種子檢查與重放、F2 即時取樣、一般和具備本機夾具的 Rust 測試。詳見[工程驗收](../../docs/engineering.md)。以上實作行號按所標基線保留。

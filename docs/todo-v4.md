@@ -2,7 +2,7 @@
 
 2026-12-17 · 核對基線 [73a52d0](https://github.com/marko1616/marko-interconnect/commit/73a52d0a8e0ce04d956f38f23a01be6ce15c4f25)（含 W2 驗收紀錄及 F1 回歸測試）。V4 是工作清單的版本，不是配置格式或 API 的版本。
 
-**先做三件事：** 完成 Windows 桌面、WireGuard 與跨端驗收（W1、W3、W4）；補上節點與整組測速（P1）；推進下一批形式化模組（F2–F4）。三者可以並行。以下順序是建議，不是新契約。
+**先做三件事：** 完成 Windows 桌面、WireGuard 與跨端驗收（W1、W3、W4）；補上節點與整組測速（P1）；推進下一批形式化模組（F3–F4）。三者可以並行。以下順序是建議，不是新契約。
 
 ## 從上一輪接手
 
@@ -32,15 +32,16 @@
 
 ## 形式化：從單輪結論走到實際請求
 
-[IRM-1](modules/README.md) 已有 Configuration、Routing、Rules、Execution、Selectors 五份 Lean 規格。CFG-A1/A2、RT-01–10 與選擇子單選語義的既定範圍不重開。**目前能證明的是：給定正確的輸入與授權解釋，單輪應如何決策、由組求出葉節點並授權外發。還不能從一份原始配置和一條連線，自動得出這些輸入，更不能直接證明整個客戶端合規。**
+[IRM-1](modules/README.md) 已有 Configuration、Routing、Rules、Execution、Selectors、Observation 六份 Lean 規格。CFG-A1/A2、RT-01–10 與選擇子單選語義的既定範圍不重開。**目前能證明的是：給定正確的輸入與授權解釋，單輪應如何決策、由組求出葉節點並授權外發。還不能從一份原始配置和一條連線，自動得出這些輸入，更不能直接證明整個客戶端合規。**
 
 ### 定義與證明
 
 - [x] **F1｜選擇子：配置究竟授權哪些出口？** 2026-12-16 完成靜態單選與重放的 [Lean 形式化](modules/Selectors.lean)，並接入 [Rust 契約回歸](../tests/formal/README.md)（`7e0442b`，`73a52d0` 移至測試目錄，2026-12-17 正式納入 IRM-1）。
   - **出口來源。** 從同一份組圖、預設及顯式手選推導 [`Policy.leaves`](modules/Execution.lean)，不用撥號結果回填。良構圖上的求值終止、結果唯一且沿成員邊可達；`height_iff` 給出所有合法選擇都能在預算內求值的充要條件。[建圖時](../tests/formal/Inputs.lean)排除循環與空組。重放時刪除失效手選，組仍存在就用新預設。指定節點和私網動作不走組求值，見 [選擇子規格](modules/Selectors.md)。
   - **[D1、D2](modules/Selectors.md)。** JP 由 J1 切到 J2，引用 JP 的 Video 跟到 J2，展開 JP 並手選 J1 的 Music 留在 J1。把引用誤編成展開時，Video 也留在 J1。若 Music 的預設由 J1 改為 J2，手選 J1 的機器仍用 J1，未手選的機器改用 J2。見 `d1`、`d2`、`d2_loss`；D1 另已核對[服務端投影](../server/v1_projection.py)與 [Windows 求值](../client/src/v1/policy.rs#L422)。
-- [x] **採納與載入檢查（F1 後續）。** 2026-12-17 裁決並落地：32 層讀取預算僅作 Windows 客戶端實作護欄，不列為跨端 IRM-1 公理；[Windows 載入檢查](../client/src/v1/policy.rs#L306)改為記憶子組最大高度並檢查環，消除組名排序造成的差異，8 組 `--depth` 探針已全數轉綠並由 `verify` 強制檢查。F1 已移至 [docs/modules/Selectors.lean](modules/Selectors.lean) 正式納入 IRM-1（保留 `Codec` 橋接以維持 `Execution.Intent` 相容），`check-lean --audit` 已更新為五模組清單。
-- [ ] **F2｜觀測：這個名字屬於哪條流？** 為 [Observation](modules/Rules.lean) 補來源、可用時點與缺失語義。區分代理明示、Fake-IP 還原、本次嗅探、TUN 進程及路徑；真 IP 的名稱提示不改撥號地址。測共用 CDN 回答順序互換、進程未知、ECH 無可用名稱、舊假地址失表與重新分配。不能把解析後才知道的 IP 填回第一輪。
+- [x] **採納與載入檢查（F1 後續）。** 2026-12-17 裁決並落地：32 層讀取預算僅作 Windows 客戶端實作護欄，不列為跨端 IRM-1 公理；[Windows 載入檢查](../client/src/v1/policy.rs#L306)改為記憶子組最大高度並檢查環，消除組名排序造成的差異，8 組 `--depth` 探針已全數轉綠並由 `verify` 強制檢查。F1 已移至 [docs/modules/Selectors.lean](modules/Selectors.lean) 正式納入 IRM-1（保留 `Codec` 橋接以維持 `Execution.Intent` 相容），`check-lean --audit` 當時已納入選擇子。
+- [x] **F2｜觀測：這個名字屬於哪條流？** 2026-12-20 正式納入 IRM-1：[規格](modules/Observation.md)與 [Lean 證明](modules/Observation.lean)涵蓋來源及用途、因果交付、可知邊界。真 IP 的提示僅供匹配，不能改寫地址；解析結果不得回填首輪。
+  - [Rust 對照](../tests/formal/observation/run.py)納入 `verify`，含共用 CDN 回答次序、進程未知、ECH、Fake-IP 失表與重配、雙流 2+2、同值異源。從真實驅動取得因果關係與實際讀取來源仍屬 F7，不以輸出相同推斷來源。
 - [ ] **F3｜共同規則語言：什麼叫命中？** 固定 `Language` 與資產版本，逐類核對域名規範化、後綴、正則、CIDR、GeoSite／GeoIP、進程名與路徑、缺欄與反轉。用獨立期望值比對來源、投影和求值器；包含同出口但不同來源位置或 DNS 模式的案例。謂詞模型能表達合取，不表示配置已開放合取。
 - [ ] **F4｜配置與資產同源：兩份都能讀，能否一起用？** 把 CFG-A1 的綁定追到遷移、裝置／variant、規則資產、選擇子與 DNS 設定，再連到 CFG-A2 的一次取得。檢驗 [policy 與 dial 分次下載](../client/src/v1/transport.rs) 之間發生發布、節點標籤恰巧不變、離線恢復等情形。列明可接受配對的證據及拒絕／重取條件。這是待驗假設，不是已重現的第二個 Bug。
 - [ ] **F5｜DNS：通道、答案與使用資格。** 從配置、模式和葉路徑建立 `Policy.channels`，追到 [Hosts、Fake-IP、正負快取、DoH](modules/DNS.md) 與可用地址。分開應用查詢、分類、撥號；節點自身解析、CNAME 後繼及探測須標出適用範圍。重放 HK → JP → HK、舊請求晚回、跨組同節點、TTL 到期及重啟。先裁決哪些資料仍可使用，再談失效機制；物理共享不自動等於語義等價。
@@ -51,7 +52,7 @@
 - [ ] **F7｜重放真實事件。** 用合成流量記錄取得、切換、觀測、提交及每次外發嘗試的順序和來源，含失敗／取消。從請求與當時證據獨立建立 `Subject`，對照 [Execution.Contracts](modules/Execution.md)，不能從最後的封包猜是哪條分支。先重放 CFG-A2 的「舊工作、新讀取」、同通道輸家偷跑、先查後判、跨版拼接。每組都要有合規對照；缺紀錄時標為無法判定。不要為驗證而常態記錄使用者的域名或憑據。
 - [ ] **F8｜回歸與審查。** 把 F1–F7 的代表案例接到可重跑的 Lean、服務端投影和 Rust 測試；原生端與 Windows 分別標明證據。新增模組時同步更新 [編譯順序](../management/lean_check.py)、[審計入口](../scripts/CheckIRM.lean) 和文件，避免新檔未被檢查。保留可讀例子、反例、實現對照、未證前提和最小驗收命令。定理數量不是完成條件。
 
-**建議順序：** F2、F3、F4 可各自整理案例並並行推進。F5 接 F1 和 F4，F6 再串起各階段。F7、F8 持續隨新模組同步擴充。每次能從既有定義推出便不另加公理；只對受管外發強制短路，純計算可並行。不恢復「必要性」要求，不把弱冷算授權擴張為完整執行歷史相同。
+**建議順序：** F3、F4 可各自整理案例並並行推進。F5 接 F1 和 F4，F6 再串起各階段。F7、F8 持續隨新模組同步擴充。每次能從既有定義推出便不另加公理；只對受管外發強制短路，純計算可並行。不恢復「必要性」要求，不把弱冷算授權擴張為完整執行歷史相同。
 
 ### 另外兩個研究問題（不預設新增公理）
 
