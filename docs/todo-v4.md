@@ -64,7 +64,7 @@
 - [ ] **P1｜節點與整組測速。** Proxies 頁可手動測單節點或整組，顯示測試目標、耗時、失敗原因和結果時間；可取消，避免無界並行。驗收同組部分失敗、重複節點、測試中切換配置、不暗改手選。測速本身有外發，先說清測什麼、經哪個出口；[啟動路徑檢查](../client/src/v1/path_probe.rs) 不是使用者測速。
 - [x] **P2｜G4，新建 v2 設定。** [引導入口](../management/onboarding.py)以舊範本提供相容預設，在記憶體完成轉換，首次落盤即為 v2，另存私密欄位。`init`、`render`、既有設定保留及配對見[測試](../management/tests/test_delivery.py)。舊版遷移入口保留。
 - [ ] **P3｜Windows WFP 攔截繞過路由的流量。** 在受管範圍內攔截未進入 Forward 路由決策的外發，區分已授權出口與真正繞行，避免核心、WG 和控制面回環。驗收 IPv4／IPv6、TCP／UDP、DNS、綁定其他介面及路由切換；覆蓋啟停、崩潰與恢復，確認合法連線不被誤攔、攔截原因可查、退出後不遺留規則。
-- [ ] **工程交付驗收。** 按[工程手冊](engineering.md)完成遠端 CI、Docker、真機連通、更新與回退；不得以本機交叉編譯代替。
+- [x] **工程交付驗收。** 按[工程手冊](engineering.md)完成遠端 CI、Docker、真機連通、更新與回退；不得以本機交叉編譯代替。
 
 以下只要求**作出決定並記錄取捨**，不代表同意開發。對照 [ICR1 原答](routing-review-icr1.md)、[工程評議](routing-contract-review.md) 和 [UB-001](undefined-behavior.md)。
 
