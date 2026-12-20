@@ -74,5 +74,6 @@ If Compose cannot read a damaged project configuration, use `docker ps --filter 
 ## Safety & Failure Behavior
 
 - Every generated profile is validated against the real `sing-box check` binary before publication.
+- Mixed subscriptions: explicit excluded/unsupported protocol skips from the pinned converter (e.g. Clash SSR alongside VMess) are counted in the server log. Other conversion warnings, tool failures and empty results still fail that source. Converted nodes still pass the usual validation and health checks; converted does not mean healthy.
 - If a refresh fails or a required country/selector group has zero healthy nodes, the server **refuses the broken candidate** and keeps serving the last known-good publication (marking sources `stale` in `/healthz`).
 - Rotating a device API key revokes the old key immediately on the next control sync.

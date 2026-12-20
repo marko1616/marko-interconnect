@@ -19,6 +19,22 @@ from server.tests.reference import selection as s_selection
 
 
 class CatalogTests(unittest.TestCase):
+    def test_protocol_skip_never_bypasses_node_checks(self):
+        summary = b'generated 1 nodes with 1 warnings\nconfig path: nodes.json\n'
+        warning = b'warning: skip name: protocol ssr excluded\n'
+        for bad in [warning, summary + warning * 2, summary + b'warning: bad data',
+                    summary + warning + b'unexpected line']:
+            with self.assertRaisesRegex(s_contracts.Invalid, 'conversion_warning'):
+                s_transport.protocol_skips(bad)
+        for field in ['detour', 'domain_resolver']:
+            def checked(args, *a, **kw):
+                with open(args[-1], 'w') as output:
+                    json.dump([{'type': 'vmess', 'tag': 'n', 'server': 'localhost', field: 'x'}], output)
+                return subprocess.CompletedProcess(args, 0, stderr=summary + warning)
+            with patch.object(s_transport, 'checked', checked):
+                with self.assertRaisesRegex(s_contracts.Invalid, 'dependent_node'):
+                    s_transport.convert(b'feed')
+
     def test_source_rules_do_not_inherit_shared_but_legacy_does(self):
         s = multi_settings()
         s['rename_rules'] = [{'pattern': '(.*)', 'replacement': 'SHARED-$1'}]

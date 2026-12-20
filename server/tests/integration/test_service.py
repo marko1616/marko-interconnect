@@ -162,6 +162,27 @@ class ConfigTests(unittest.TestCase):
         s_settings.validate(s)
         self.assertEqual(s['wireguard']['address'], '10.77.0.5/32')
 
+    def test_mixed_subscription_keeps_only_converted_nodes(self):
+        skips = [{"name": f"secret-label-{i}", "type": "ssr"} for i in range(90)]
+        nodes = [{"name": f"vm-{i}", "type": "vmess", "server": "example.invalid",
+                  "port": 443 + i, "uuid": "12345678-1234-1234-1234-123456789abc",
+                  "cipher": "auto"} for i in range(75)]
+        def convert(rows):
+            return s_transport.convert(json.dumps({"proxies": rows}).encode())
+        with self.assertLogs(s_transport.LOG, "WARNING") as messages:
+            result = convert(skips + nodes)
+        self.assertEqual(len(result), 75)
+        self.assertEqual({n["type"] for n in result}, {"vmess"})
+        self.assertIn("skips=90 converted=75", str(messages.output))
+        self.assertNotIn("secret-label", str(messages.output))
+        s_probes.check_profile({"outbounds": result, "dns": {"servers": [{"type": "local", "tag": "local"}]},
+                                "route": {"default_domain_resolver": "local"}})
+        with self.assertRaises(s_contracts.Invalid):
+            convert(skips)
+        for malformed in [None, {"type": "vmess", "name": "broken"}]:
+            with self.assertRaisesRegex(s_contracts.Invalid, "conversion_warning"):
+                convert(skips + nodes + [malformed])
+
     def test_real_converter_uri_and_base64(self):
         text = b'trojan://synthetic@node.example.invalid:443?sni=node.example.invalid#HK-test\ntrojan://synthetic@other.example.invalid:443?sni=other.example.invalid#SG-test\n'
         for data in (text, base64.b64encode(text)):

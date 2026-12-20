@@ -6,15 +6,19 @@ from .validation import require
 from pathlib import Path
 import copy
 import json
+import re
 import subprocess
 import tempfile
 import time
 import urllib.request
 
 
-def checked(args, timeout=30):
+def checked(args, timeout=30, *, private=False):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if result.returncode != 0:
+        if private:
+            LOG.error('subscription converter failed (exit=%d)', result.returncode)
+            raise Invalid('tool_failed')
         detail = scrub((result.stderr or b'').decode('utf-8', 'replace'))[:4000]
         LOG.error('tool failed: %s | %s', ' '.join(map(str, args)), detail)
         raise Invalid('tool_failed')
@@ -60,13 +64,33 @@ def fetch(s, attempts=3, backoff=(1, 3)):
     raise last
 
 
+def protocol_skips(stderr):
+    """Only v1.0.4's explicit per-protocol skips are recoverable.
+
+    Names are untrusted and may contain secrets or newlines. Never log the
+    converter's diagnostics or infer success from a substring in one line.
+    """
+    if b'warning' not in stderr.lower():
+        return 0
+    lines = stderr.splitlines()
+    summary = re.fullmatch(rb'generated \d+ nodes with (\d+) warnings', lines[0])
+    warnings = lines[2:]
+    require(summary and len(lines) >= 3 and lines[1].startswith(b'config path: ')
+            and summary[1] == str(len(warnings)).encode(), 'conversion_warning')
+    for line in warnings:
+        require(re.fullmatch(
+            rb'warning: skip .+: (?:protocol [\w.+-]+ excluded|unsupported (?:URI )?protocol [\w.+-]+)',
+            line), 'conversion_warning')
+    return len(warnings)
+
+
 def convert(data, converter=CONVERTER):
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / 'subscription'
         output = Path(tmp) / 'nodes.json'
         source.write_bytes(data)
-        result = checked([converter, str(source), '--only-nodes', '--out', str(output)], 60)
-        require(b'warning' not in result.stderr.lower(), 'conversion_warning')
+        result = checked([converter, str(source), '--only-nodes', '--out', str(output)], 60, private=True)
+        skipped = protocol_skips(result.stderr)
         obj = json.loads(output.read_bytes())
     nodes = obj if isinstance(obj, list) else obj.get('outbounds')
     require(isinstance(nodes, list) and nodes, 'no_nodes')
@@ -79,4 +103,6 @@ def convert(data, converter=CONVERTER):
         node = copy.deepcopy(n)
         require(isinstance(node.get('server'), str) and node['server'], 'node_server')
         result.append(node)
+    if skipped:
+        LOG.warning('subscription protocol skips=%d converted=%d', skipped, len(result))
     return result
