@@ -24,7 +24,7 @@ A v2 configuration splits cleanly into six pieces:
 4. **Networks & Device Attachments (`networks` / `devices`)**: Shared WireGuard server peer definitions and per-device addresses/private keys. System WireGuard interfaces are validated independently from forward subscriptions.
 5. **DNS (`dns`)**:
    - `bootstrap` resolver uses DoH over an IP literal (default `https://223.5.5.5/dns-query`, overridable via `SINGBOX_BOOTSTRAP_DOH`) so node hostnames resolve without leaking cleartext DNS.
-   - Static `hosts` entries take precedence over rule DNS.
+   - Static `hosts` entries take precedence over rule DNS. In native profiles, exact pins skip subsequent resolver actions, not the route or reject rules. A pin for one name does not cover its subdomains.
 6. **Secrets (`secrets`)**: Stored in a separate private local JSON file (`0600`) referenced by key name; secrets are never exposed on public policy APIs.
 
 ## DNS privacy

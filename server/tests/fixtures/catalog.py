@@ -26,4 +26,4 @@ def documented_rules():
 def catalog(model, values=None):
     return CatalogService(
         lambda *_: 1, lambda *_: 1, lambda _: None, time.monotonic
-    ).build(model, (values or nodes(), {}, {}, []))
+    ).build(model, (nodes() if values is None else values, {}, {}, []))

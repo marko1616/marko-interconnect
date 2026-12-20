@@ -2,14 +2,13 @@
 
 import copy
 import json
-import time
 
-from server.catalog import CatalogService
 from server.compiler import compile_artifact
 from server.configuration import bind_devices, normalize
+from server.tests.fixtures.catalog import catalog as synthetic_catalog
 
 
-def compile_effective(settings, chosen, inbound=None):
+def model_for(settings):
     s = copy.deepcopy(settings)
     shared = {
         k: v
@@ -52,12 +51,21 @@ def compile_effective(settings, chosen, inbound=None):
             device[k] = s[k]
     if "wireguard" in kinds:
         device["wireguard"] = s["wireguard"]
-    model = normalize({"devices": [device], "shared": shared, "services": services})
-    nodes = chosen.get("all", chosen.get("hk", []) + chosen.get("sg", []))
-    catalog = CatalogService(
-        lambda *_: 1, lambda *_: 1, lambda _: None, time.monotonic
-    ).build(model, (nodes, {}, {}, []))
-    profile = json.loads(compile_artifact(bind_devices(model)[0], catalog).profile)
+    return normalize({"devices": [device], "shared": shared, "services": services})
+
+
+def plan_for(model, variant="canonical"):
+    return next(p for p in bind_devices(model) if p.variant == variant)
+
+
+def artifact(settings, values, variant="canonical"):
+    model = model_for(settings)
+    catalog = synthetic_catalog(model, values)
+    return compile_artifact(plan_for(model, variant), catalog)
+
+
+def compile_effective(settings, values, inbound=None, *, variant="canonical"):
+    profile = json.loads(artifact(settings, values, variant).profile)
     if inbound:
         profile["inbounds"] = [
             inbound if i["type"] == "mixed" else i for i in profile["inbounds"]

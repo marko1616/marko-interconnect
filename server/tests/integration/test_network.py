@@ -15,11 +15,12 @@ from unittest.mock import patch
 from server import constants as s_constants
 from server import nodes as s_nodes
 from server import probes as s_probes
+from server import projection
 from server import settings as s_settings
 from server import storage as s_storage
-from server.tests.fixtures.config import settings
+from server.tests.fixtures.config import composed, settings
 from server.tests.fixtures.network import Proxy
-from server.tests.reference import profiles as s_profiles
+from server.tests.fixtures.v2_helpers import compile_effective
 
 
 class LocalNetworkTests(unittest.TestCase):
@@ -28,20 +29,18 @@ class LocalNetworkTests(unittest.TestCase):
         s = settings(); s.pop('wireguard')
         s['direct'] = {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}
         s['singapore'] = {'ip_cidr': ['127.0.0.1/32', '127.0.0.2/32'], 'domain': [], 'domain_suffix': []}
-        chosen = {'hk': [self.node(hk, '香港-家宽-001')], 'sg': [self.node(sg, '新加坡-普通-001')]}
-        chosen['all'] = chosen['hk'] + chosen['sg'] + [self.node(jp, '日本-住宅-001')]
+        chosen = [self.node(hk, '香港-家宽-001'), self.node(sg, '新加坡-普通-001'), self.node(jp, '日本-住宅-001')]
         for mode in ('global', 'blacklist', 'whitelist'):
             with self.subTest(mode=mode):
                 with socket.socket() as listener:
                     listener.bind(('127.0.0.1', 0)); port = listener.getsockname()[1]
-                p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), mode, False,
-                    s_profiles.proxy_options({'port': [str(port)]}), 'https://example.invalid/foreign.srs')
+                p = compile_effective(s, chosen, projection.proxy_options({'port': [str(port)]}), variant=mode + '-proxyonly')
                 default = next(n for n in p['outbounds'] if n['tag'] == 'proxy')
                 self.assertEqual({n['tag'] for n in p['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg', 'country-HKG', 'country-SGP', 'country-JPN'})
                 default['default'] = 'country-JPN'
                 self.assertEqual(set(default['outbounds']), {'香港-家宽-001', '新加坡-普通-001', '日本-住宅-001', 'country-HKG', 'country-SGP', 'country-JPN'})
                 p['dns']['servers'] = [{'type': 'local', 'tag': tag}
-                                      for tag in ('bootstrap', 'dns-proxy', 'dns-sg')]
+                                      for tag in ('bootstrap', 'dispatcher-dns-proxy', 'dispatcher-dns-sg')]
                 for rule_set in p['route']['rule_set']:
                     if rule_set['type'] == 'remote':
                         tag = rule_set['tag']
@@ -70,10 +69,8 @@ class LocalNetworkTests(unittest.TestCase):
                         proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
     def test_composed_proxy_sg_and_dns_hosts_work_independently_at_runtime(self):
-        from server.tests.fixtures.config import composed
         direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
-        chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
-        chosen['all'] = chosen['hk'] + chosen['sg']
+        chosen = [self.node(hk, 'HK'), self.node(sg, 'SG')]
         for services, host, expected in [(['normal'], '127.0.0.1', b'HK'),
                                          (['sg-business'], '127.0.0.1', b'SG'),
                                          (['resolver'], 'pin.example.invalid', b'DIRECT'),
@@ -84,7 +81,7 @@ class LocalNetworkTests(unittest.TestCase):
             st = s_settings.device_settings(root)['phone']
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            p = s_profiles.client_variant(s_profiles.build_profile(st, chosen), st, s_profiles.proxy_options({'port': [str(port)]}))
+            p = compile_effective(st, chosen, projection.proxy_options({'port': [str(port)]}))
             # The fixture endpoints are literal loopback addresses: no upstream DNS/network needed.
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / 'profile.json'; path.write_bytes(s_storage.encode(p))
@@ -105,10 +102,8 @@ class LocalNetworkTests(unittest.TestCase):
                     proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
     def test_fixed_country_destination_at_runtime(self):
-        from server.tests.fixtures.config import composed
         direct, hk, sg = [self.server(name) for name in ('DIRECT', 'HK', 'SG')]
-        chosen = {'hk': [self.node(hk, 'HK')], 'sg': [self.node(sg, 'SG')]}
-        chosen['all'] = chosen['hk'] + chosen['sg']
+        chosen = [self.node(hk, 'HK'), self.node(sg, 'SG')]
         for services, host, expected in [(['normal', 'resolver'], '127.0.0.1', b'SG')]:
             root = composed(services)
             root['services']['sg-business']['rules'] = {'ip_cidr': ['127.0.0.1/32'], 'domain': [], 'domain_suffix': []}
@@ -117,7 +112,7 @@ class LocalNetworkTests(unittest.TestCase):
             st = s_settings.device_settings(root)['phone']
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            p = s_profiles.client_variant(s_profiles.build_profile(st, chosen), st, s_profiles.proxy_options({'port': [str(port)]}))
+            p = compile_effective(st, chosen, projection.proxy_options({'port': [str(port)]}))
             # The fixture endpoints are literal loopback addresses: no upstream DNS/network needed.
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / 'profile.json'; path.write_bytes(s_storage.encode(p))
@@ -151,12 +146,11 @@ class LocalNetworkTests(unittest.TestCase):
     def test_proxyonly_mixed_inbound_accepts_http_and_socks(self):
         hk, sg = self.server('HK'), self.server('SG')
         s = settings()
-        chosen = {'hk': [self.node(hk, 'hk-node')], 'sg': [self.node(sg, 'sg-node')]}
+        chosen = [self.node(hk, 'hk-node'), self.node(sg, 'sg-node')]
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-        p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), 'global', False,
-                              s_profiles.proxy_options({'port': [str(port)]}))
-        p['dns']['servers'] = [{'type': 'local', 'tag': tag} for tag in ['bootstrap', 'dns-proxy', 'dns-sg']]
+        p = compile_effective(s, chosen, projection.proxy_options({'port': [str(port)]}), variant='global-proxyonly')
+        p['dns']['servers'] = [{'type': 'local', 'tag': tag} for tag in ['bootstrap', 'dispatcher-dns-proxy', 'dispatcher-dns-sg']]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'runtime.json'; path.write_bytes(s_storage.encode(p))
             proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -188,8 +182,10 @@ class LocalNetworkTests(unittest.TestCase):
             'dual.example.invalid': ['192.0.2.10', '192.0.2.11', '2001:db8::10'],
             'v6.example.invalid': ['2001:db8::11']}
         s['direct'] = {'domain': ['direct.example.invalid'], 'ip_cidr': [], 'domain_suffix': []}
-        s['singapore'] = {'domain': ['sg.example.invalid'], 'ip_cidr': [], 'domain_suffix': []}
-        chosen = {'hk': [self.node(hk, 'hk-node')], 'sg': [self.node(sg, 'sg-node')]}
+        # Same rule, different resolution authority: only the parent is pinned.
+        s['singapore'] = {'domain': ['sg.example.invalid', 'child.sg.example.invalid'],
+                          'ip_cidr': [], 'domain_suffix': []}
+        chosen = [self.node(hk, 'hk-node'), self.node(sg, 'sg-node')]
 
         def query(port, name, qtype):
             labels = name.split('.')
@@ -224,9 +220,7 @@ class LocalNetworkTests(unittest.TestCase):
             with self.subTest(mode=mode), socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 tcp.bind(('127.0.0.1', 0)); port = tcp.getsockname()[1]
                 udp.bind(('127.0.0.1', 0)); dns_port = udp.getsockname()[1]
-            p = s_profiles.variant_profile(s_profiles.build_profile(s, chosen), mode, False,
-                                  s_profiles.proxy_options({'port': [str(port)]}),
-                                  'https://example.invalid/geoip-foreign.srs')
+            p = compile_effective(s, chosen, projection.proxy_options({'port': [str(port)]}), variant=mode + '-proxyonly')
             # Preserve generated hosts/rules. Replace only external DNS and rule downloads
             # with deterministic fixtures; no WAN, TUN or real proxy credentials involved.
             for server in p['dns']['servers']:
@@ -235,6 +229,8 @@ class LocalNetworkTests(unittest.TestCase):
                     server.clear(); server.update(type='hosts', tag=tag,
                         predefined={'untouched.invalid': ['192.0.2.77'],
                                     'child.dual.example.invalid': ['192.0.2.78']})
+                    if tag == 'dispatcher-dns-sg':
+                        server['predefined']['child.sg.example.invalid'] = ['192.0.2.18']
             for rule_set in p['route']['rule_set']:
                 if rule_set['type'] == 'remote':
                     tag = rule_set['tag']
@@ -269,16 +265,20 @@ class LocalNetworkTests(unittest.TestCase):
                         self.assertEqual(code, 0, (mode, name, qtype))
                         self.assertEqual(set(answers), set(expected), (mode, name, qtype))
                     self.assertEqual(query(dns_port, 'dual.example.invalid', 16), (3, []))
+                    sg.hits.clear()
+                    hk.hits.clear()
                     for proxy in (f'http://127.0.0.1:{port}', f'socks5h://127.0.0.1:{port}'):
-                        for name, label in [('direct', 'DIRECT'), ('sg', 'SG'), ('hk', 'HK')]:
+                        for name, label in [('direct', 'DIRECT'), ('sg', 'SG'), ('child.sg', 'SG'), ('hk', 'HK')]:
                             result = subprocess.run(['curl', '--silent', '--show-error', '--fail',
                                 '--proxy', proxy, '--noproxy', '', '--max-time', '3',
                                 f'http://{name}.example.invalid:{direct.server_address[1]}/test'],
                                 capture_output=True, timeout=5)
                             self.assertEqual(result.returncode, 0, (mode, name, result.stderr))
                             self.assertEqual(result.stdout.decode(), label)
-                    self.assertTrue(all(b'192.0.2.8:' in hit for hit in sg.hits), sg.hits)
-                    self.assertTrue(all(b'192.0.2.9:' in hit for hit in hk.hits), hk.hits)
+                    def destinations(hits):
+                        return [hit.split()[1].split(b':')[0] for hit in hits]
+                    self.assertEqual(destinations(sg.hits), [b'192.0.2.8', b'192.0.2.18'] * 2)
+                    self.assertEqual(destinations(hk.hits), [b'192.0.2.9'] * 2)
                 finally:
                     proc.terminate(); proc.wait(timeout=3); proc.stderr.close()
 
@@ -319,8 +319,8 @@ class LocalNetworkTests(unittest.TestCase):
         s['singapore'] = {'ip_cidr': ['127.0.0.1/32', '127.0.0.2/32'],
                          'domain': ['sg.example.invalid'], 'domain_suffix': [],
                          'domain_regex': [r'^sg[0-9]+\.example\.invalid$']}
-        chosen = {'hk': [self.node(hk, 'hk-node')], 'sg': [self.node(sg, 'sg-node')]}
-        p = s_profiles.build_profile(s, chosen)
+        chosen = [self.node(hk, 'hk-node'), self.node(sg, 'sg-node')]
+        p = compile_effective(s, chosen)
         # Only test harness adaptations: replace Android TUN by a local HTTP inbound;
         # replace external DNS/WG endpoint with isolated loopback equivalents.
         with socket.socket() as sock:
@@ -328,7 +328,14 @@ class LocalNetworkTests(unittest.TestCase):
         p['inbounds'] = [{'type': 'http', 'listen': '127.0.0.1', 'listen_port': port}]
         p['endpoints'][0]['peers'][0]['address'] = '::1'
         p['endpoints'][0]['peers'][0]['persistent_keepalive_interval'] = 0
-        p['dns']['servers'] = [{'type': 'local', 'tag': tag} for tag in ['bootstrap', 'dns-proxy', 'dns-sg']]
+        # The domain rules resolve before routing. Only the expected SG
+        # resolver knows the synthetic names; never ask the system resolver.
+        p['dns']['servers'] = [
+            {'type': 'hosts', 'tag': server['tag'], 'predefined':
+                {'sg.example.invalid': ['192.0.2.8'], 'sg7.example.invalid': ['192.0.2.9']}
+                if server['tag'] == 'dispatcher-dns-sg' else {'unused.invalid': ['192.0.2.7']}}
+            for server in p['dns']['servers']
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'runtime.json'; path.write_bytes(s_storage.encode(p))
             proc = subprocess.Popen([s_constants.CORE, 'run', '-c', str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

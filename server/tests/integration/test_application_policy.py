@@ -18,26 +18,23 @@ from pathlib import Path
 from server import constants as s_constants
 from server import http_api as s_http_api
 from server import probes as s_probes
+from server import projection
 from server import publisher as s_publisher
 from server import settings as s_settings
 from server import storage as s_storage
-from server.tests.fixtures.config import application_root, composed, no_check, nodes
+from server.policy.queries import revision
+from server.tests.fixtures.config import application_root, no_check, nodes
 from server.tests.fixtures.network import Proxy
 from server.tests.fixtures.v2_helpers import compile_effective
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import queries as p_policy_queries
-from server.tests.reference import selection as s_selection
 
 
 class PolicyTests(unittest.TestCase):
     def test_platforms_modes_and_legacy_variants_pass_real_core(self):
-        chosen = s_selection.select(nodes(), s_settings.device_settings(composed())['phone'], lambda *_: 1, no_check)[0]
         for platform in ('android', 'linux', 'windows'):
             settings = s_settings.device_settings(application_root(platform))['phone']
             for mode in ('global', 'blacklist', 'whitelist'):
                 settings['mode'] = mode
-                base = s_profiles.build_profile(settings, chosen)
-                profile = s_profiles.client_variant(base, settings, foreign_url='https://example.invalid/rule.srs')
+                profile = compile_effective(settings, nodes())
                 s_probes.check_profile(profile)
                 rules = profile['route']['rules']
                 app = next(i for i, r in enumerate(rules) if r.get('outbound') == 'dispatcher-chain-private-1')
@@ -72,7 +69,7 @@ class PolicyApiTests(unittest.TestCase):
     def test_bundle_policy_and_resolve_share_revision_and_auth(self):
         bundle = self.get('/api/client-bundle'); doc = self.get('/api/policy')
         self.assertEqual(bundle['revision'], doc['revision'])
-        self.assertEqual(bundle['revision'], p_policy_queries.revision(bundle['profile'], bundle['policy']))
+        self.assertEqual(bundle['revision'], revision(bundle['profile'], bundle['policy']))
         self.assertFalse(doc['host_kill_switch'])
         self.assertNotIn('server_port', json.dumps(doc))
         result = self.get('/api/policy/resolve?process_name=curl')
@@ -83,6 +80,21 @@ class PolicyApiTests(unittest.TestCase):
         for url in ('/api/policy?process_name=curl', '/api/policy/resolve?process_name=curl&process_name=x'):
             with self.assertRaises(urllib.error.HTTPError) as error: self.get(url)
             self.assertEqual(error.exception.code, 400)
+
+    def test_hosts_and_remote_rules_survive_authenticated_delivery(self):
+        pin = 'login.example.invalid'
+        self.root['services']['resolver']['hosts'] = {pin: ['192.0.2.31']}
+        self.root['devices'][0]['mode'] = 'whitelist'
+        s_storage.atomic_write(self.path / 'settings.json', s_storage.encode(self.root))
+        self.assertTrue(self.publisher.refresh(), self.publisher.status())
+        profile = self.get('/api/client-bundle')['profile']
+        sets = profile['route']['rule_set']
+        local, = [r for r in sets if r['type'] == 'inline']
+        self.assertEqual(local['rules'], [{'domain': [pin]}])
+        remote, = [urllib.parse.urlsplit(r['url']) for r in sets if r['tag'] == 'geoip-foreign']
+        self.assertEqual(remote.path, '/api/rules/geoip-foreign.srs')
+        self.assertEqual(urllib.parse.parse_qs(remote.query), {'key': [self.root['devices'][0]['api_key']]})
+        s_probes.check_profile(profile)
 
     def test_policy_change_blocks_old_bundle_until_successful_publish(self):
         old = self.get('/api/client-bundle')['revision']
@@ -148,10 +160,10 @@ class ChainNetworkTests(unittest.TestCase):
         root=application_root(); hops=root['shared']['proxy_chains']['private']['hops']
         hops[0]['server_port']=entry.server_address[1]; hops[1]['server_port']=exit.server_address[1]
         settings=s_settings.device_settings(root)['phone']; settings['direct']={'ip_cidr':['127.0.0.0/8'],'domain':[],'domain_suffix':[]}
-        chosen={'hk':[{'type':'http','tag':'HK','server':'127.0.0.1','server_port':direct.server_address[1]}], 'sg':[]}
+        chosen=[{'type':'http','tag':'HK','server':'127.0.0.1','server_port':direct.server_address[1]}]
         settings['features']=['proxy','dns','direct']
         with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
-        profile=compile_effective(settings,chosen,s_profiles.proxy_options({'port':[str(port)]}))
+        profile=compile_effective(settings,chosen,projection.proxy_options({'port':[str(port)]}))
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'config.json'; path.write_bytes(s_storage.encode(profile)); s_probes.check_profile(profile)
             proc=subprocess.Popen([s_constants.CORE,'run','-c',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)

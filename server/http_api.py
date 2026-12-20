@@ -183,7 +183,7 @@ def handler_for(publisher):
                             profile["inbounds"][i] = inbound
                     for r in profile["route"]["rule_set"]:
                         if (
-                            r["url"]
+                            r.get("url")
                             == "https://example.invalid/api/rules/geoip-foreign.srs"
                         ):
                             r["url"] = foreign_rule_url(

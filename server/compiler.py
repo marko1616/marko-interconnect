@@ -223,7 +223,20 @@ def compile_artifact(plan, catalog):
     hosts = d["dns"]["hosts"] if d["dns_enabled"] else {}
     dns_rules = []
     prefix = [{"action": "sniff", "sniffer": ["http", "tls", "quic", "dns"]}]
+    fallback = {"action": "resolve"}
     if hosts:
+        # A second resolve with an explicit server bypasses the DNS rules,
+        # disclosing a pinned name and replacing its address. Guard only the
+        # lookups, not the ordered route/reject actions. Share one inline set
+        # across both passes; ':' cannot occur in a user rule-set ID.
+        pinned = "internal:hosts"
+        sets[pinned] = {
+            "type": "inline",
+            "tag": pinned,
+            "rules": [{"domain": list(hosts)}],
+        }
+        not_pinned = {"rule_set": [pinned], "invert": True}
+        fallback.update(not_pinned)
         servers.insert(0, {"type": "hosts", "tag": "dns-hosts", "predefined": hosts})
         dns_rules.append(
             {"domain": list(hosts), "action": "route", "server": "dns-hosts"}
@@ -284,7 +297,11 @@ def compile_artifact(plan, catalog):
                 "rule_set" in atom
                 and d["rule_sets"][atom["rule_set"][0]]["name"].startswith("geoip-")
             ):
-                lowered.append(dict(atom, action="resolve", server=res))
+                lookup = (
+                    {"type": "logical", "mode": "and", "rules": [atom, not_pinned]}
+                    if hosts else atom
+                )
+                lowered.append(dict(lookup, action="resolve", server=res))
                 dns_rules.append(dict(atom, action="route", server=res))
             lowered.append(dict(atom, action="route", outbound=tag))
         if not app_atoms:
@@ -335,7 +352,7 @@ def compile_artifact(plan, catalog):
             and d["platform"] in ("linux", "windows"),
             "rules": prefix
             + copy.deepcopy(lowered)
-            + [{"action": "resolve"}]
+            + [fallback]
             + lowered,
         },
     }
