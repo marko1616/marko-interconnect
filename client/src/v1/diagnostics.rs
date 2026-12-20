@@ -56,6 +56,13 @@ fn capture_buffer() -> &'static Mutex<Lines> {
     static CAPTURE: OnceLock<Mutex<Lines>> = OnceLock::new();
     CAPTURE.get_or_init(Default::default)
 }
+/// Shared commands return their filtered error on stdout, not stderr.
+/// Make the same detail available to the capture retry and stop dialog.
+pub(super) fn capture_note(detail: &str) {
+    if let Ok(mut log) = capture_buffer().lock() {
+        log.append(&format!("{detail}\n"), 8192, 8192, true);
+    }
+}
 #[cfg(windows)]
 pub(super) fn capture_snapshot() -> String {
     capture_buffer().lock().map(|s| s.render()).unwrap_or_default()
@@ -66,7 +73,15 @@ pub(super) fn secrets(v: &serde_json::Value) -> Vec<String> {
         match v {
             serde_json::Value::Object(m) => {
                 for (k, v) in m {
-                    if ["password", "private_key", "pre_shared_key", "token"].contains(&k.as_str())
+                    if [
+                        "password",
+                        "private_key",
+                        "pre_shared_key",
+                        "preshared_key",
+                        "token",
+                    ]
+                    .iter()
+                    .any(|key| k.eq_ignore_ascii_case(key))
                     {
                         if let Some(s) = v.as_str() {
                             if !s.is_empty() {
@@ -103,10 +118,17 @@ fn redact(mut text: String, keys: &[String]) -> String {
     text
 }
 pub(super) fn capture(input: impl Read + Send + 'static, keys: Vec<String>, stage: &'static str) {
-    thread::spawn(move || { let _ = read_stderr(input, &keys, stage, false); });
+    thread::spawn(move || {
+        let _ = read_stderr(input, &Mutex::new(keys), stage, false);
+    });
 }
 
-fn read_stderr(input: impl Read, keys: &[String], stage: &'static str, archive: bool) -> Lines {
+fn read_stderr(
+    input: impl Read,
+    keys: &Mutex<Vec<String>>,
+    stage: &'static str,
+    archive: bool,
+) -> Lines {
     let mut saved = Lines::default();
     let mut reader = BufReader::new(input);
     let mut dropping = false;
@@ -125,18 +147,21 @@ fn read_stderr(input: impl Read, keys: &[String], stage: &'static str, archive: 
             dropping = !complete;
             continue;
         }
-        let mut s = redact(String::from_utf8_lossy(&b).into_owned(), keys);
+        let mut s = {
+            let Ok(keys) = keys.lock() else { continue };
+            redact(String::from_utf8_lossy(&b).into_owned(), &keys)
+        };
         if !complete { s.push('\n'); }
-        let flow_event = stage == "capture" && s.starts_with("tun_event ");
+        let flow_event = matches!(stage, "capture" | "network") && s.starts_with("tun_event ");
         if archive { saved.append(&s, 256 * 1024, 1024 * 1024, !flow_event); }
         if flow_event {
             let name = s.split_ascii_whitespace().find_map(|t| t.strip_prefix("event=")).unwrap_or("unknown");
             let level = match name { "tcp_intercept" | "copy_finished" => "TRACE", "socks_connected" => "DEBUG", "dns_slots_full" | "udp_slots_full" => "WARN", _ => "ERROR" };
             event(level, "capture", name, s.trim().to_owned());
         } else {
-            let target = if stage == "capture" { capture_buffer() } else { buffer() };
+            let target = if matches!(stage, "capture" | "network") { capture_buffer() } else { buffer() };
             if let Ok(mut log) = target.lock() { log.append(&s, 8192, 8192, true); }
-            if stage == "capture" && capture_stderr_events < 16 {
+            if matches!(stage, "capture" | "network") && capture_stderr_events < 16 {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() {
                     capture_stderr_events += 1;
@@ -157,6 +182,7 @@ pub(super) fn snapshot() -> String {
 }
 
 pub(super) struct ChildDiagnostics {
+    keys: std::sync::Arc<Mutex<Vec<String>>>,
     stage: &'static str,
     pid: u32,
     started: Instant,
@@ -169,12 +195,14 @@ impl ChildDiagnostics {
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         let (finished, done) = std::sync::mpsc::channel();
-        if stage == "capture" {
+        if matches!(stage, "capture" | "network") {
             if let Ok(mut log) = capture_buffer().lock() { *log = Lines::default(); }
         }
         event("INFO", stage, "child.start", format!("pid={pid} serial={id}"));
+        let keys = std::sync::Arc::new(Mutex::new(keys));
+        let reader_keys = keys.clone();
         thread::spawn(move || {
-            let saved = read_stderr(stderr, &keys, stage, cfg!(windows));
+            let saved = read_stderr(stderr, &reader_keys, stage, cfg!(windows));
             if let Ok(exit) = rx.recv() {
                 #[cfg(any(windows, test))]
                 super::diagnostic_disk::child(pid, stage, id, saved.render(), exit);
@@ -183,7 +211,30 @@ impl ChildDiagnostics {
             }
             let _ = finished.send(());
         });
-        Self { stage, pid, started: Instant::now(), tx: Some(tx), done }
+        Self {
+            stage,
+            pid,
+            keys,
+            started: Instant::now(),
+            tx: Some(tx),
+            done,
+        }
+    }
+
+    // Another role (or a refresh) may introduce credentials long after
+    // spawn. Install redaction before writing a single byte to the helper.
+    pub(super) fn protect(&self, request: &serde_json::Value) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.extend(secrets(request));
+            keys.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            keys.dedup();
+        }
+    }
+    pub(super) fn filtered(&self, line: String) -> String {
+        self.keys
+            .lock()
+            .map(|keys| redact(line, &keys))
+            .unwrap_or_default()
     }
 
     pub(super) fn finish(&mut self, result: &std::io::Result<std::process::ExitStatus>) {
@@ -227,7 +278,7 @@ fn bounded_stderr_keeps_complete_head_fatal_and_tail_without_secret() {
     input.extend_from_slice("ordinary line\n".repeat(30_000).as_bytes());
     input.extend_from_slice(b"fatal error: synthetic\n");
     input.extend_from_slice("new tail line\n".repeat(80_000).as_bytes());
-    let archived = read_stderr(&input[..], &keys, "test", true).render();
+    let archived = read_stderr(&input[..], &Mutex::new(keys), "test", true).render();
     assert!(archived.starts_with("first [redacted]\n"));
     assert!(archived.contains("First fatal diagnostic: fatal error: synthetic"));
     assert!(archived.contains("omitted]\n"));

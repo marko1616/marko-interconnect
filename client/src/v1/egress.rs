@@ -235,12 +235,26 @@ impl Binding {
         Ok(())
     }
     #[cfg(windows)]
-    pub(super) fn portable_wg_check(&self, receipt: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>) -> super::projection::WgCheck {
+    pub(super) fn portable_wg_check(
+        &self,
+        network: std::sync::Arc<super::network::Network>,
+        receipt: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ) -> super::projection::WgCheck {
         let observed = self.observed.clone();
-        std::sync::Arc::new(move |policy| receipt.lock().ok().and_then(|guard| {
-            let wg: WgStatus = serde_json::from_slice(guard.as_ref()?).ok()?;
-            validate_wg(&observed, &policy.private_prefixes(), &wg).ok()
-        }).is_some())
+        super::projection::WgCheck {
+            network: network.clone(),
+            owns: std::sync::Arc::new(move |policy| {
+                network.wireguard_ready()
+                    && receipt
+                        .lock()
+                        .ok()
+                        .and_then(|guard| {
+                            let wg: WgStatus = serde_json::from_slice(guard.as_ref()?).ok()?;
+                            validate_wg(&observed, &policy.private_prefixes(), &wg).ok()
+                        })
+                        .is_some()
+            }),
+        }
     }
     #[cfg(windows)]
     pub(super) fn for_portable(
@@ -262,8 +276,9 @@ impl Binding {
                     private,
                     &serde_json::from_slice(bytes).map_err(|_| "invalid owned WG receipt")?,
                 ),
-                None if private.is_empty() => Ok(()),
-                None => Err("owned portable WG is not ready"),
+                // Shared capture reserves its private routes while WG is off.
+                // The planner still requires a live receipt before any dial.
+                None => Ok(()),
             };
         }
         #[cfg(windows)]

@@ -78,7 +78,10 @@ fn absolute_get_uses_owned_wg_then_live_receipt_is_revoked_on_same_socket() {
     let (mut cfg, _) = fixture_private(None, true);
     let live = Arc::new(AtomicBool::new(true));
     let check = live.clone();
-    cfg.wg_check = Some(Arc::new(move |_| check.load(Relaxed)));
+    cfg.wg_check = Some(crate::v1::projection::WgCheck {
+        network: crate::v1::network::Network::new().unwrap(),
+        owns: Arc::new(move |_| check.load(Relaxed)),
+    });
     let dial = Arc::new(
         cfg.prepare_dial(core.local_addr().unwrap().port().try_into().unwrap())
             .unwrap(),

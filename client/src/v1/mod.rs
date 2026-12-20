@@ -35,6 +35,8 @@ mod refresh;
 #[cfg(any(windows, test))]
 mod wg;
 #[cfg(any(windows, test))]
+mod network;
+#[cfg(any(windows, test))]
 mod udp;
 
 #[cfg(test)]

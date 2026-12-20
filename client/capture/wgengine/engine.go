@@ -8,23 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 )
 
-// Device is the OS-facing half: one live Wintun adapter driven by wireguard-go.
-// The adapter (and its LUID, addresses and local listeners) lives exactly as
-// long as the Device; Reconfigure never recreates it.
+// Device owns one WireGuard port. Its adapter may outlive the port.
 type Device interface {
 	IpcSet(uapi string) error
 	IpcGet() (string, error)
 	// BindUplink pins outer UDP to the physical interface (IP_UNICAST_IF).
 	BindUplink(up Uplink) error
-	AddAddress(netip.Prefix) error
-	DeleteAddress(netip.Prefix) error
-	AddRoute(netip.Prefix) error
-	DeleteRoute(netip.Prefix) error
-	SetMTU(int) error
+	ConfigureNetwork(before, after Network) error
 	Identity() (luid uint64, ifIndex uint32)
 	Close() error
 }
@@ -99,11 +94,9 @@ func (e *Engine) Init(ctx context.Context, s Spec, up Uplink) (Result, error) {
 		return Result{}, fmt.Errorf("create %s: %w", s.Interface.Name, err)
 	}
 	steps := []func() error{
-		func() error { return dev.IpcSet(FullConfig(s, eps)) },
 		func() error { return dev.BindUplink(up) },
-		func() error { return dev.SetMTU(s.Interface.MTU) },
-		func() error { return eachPrefix(s.Interface.Addresses, dev.AddAddress) },
-		func() error { return eachPrefix(s.Routes(), dev.AddRoute) },
+		func() error { return dev.IpcSet(FullConfig(s, eps)) },
+		func() error { return dev.ConfigureNetwork(Network{}, s.Network()) },
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {
@@ -125,6 +118,8 @@ func eachPrefix(ps []netip.Prefix, f func(netip.Prefix) error) error {
 	return nil
 }
 
+var errStateLost = errors.New("network rollback failed; restart the network helper")
+
 // Reconfigure applies a new spec/uplink to the live device in place.
 func (e *Engine) Reconfigure(ctx context.Context, s Spec, up Uplink) (Result, error) {
 	e.mu.Lock()
@@ -141,13 +136,6 @@ func (e *Engine) Reconfigure(ctx context.Context, s Spec, up Uplink) (Result, er
 	if s.Interface.Name != e.spec.Interface.Name {
 		return Result{}, errors.New("interface name changed; a restart is required")
 	}
-	changed := false
-	if up != e.uplink {
-		if err := e.dev.BindUplink(up); err != nil {
-			return Result{}, fmt.Errorf("rebind uplink: %w", err)
-		}
-		changed = true
-	}
 	lookup := e.lookup
 	if up != e.uplink || s.Resolver != e.spec.Resolver {
 		lookup = e.platform.Resolver(s.Resolver, up)
@@ -161,31 +149,48 @@ func (e *Engine) Reconfigure(ctx context.Context, s Spec, up Uplink) (Result, er
 			}
 		}
 	}
-	if delta := Delta(e.spec, s, e.eps, eps); delta != "" {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	rebound := up != e.uplink
+	delta := Delta(e.spec, s, e.eps, eps)
+	before, after := e.spec.Network(), s.Network()
+	layoutChanged := before.MTU != after.MTU || !slices.Equal(before.Routes, after.Routes) || !slices.Equal(before.Addresses, after.Addresses)
+	// UAPI and socket pinning can fail after partial progress. Either
+	// restore the old state or withdraw the helper's entire receipt.
+	restore := func(cause error, peers bool) (Result, error) {
+		var undo error
+		if peers {
+			if reverse := Delta(s, e.spec, eps, e.eps); reverse != "" {
+				undo = e.dev.IpcSet(reverse)
+			}
+		}
+		if rebound {
+			undo = errors.Join(undo, e.dev.BindUplink(e.uplink))
+		}
+		if undo != nil {
+			closeErr := e.dev.Close()
+			e.dev = nil
+			return Result{}, errors.Join(errStateLost, cause, undo, closeErr)
+		}
+		return Result{}, cause
+	}
+	if rebound {
+		if err := e.dev.BindUplink(up); err != nil {
+			return restore(fmt.Errorf("rebind uplink: %w", err), false)
+		}
+	}
+	if delta != "" {
 		if err := e.dev.IpcSet(delta); err != nil {
-			return Result{}, fmt.Errorf("apply peers: %w", err)
-		}
-		changed = true
-	}
-	if s.Interface.MTU != e.spec.Interface.MTU {
-		if err := e.dev.SetMTU(s.Interface.MTU); err != nil {
-			return Result{}, err
-		}
-		changed = true
-	}
-	removedAddr, addedAddr := Diff(e.spec.Interface.Addresses, s.Interface.Addresses)
-	removedRoute, addedRoute := Diff(e.spec.Routes(), s.Routes())
-	for _, step := range []func() error{
-		func() error { return eachPrefix(addedAddr, e.dev.AddAddress) },
-		func() error { return eachPrefix(addedRoute, e.dev.AddRoute) },
-		func() error { return eachPrefix(removedRoute, e.dev.DeleteRoute) },
-		func() error { return eachPrefix(removedAddr, e.dev.DeleteAddress) },
-	} {
-		if err := step(); err != nil {
-			return Result{}, err
+			return restore(fmt.Errorf("apply peers: %w", err), true)
 		}
 	}
-	changed = changed || len(addedAddr)+len(removedAddr)+len(addedRoute)+len(removedRoute) > 0
+	if layoutChanged {
+		if err := e.dev.ConfigureNetwork(before, after); err != nil {
+			return restore(err, delta != "")
+		}
+	}
+	changed := rebound || delta != "" || layoutChanged
 	e.spec, e.uplink, e.eps, e.lookup = s, up, eps, lookup
 	luid, idx := e.dev.Identity()
 	return Result{LUID: luid, IfIndex: idx, Changed: changed, Pending: pending}, nil
@@ -288,12 +293,14 @@ func (e *Engine) Close() error {
 
 // Request is one JSONL control line from the broker.
 type Request struct {
-	Op     string `json:"op"`
-	Spec   *Spec  `json:"spec,omitempty"`
-	Uplink Uplink `json:"uplink"`
+	Capture json.RawMessage `json:"capture,omitempty"`
+	Op      string          `json:"op"`
+	Spec    *Spec           `json:"spec,omitempty"`
+	Uplink  Uplink          `json:"uplink"`
 }
 
 type Reply struct {
+	Fatal  bool    `json:"fatal,omitempty"`
 	OK     bool    `json:"ok"`
 	Error  string  `json:"error,omitempty"`
 	Result *Result `json:"result,omitempty"`
@@ -306,9 +313,21 @@ var ReresolveEvery = 60 * time.Second
 // Serve runs the control protocol until "close" or EOF on in. Replies are one
 // JSON object per line on out; nothing secret is ever written to out.
 func Serve(ctx context.Context, e *Engine, in io.Reader, out io.Writer) error {
+	return ServeWithCapture(ctx, e, in, out, nil)
+}
+
+// Companion belongs to the same helper. It is reachable only over its
+// inherited stdin, never a listening socket.
+type Companion interface {
+	Start(context.Context, json.RawMessage) error
+	Stop() error
+	CheckOverlay(Network) error
+}
+
+func ServeWithCapture(ctx context.Context, e *Engine, in io.Reader, out io.Writer, capture Companion) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	defer e.Close()
+	defer cancel()
 	go func() {
 		t := time.NewTicker(ReresolveEvery)
 		defer t.Stop()
@@ -317,7 +336,10 @@ func Serve(ctx context.Context, e *Engine, in io.Reader, out io.Writer) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if _, err := e.Reresolve(ctx); err != nil {
+				tick, cancelTick := context.WithTimeout(ctx, 8*time.Second)
+				_, err := e.Reresolve(tick)
+				cancelTick()
+				if err != nil {
 					e.logf("wg: re-resolve failed: %v", err)
 				}
 			}
@@ -332,10 +354,13 @@ func Serve(ctx context.Context, e *Engine, in io.Reader, out io.Writer) error {
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			reply = Reply{Error: "invalid request: " + err.Error()}
 		} else {
-			reply = handle(ctx, e, req)
+			reply = handle(ctx, e, req, capture)
 		}
 		if err := enc.Encode(reply); err != nil {
 			return err
+		}
+		if reply.Fatal {
+			return errStateLost
 		}
 		if req.Op == "close" {
 			return nil
@@ -344,14 +369,39 @@ func Serve(ctx context.Context, e *Engine, in io.Reader, out io.Writer) error {
 	return scanner.Err()
 }
 
-func handle(ctx context.Context, e *Engine, req Request) Reply {
-	fail := func(err error) Reply { return Reply{Error: err.Error()} }
+func handle(ctx context.Context, e *Engine, req Request, capture Companion) Reply {
+	fail := func(err error) Reply { return Reply{Error: err.Error(), Fatal: errors.Is(err, errStateLost)} }
 	opCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	switch req.Op {
+	case "capture-start", "capture-stop", "wg-stop":
+		if capture == nil {
+			return fail(errors.New("not a shared adapter"))
+		}
+		var err error
+		switch req.Op {
+		case "capture-start":
+			err = capture.Start(ctx, req.Capture)
+		case "capture-stop":
+			err = capture.Stop()
+		case "wg-stop":
+			err = e.Close()
+		}
+		if err != nil {
+			return fail(err)
+		}
+		return Reply{OK: true}
 	case "init", "reconfigure":
 		if req.Spec == nil {
 			return fail(errors.New("missing spec"))
+		}
+		if capture != nil {
+			if err := req.Spec.Validate(); err != nil {
+				return fail(err)
+			}
+			if err := capture.CheckOverlay(req.Spec.Network()); err != nil {
+				return fail(err)
+			}
 		}
 		op := e.Init
 		if req.Op == "reconfigure" {

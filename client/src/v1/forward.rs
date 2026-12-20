@@ -635,7 +635,10 @@ impl<P: Planner> TcpSession<'_, P> {
 }
 
 #[cfg(any(windows, test))]
-pub(super) struct Running(pub(super) Child, Option<super::diagnostics::ChildDiagnostics>);
+pub(super) struct Running(
+    pub(super) Child,
+    pub(super) Option<super::diagnostics::ChildDiagnostics>,
+);
 #[cfg(any(windows, test))]
 impl Running {
     pub(super) fn new(mut child: Child, keys: Vec<String>, role: &'static str) -> Self {
@@ -815,7 +818,25 @@ fn launch_capture(exe: &Path, pair: &Pair, dial: &Dial, addr: SocketAddr,
         Some(a) => (a.username_str()?, a.password_str()?),
         None => ("", ""),
     };
-    let start = || super::capture::Capture::start_bound(exe, port, user, pass, pair.policy().private_prefixes(), egress);
+    let start = || match &pair.wg_check {
+        Some(check) => super::capture::Capture::shared(
+            &check.network,
+            exe,
+            port,
+            user,
+            pass,
+            pair.policy().private_prefixes(),
+            egress,
+        ),
+        None => super::capture::Capture::start_bound(
+            exe,
+            port,
+            user,
+            pass,
+            pair.policy().private_prefixes(),
+            egress,
+        ),
+    };
     if pair.egress_name().is_some() {
         super::path_probe::checked_capture(|post| super::path_probe::verify(pair, dial, addr,
             if post { "Post-capture probe" } else { "Pre-capture probe" }), start)
@@ -1027,9 +1048,11 @@ pub(super) fn supervise_bound_with_options(
                         .as_ref()
                         .and_then(|c| c.adapter_name().map(str::to_owned));
                     capture_failed(control, e.to_string());
-                    capture.take(); // reap old helper before clearing its receipt
-                    if let (Some(helper), Some(adapter)) = (capture_exe, stale_adapter) {
-                        match super::capture::Capture::remove_adapter(helper, &adapter) {
+                    // Reap the old helper before clearing its receipt.
+                    if let (Some(helper), Some(adapter), Some(old)) =
+                        (capture_exe, stale_adapter, capture.take())
+                    {
+                        match old.reap(helper, &adapter) {
                             Ok(()) => super::diagnostics::event(
                                 "INFO",
                                 "capture",
@@ -1590,11 +1613,20 @@ mod tests {
         let (mut pair, _) = fixture_private(None,true);
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let check = live.clone();
-        pair.wg_check = Some(std::sync::Arc::new(move |_| check.load(std::sync::atomic::Ordering::Relaxed)));
+        let network = crate::v1::network::Network::new().unwrap();
+        pair.wg_check = Some(crate::v1::projection::WgCheck {
+            network: network.clone(),
+            owns: Arc::new(move |_| check.load(Ordering::Relaxed)),
+        });
         let dial = pair.prepare_dial(12345.try_into().unwrap()).unwrap();
         let cfg=dial.config();
         let wg=cfg["outbounds"].as_array().unwrap().iter().find(|v| v["tag"]=="owned-wg").unwrap();
-        assert_eq!(wg["bind_interface"],"wg0");
+        assert_eq!(wg["bind_interface"], network.name());
+        assert!(network.name().starts_with("Interconn-"));
+        let mut other = pair.clone();
+        other.wg_check.as_mut().unwrap().network = crate::v1::network::Network::new().unwrap();
+        assert_ne!(pair.dial_identity(), other.dial_identity());
+        assert!(!pair.same_dial(&other));
         let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}, FlowHints::default()).map(|r| r.route);
         assert_eq!(planning("10.77.0.1").unwrap(),Route::Node("owned-wg".into()));
         assert_ne!(planning("192.0.2.1").unwrap(),Route::Node("owned-wg".into()));

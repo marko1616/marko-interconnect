@@ -5,7 +5,7 @@ English | [中文](README_zh.md)
 **Interconn** is a personal proxy profile publisher and portable Windows desktop client built around **sing-box 1.14.2**. Use [marko1616/marko-interconnect](https://github.com/marko1616/marko-interconnect) for new checkouts. Older local folders may still be named `singbox-config-service`.
 
 - **Config Publisher (`server/` + `cli.py`)**: Runs on Linux via Docker Compose behind your HTTPS reverse proxy. Pulls one or more HTTPS node subscriptions, probes node health, and serves per-device profiles for Android (SFA) and Windows.
-- **Windows Portable Client (`client/` + `client/interconn-iced-ui/`)**: Green, zero-install desktop app (`interconn-client.exe`) with a GPU-accelerated `iced` UI. Stores everything inside its own `data/` folder, runs a local HTTP/SOCKS5 proxy (`127.0.0.1:10808`) alongside optional TUN system capture (Wintun + per-connection process names), and manages an independent WireGuard intranet interface.
+- **Windows Portable Client (`client/` + `client/interconn-iced-ui/`)**: Green, zero-install desktop app (`interconn-client.exe`) with a GPU-accelerated `iced` UI. Stores everything inside its own `data/` folder, runs a local HTTP/SOCKS5 proxy (`127.0.0.1:10808`) alongside optional TUN system capture (Wintun + per-connection process names), and runs WireGuard independently on the same Wintun adapter as capture.
 
 ## Repository Layout
 
@@ -42,7 +42,7 @@ In a private terminal, choose **Pair → windows**, confirm and copy the entire 
 3. Click **Connect & Verify → Start Interconn**. Keep System Capture off for the first [connection check](docs/windows-desktop.md).
    - **Local HTTP / SOCKS5 Proxy**: runs on `127.0.0.1:10808` (no auth by default on loopback; LAN sharing requires auth).
    - **TUN System Capture**: optional toggle (requires UAC), runs simultaneously with the local proxy and shows process names for captured TCP & UDP connections.
-   - **WireGuard Intranet**: starts and stops independently from Forward.
+   - **WireGuard Intranet**: starts and stops independently from Forward. WireGuard and system capture use one `Interconn-…` adapter, not a separate `wg0`. The proxy alone needs no adapter.
 
 ## Documentation
 

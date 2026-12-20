@@ -212,9 +212,20 @@ type fakeDevice struct {
 	mtu        int
 	closed     bool
 	failIpcSet bool
+	failLayout bool
+	unbound    bool
 }
 
+func (f *fakeDevice) ConfigureNetwork(before, after Network) error {
+	if f.failLayout {
+		return errors.New("route install failure")
+	}
+	return ConfigureIndependent(f, before, after)
+}
 func (f *fakeDevice) IpcSet(s string) error {
+	if len(f.uplinks) == 0 {
+		f.unbound = true
+	}
 	if f.failIpcSet {
 		return errors.New("ipc failure")
 	}
@@ -382,4 +393,87 @@ func TestShutdownPreventsLateOpen(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || p.opened != 0 {
 		t.Fatalf("opened=%d err=%v", p.opened, err)
 	}
+}
+
+func TestFailedNetworkChangeRestoresUplinkAndPeersOrRetiresDevice(t *testing.T) {
+	p := new(fakePlatform)
+	e := NewEngine(p, nil)
+	before := mustSpec(t, specJSON("192.0.2.1"))
+	after := mustSpec(t, specJSON("192.0.2.1", "10.78.0.0/24"))
+	old := Uplink{Index: 7, IPv4: true}
+	next := Uplink{Index: 9, IPv4: true}
+	if _, err := e.Init(t.Context(), before, old); err != nil {
+		t.Fatal(err)
+	}
+	if p.dev.unbound {
+		t.Fatal("peers installed on unbound socket")
+	}
+	p.dev.failLayout = true
+	if _, err := e.Reconfigure(t.Context(), after, next); err == nil || errors.Is(err, errStateLost) {
+		t.Fatal("missing recoverable error", err)
+	}
+	d := p.dev
+	if d.closed || len(d.ipc) != 3 || !strings.Contains(d.ipc[2], "10.77.0.0/24") || d.uplinks[len(d.uplinks)-1] != old {
+		t.Fatal("did not restore previous peers/transport")
+	}
+	if status, err := e.Status(); err != nil || status.Uplink != 7 {
+		t.Fatal("lost previous status", err)
+	}
+	d.failIpcSet = true
+	r := handle(t.Context(), e, Request{Op: "reconfigure", Spec: &after, Uplink: next}, nil)
+	if !r.Fatal || r.OK || !d.closed || e.dev != nil {
+		t.Fatal("reported an uncertain device as usable")
+	}
+}
+
+type companion struct {
+	started, stopped int
+	reject           bool
+}
+
+func (c *companion) Start(context.Context, json.RawMessage) error { c.started++; return nil }
+func (c *companion) Stop() error                                  { c.stopped++; return nil }
+func (c *companion) CheckOverlay(Network) error {
+	if c.reject {
+		return errors.New("private routes differ")
+	}
+	return nil
+}
+
+func TestSharedControlDetachesOneRoleAndChecksBeforePeerChange(t *testing.T) {
+	p := new(fakePlatform)
+	e := NewEngine(p, nil)
+	c := new(companion)
+	start := Request{Op: "capture-start"}
+	if handle(t.Context(), e, start, nil).OK {
+		t.Fatal("dedicated helper accepted capture")
+	}
+	call := func(r Request) Reply { return handle(t.Context(), e, r, c) }
+	s := mustSpec(t, specJSON("192.0.2.1"))
+	init := Request{Op: "init", Spec: &s, Uplink: Uplink{Index: 7, IPv4: true}}
+	if !call(start).OK || !call(init).OK {
+		t.Fatal("attach")
+	}
+	d := p.dev
+	c.reject = true
+	change := init
+	change.Op = "reconfigure"
+	change.Uplink.Index = 19
+	if call(change).OK || len(d.uplinks) != 1 || len(d.ipc) != 1 {
+		t.Fatal("modified device before validating routes")
+	}
+	if !call(Request{Op: "capture-stop"}).OK || c.stopped != 1 || d.closed {
+		t.Fatal("lost WG")
+	}
+	if !call(start).OK || !call(Request{Op: "wg-stop"}).OK || c.stopped != 1 || !d.closed {
+		t.Fatal("lost capture")
+	}
+	if call(init).OK || p.opened != 1 {
+		t.Fatal("created device with invalid routes")
+	}
+	c.reject = false
+	if !call(init).OK || p.opened != 2 || c.started != 2 {
+		t.Fatal("reattach WG")
+	}
+	e.Close()
 }

@@ -9,13 +9,40 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) struct Capture {
+pub(super) enum Capture {
+    Independent(Independent),
+    Shared(super::network::Lease<super::network::Capture>),
+}
+pub(super) struct Independent {
     child: Child,
     input: Option<ChildStdin>,
     adapter_name: Option<String>,
     diag: Option<super::diagnostics::ChildDiagnostics>,
 }
 impl Capture {
+    pub(super) fn shared(
+        network: &std::sync::Arc<super::network::Network>,
+        exe: &Path,
+        port: u16,
+        username: &str,
+        password: &str,
+        private: Vec<String>,
+        egress: &str,
+    ) -> Result<Self, &'static str> {
+        let config = serde_json::json!({
+            "Ingress": format!("{}:{port}", Ipv4Addr::LOCALHOST),
+            "Username": username, "Password": password, "Private": private, "Egress": egress,
+        });
+        network
+            .capture(exe, config)
+            .map(Self::Shared)
+            .map_err(|detail| {
+                super::diagnostics::capture_note(&detail);
+                super::diagnostics::event("ERROR", "capture", "attach.failed", detail);
+                "Could not attach capture to the shared adapter. Check the network settings and retry."
+            })
+    }
+
     #[cfg(all(test, unix))]
     fn start(
         exe: &Path,
@@ -55,7 +82,7 @@ impl Capture {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = Self {
+        let mut child = Independent {
             child: cmd.spawn().map_err(|error| {
                 eprintln!("could not start capture helper: {error}");
                 "capture helper unavailable"
@@ -124,16 +151,32 @@ impl Capture {
             Ok(Some(adapter)) => child.adapter_name = adapter,
             _ => return Err("capture ring did not become ready"),
         }
+        let mut child = Self::Independent(child);
         child
             .check()
             .map_err(|_| "capture helper stopped before activation")?;
         Ok(child)
     }
     pub(super) fn pid(&self) -> u32 {
-        self.child.id()
+        match self {
+            Self::Independent(owner) => owner.child.id(),
+            Self::Shared(lease) => lease.pid(),
+        }
     }
     pub(super) fn adapter_name(&self) -> Option<&str> {
-        self.adapter_name.as_deref()
+        match self {
+            Self::Independent(owner) => owner.adapter_name.as_deref(),
+            Self::Shared(lease) => Some(lease.name()),
+        }
+    }
+    pub(super) fn reap(self, helper: &Path, name: &str) -> Result<(), String> {
+        match self {
+            Self::Shared(lease) => lease.reap(helper),
+            Self::Independent(owner) => {
+                drop(owner);
+                Self::remove_adapter(helper, name)
+            }
+        }
     }
     pub(super) fn remove_adapter(exe: &Path, adapter: &str) -> Result<(), String> {
         let mut cmd = Command::new(exe);
@@ -161,7 +204,12 @@ impl Capture {
         }
     }
     pub(super) fn check(&mut self) -> Result<(), CaptureFailure> {
-        match self.child.try_wait() {
+        let child = match self {
+            Self::Shared(lease) if lease.exited() => return Err(CaptureFailure::SharedStopped),
+            Self::Shared(_) => return Ok(()),
+            Self::Independent(owner) => &mut owner.child,
+        };
+        match child.try_wait() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => Err(CaptureFailure::Exited(status)),
             Err(error) => Err(CaptureFailure::Status(error)),
@@ -171,12 +219,17 @@ impl Capture {
 
 #[derive(Debug)]
 pub(super) enum CaptureFailure {
+    SharedStopped,
     Exited(std::process::ExitStatus),
     Status(std::io::Error),
 }
 impl std::fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::SharedStopped => write!(
+                f,
+                "Shared network helper stopped; check WireGuard and retry capture"
+            ),
             Self::Exited(status) => write!(
                 f,
                 "Capture helper exited: {}",
@@ -187,7 +240,7 @@ impl std::fmt::Display for CaptureFailure {
     }
 }
 
-impl Drop for Capture {
+impl Drop for Independent {
     fn drop(&mut self) {
         drop(self.input.take());
         let deadline = Instant::now() + Duration::from_secs(2);

@@ -1,7 +1,5 @@
-//! Owned WireGuard: `marko-capture --wg` (wireguard-go on Wintun) driven over a
-//! JSONL pipe. The `wg0` adapter, its overlay address and every local listener
-//! bound to it live exactly as long as the helper process; peer, endpoint, route
-//! and uplink changes are applied in place with `reconfigure`.
+//! A portable lease or a dedicated legacy service. Both drive wireguard-go
+//! over an inherited JSONL pipe; reconfiguration keeps the current adapter.
 use super::{
     forward::Running,
     refresh::{self, CoreLink, Outcome, RefreshControl, RefreshRoute},
@@ -133,7 +131,9 @@ pub(super) struct WgResult {
 }
 
 /// One live helper process and its control pipe.
-pub(super) struct WgEngine {
+pub(super) struct Transport {
+    failed: bool,
+    label: &'static str,
     child: Running,
     stdin: ChildStdin,
     replies: mpsc::Receiver<String>,
@@ -141,8 +141,18 @@ pub(super) struct WgEngine {
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub(super) enum WgEngine {
+    Dedicated(Transport),
+    Shared(super::network::Lease<super::network::WireGuard>),
+}
+
 impl WgEngine {
-    pub(super) fn start(helper: &Path, spec: &WgSpec, uplink: Uplink, secrets: Vec<String>) -> Result<(Self, WgResult), String> {
+    pub(super) fn start(
+        helper: &Path,
+        spec: &WgSpec,
+        uplink: Uplink,
+        secrets: Vec<String>,
+    ) -> Result<(Self, WgResult), String> {
         let mut cmd = Command::new(helper);
         cmd.arg("--wg");
         #[cfg(windows)]
@@ -153,18 +163,94 @@ impl WgEngine {
         Self::start_command(cmd, spec, uplink, secrets)
     }
 
-    pub(super) fn start_command(mut cmd: Command, spec: &WgSpec, uplink: Uplink, secrets: Vec<String>) -> Result<(Self, WgResult), String> {
+    pub(super) fn start_command(
+        cmd: Command,
+        spec: &WgSpec,
+        uplink: Uplink,
+        secrets: Vec<String>,
+    ) -> Result<(Self, WgResult), String> {
+        let mut io = Transport::spawn(cmd, secrets, "wg")?;
+        let reply = io.call(
+            &json!({"op":"init","spec":spec.0,"uplink":uplink}),
+            CALL_TIMEOUT,
+        )?;
+        Ok((Self::Dedicated(io), result(reply)?))
+    }
+
+    pub(super) fn reconfigure(
+        &mut self,
+        spec: &WgSpec,
+        uplink: Uplink,
+    ) -> Result<WgResult, String> {
+        let reply = match self {
+            Self::Dedicated(io) => io.call(
+                &json!({"op":"reconfigure","spec":spec.0,"uplink":uplink}),
+                CALL_TIMEOUT,
+            )?,
+            Self::Shared(lease) => lease.reconfigure(&spec.0, uplink)?,
+        };
+        result(reply)
+    }
+    pub(super) fn pid(&self) -> u32 {
+        match self {
+            Self::Dedicated(io) => io.pid(),
+            Self::Shared(lease) => lease.pid(),
+        }
+    }
+    pub(super) fn exited(&mut self) -> bool {
+        match self {
+            Self::Dedicated(io) => io.exited(),
+            Self::Shared(lease) => lease.exited(),
+        }
+    }
+    #[cfg(all(test, unix))]
+    fn status(&mut self) -> Result<Value, String> {
+        let Self::Dedicated(io) = self else {
+            return Err("not a dedicated helper".into());
+        };
+        Ok(io.call(&json!({"op":"status"}), Duration::from_secs(10))?["status"].clone())
+    }
+}
+
+fn result(reply: Value) -> Result<WgResult, String> {
+    serde_json::from_value(reply["result"].clone())
+        .map_err(|_| "WireGuard engine result missing".to_owned())
+}
+
+pub(super) fn launch_shared(
+    network: &Arc<super::network::Network>,
+    helper: &Path,
+    config: &Value,
+    uplink: Uplink,
+) -> Result<(WgEngine, WgSpec, WgResult), String> {
+    let spec = WgSpec::from_projection(config)?;
+    let (lease, reply) =
+        network.wireguard(helper, &spec.0, uplink, super::diagnostics::secrets(config))?;
+    Ok((WgEngine::Shared(lease), spec, result(reply)?))
+}
+
+impl Transport {
+    pub(super) fn spawn(
+        mut cmd: Command,
+        secrets: Vec<String>,
+        role: &'static str,
+    ) -> Result<Self, String> {
+        let label = if role == "network" {
+            "Shared network helper"
+        } else {
+            "WireGuard engine"
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("WireGuard engine unavailable: {e}"))?;
-        let stdin = child.stdin.take().ok_or("WireGuard engine has no stdin")?;
-        let stdout = child.stdout.take().ok_or("WireGuard engine has no stdout")?;
+            .map_err(|e| format!("{label} unavailable: {e}"))?;
+        let stdin = child.stdin.take().ok_or("network helper has no stdin")?;
+        let stdout = child.stdout.take().ok_or("network helper has no stdout")?;
         let (tx, replies) = mpsc::channel();
         std::thread::Builder::new()
-            .name("wg-engine-replies".into())
+            .name("network-helper-replies".into())
             .spawn(move || {
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { return };
@@ -174,42 +260,52 @@ impl WgEngine {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let mut engine = Self { child: Running::new(child, secrets, "wg"), stdin, replies };
-        let result = engine.configure("init", spec, uplink)?;
-        Ok((engine, result))
+        Ok(Self {
+            child: Running::new(child, secrets, role),
+            stdin,
+            replies,
+            failed: false,
+            label,
+        })
     }
 
-    fn call(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
+    pub(super) fn call(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
+        if self.failed {
+            return Err("network control channel lost".into());
+        }
+        // Never consume a late reply as evidence for a different request.
+        self.failed = true;
+        let label = self.label;
+        if let Some(diag) = &self.child.1 {
+            diag.protect(request);
+        }
         let mut line = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         line.push(b'\n');
         self.stdin
             .write_all(&line)
             .and_then(|_| self.stdin.flush())
-            .map_err(|_| "WireGuard engine stopped accepting commands".to_owned())?;
+            .map_err(|_| format!("{label} stopped accepting commands"))?;
         let reply = self
             .replies
             .recv_timeout(timeout)
-            .map_err(|_| "WireGuard engine did not answer in time".to_owned())?;
-        let reply: Value = serde_json::from_str(&reply).map_err(|_| "WireGuard engine sent an invalid reply".to_owned())?;
-        if reply["ok"] != true {
-            return Err(format!("WireGuard engine: {}", reply["error"].as_str().unwrap_or("unknown error")));
+            .map_err(|e| format!("{label} did not answer: {e}"))?;
+        let reply: Value =
+            serde_json::from_str(&reply).map_err(|_| format!("{label} sent an invalid reply"))?;
+        let ok = reply["ok"]
+            .as_bool()
+            .ok_or_else(|| format!("{label} did not confirm the command"))?;
+        self.failed = reply["fatal"] == true;
+        if !ok || self.failed {
+            let msg = format!(
+                "{label}: {}",
+                reply["error"].as_str().unwrap_or("unknown error")
+            );
+            return Err(match &self.child.1 {
+                Some(d) => d.filtered(msg),
+                None => msg,
+            });
         }
         Ok(reply)
-    }
-
-    fn configure(&mut self, op: &str, spec: &WgSpec, uplink: Uplink) -> Result<WgResult, String> {
-        let reply = self.call(&json!({"op": op, "spec": spec.0, "uplink": uplink}), CALL_TIMEOUT)?;
-        serde_json::from_value(reply["result"].clone()).map_err(|_| "WireGuard engine result missing".to_owned())
-    }
-
-    /// In-place change; the adapter, its address and listeners stay up.
-    pub(super) fn reconfigure(&mut self, spec: &WgSpec, uplink: Uplink) -> Result<WgResult, String> {
-        self.configure("reconfigure", spec, uplink)
-    }
-
-    #[cfg(all(test, unix))]
-    pub(super) fn status(&mut self) -> Result<Value, String> {
-        Ok(self.call(&json!({"op": "status"}), Duration::from_secs(10))?["status"].clone())
     }
 
     pub(super) fn pid(&self) -> u32 {
@@ -217,14 +313,18 @@ impl WgEngine {
     }
 
     pub(super) fn exited(&mut self) -> bool {
-        !matches!(self.child.0.try_wait(), Ok(None))
+        self.failed || !matches!(self.child.0.try_wait(), Ok(None))
     }
 }
 
-impl Drop for WgEngine {
+impl Drop for Transport {
     fn drop(&mut self) {
         // Graceful close removes the adapter; `Running` kills the process if it hangs.
-        if !self.exited() && self.call(&json!({"op": "close"}), Duration::from_secs(10)).is_ok() {
+        if !self.exited()
+            && self
+                .call(&json!({"op": "close"}), Duration::from_secs(10))
+                .is_ok()
+        {
             let until = Instant::now() + Duration::from_secs(5);
             while !self.exited() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50));
@@ -340,7 +440,7 @@ impl WgSupervisor {
                 return self.control.record(
                     Outcome::RestartRequired,
                     None,
-                    "WireGuard is no longer configured for this device; stop WireGuard to remove wg0",
+                    "WireGuard is no longer configured for this device; stop WireGuard to release its private routes",
                 )
             }
             Err(e) => return self.control.record(Outcome::Failed, None, e),
@@ -387,7 +487,7 @@ pub(super) fn revision(config: &Value) -> String {
     out
 }
 
-/// Initial engine for a projection; shared by portable and service mode.
+/// Initial engine for the dedicated service.
 pub(super) fn launch(helper: &Path, config: &Value, uplink: Uplink) -> Result<(WgEngine, WgSpec, WgResult), String> {
     let spec = WgSpec::from_projection(config)?;
     let (engine, result) = WgEngine::start(helper, &spec, uplink, super::diagnostics::secrets(config))?;

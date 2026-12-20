@@ -28,10 +28,11 @@ client/                      Rust client workspace
     forward/http.rs          HTTP/1 explicit proxy on policy-authorized sockets (including CONNECT)
     http1.rs                 Bounded HTTP/1.1 framing shared by DoH and uplink-bound refresh
     refresh.rs               TUN-safe refresh control, DPAPI profile cache, uplink-bound HTTPS transport
+    network.rs               Per-broker typed leases for one portable Wintun helper
     wg.rs                    Native wireguard-go subprocess client and in-place reconfigure supervisor
     sniff/                   Pure HTTP Host / TLS SNI / QUIC Initial SNI parsers
     dns/                     FakeIP table, DoH transport, TTL response cache
-  capture/                   Go Wintun packet capture, native wireguard-go engine (`wgengine/`), and process lookup
+  capture/                   Go shared Wintun packet switch (`shared/`), native wireguard-go engine (`wgengine/`), and process lookup
   interconn-iced-ui/         Native GPU-accelerated desktop GUI (iced + wgpu)
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
   tests/                     Rust contract and integration tests
@@ -49,10 +50,12 @@ skills/type-driven-development/  Static type-contract engineering rules (Rust/Ha
 
 ### 2. Windows Portable Runtime Isolation (`client/src/v1/`)
 - **Self-contained folder**: Everything lives relative to `interconn-client.exe` (`bin/` for binaries, `data/` for preferences, encrypted DPAPI session, `runtime.lock`, `runtime-state.json`, and rolling JSONL logs under `data/logs/`).
-- **Independent subsystems**:
-  - **Forward** runs an isolated `sing-box` outbound core + Rust policy forwarder (`127.0.0.1:10808` mixed HTTP/SOCKS5 listener always active while Forward runs).
-  - **TUN Capture** (`marko-capture.exe`) connects to Forward over a dedicated loopback TCP+UDP bridge with a per-session ephemeral 48-hex secret. If TUN exits, Forward's mixed proxy and WireGuard stay up.
-  - **WireGuard** runs a native Go `wireguard-go` engine embedded in `marko-capture.exe --wg` (driven over JSONL stdin/stdout), creating an `InterconnWG` Wintun adapter (`wg0`) with incremental `winipcfg` address/route/MTU updates and `BindSocketToInterface4/6` uplink pinning. Peer, endpoint, AllowedIP, and uplink changes apply in place via UAPI `IpcSet` without tearing down `wg0`, and DDNS peer hosts are re-resolved over an uplink-bound bootstrap DoH dialer (updating endpoints only when DNS moves, preserving roaming). Stopping Forward keeps WireGuard connected.
+- **Portable client: independent controls, one adapter**:
+  - Forward runs a Rust policy forwarder, a local HTTP/SOCKS5 listener and an isolated `sing-box` core. None of these needs a virtual adapter by itself. The broker allocates a random `Interconn-<nonce>` name, not a device, before building the core configuration.
+  - [Network](../client/src/v1/network.rs) starts one `marko-capture.exe --shared` with inherited JSONL pipes on the first capture or WG lease. Each role can attach first. Only the last release closes the owned Wintun ring. A stale lease cannot detach a successor, even after PID reuse. Recovery records the common PID once. Failure of the shared process affects both roles, not the separate mixed listener.
+  - [Fabric](../client/capture/shared/fabric.go) classifies IP packets before gVisor. Active WG prefixes go only to the virtual `tun.Device` of wireguard-go. Other captured traffic goes to gVisor and the dedicated loopback TCP+UDP bridge with an ephemeral 48-hex secret. A reserved private destination without WG is dropped on this ring. This is not a firewall on other interfaces. Replies from the peer go to local overlay addresses on Wintun, including traffic to Windows listeners.
+  - [Layout](../client/capture/shared/plan.go) applies reversible IP Helper deltas by owned LUID. Host-length WG addresses do not implicitly own a subnet: AllowedIPs supply the routes. SkipAsSource excludes the synthetic capture address from normal source selection when that family has a WG address. Capture detach removes its own DNS and routes, not the peer session. Incompatible prefix changes require stopping Forward and refreshing both profiles.
+  - The dedicated `owned-wg` core outbound requires a matching live receipt and private IP, and binds the same random alias. The alias and prefixes participate in core identity. Outer UDP and bootstrap DoH stay pinned to the selected uplink. Peer and endpoint changes use in-place UAPI updates; unchanged DNS answers preserve roaming. The logical profile name `wg0` is not a portable adapter. The older separate service path still uses `--wg` with its own device.
 - **TUN-safe hot-reload, offline cache, and selectable refresh route (`refresh.rs`, `forward.rs`)**:
   - Background refresh (configurable `refresh_interval_secs`: default `60`, valid `0` for manual-only or `10..=86400`, hot-updated without restart) and manual `Reload` run even while TUN capture is active:
     - Policy/rule/node changes with the same `dial_identity` swap in place in memory without restarting `sing-box` or TUN.

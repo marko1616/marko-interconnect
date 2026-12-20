@@ -5,7 +5,7 @@
 **Interconn** 是 marko-interconnect 的簡稱，包含基於 **sing-box 1.14.2** 的個人配置發布服務與 Windows 綠色桌面客戶端。新檢出使用 [marko1616/marko-interconnect](https://github.com/marko1616/marko-interconnect)，舊本機目錄可能仍叫 `singbox-config-service`。
 
 - **配置發布服務端（`server/` + `cli.py`）**：以 Docker Compose 跑在 Linux 主機上，由現有 HTTPS 反向代理對外轉發。負責拉取多份 HTTPS 節點訂閱、做健康探測與節點重命名，並按設備下發 Android（SFA）與 Windows 配置。
-- **Windows 綠色桌面客戶端（`client/` + `client/interconn-iced-ui/`）**：解壓即用（`interconn-client.exe`），採用 GPU 加速的 `iced` 介面，所有配置、日誌與憑證都放在目錄內的 `data/`。支援同時開啟本地 HTTP/SOCKS5 代理（預設 `127.0.0.1:10808`）、可選的 TUN 系統接管（Wintun，連線面板顯示 TCP/UDP 程序名）以及獨立的 WireGuard 內網介面。
+- **Windows 綠色桌面客戶端（`client/` + `client/interconn-iced-ui/`）**：解壓即用（`interconn-client.exe`），採用 GPU 加速的 `iced` 介面，所有配置、日誌與憑證都放在目錄內的 `data/`。支援同時開啟本地 HTTP/SOCKS5 代理（預設 `127.0.0.1:10808`）、可選的 TUN 系統接管（Wintun，連線面板顯示 TCP/UDP 程序名）以及可獨立啟停的 WireGuard 內網。
 
 ## 目錄結構
 
@@ -42,7 +42,7 @@ git clone https://github.com/marko1616/marko-interconnect.git && cd marko-interc
 3. 按 **Connect & Verify → Start Interconn**。首次先關閉 System Capture，按[連通檢查](docs/windows-desktop.md)確認。
    - **本地 HTTP / SOCKS5 代理**：預設 `127.0.0.1:10808`（本機回環免驗證；開啟區域網共享時強制啟用驗證）。
    - **TUN 系統接管**：獨立開關（需 UAC），開啟時與本地代理並行運作，連線面板會即時顯示 TUN TCP / UDP 對應的程序名稱。
-   - **WireGuard 內網**：與 Forward 代理完全獨立啟停，停掉代理不會斷開內網。
+   - **WireGuard 內網**：與 Forward 獨立啟停，兩者共用一張 `Interconn-…` 網卡，不另建 `wg0`。停掉 Forward 會保留內網；只開本地代理則不建網卡。
 
 ## 相關文件
 

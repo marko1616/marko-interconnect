@@ -142,7 +142,7 @@ pub(super) fn checked_capture<T>(
 ) -> Result<T, &'static str> {
     probe(false).map_err(|_| "Pre-apply uplink probe failed; capture routes were not installed")?;
     let owned = start()?;
-    probe(true).map_err(|_| "Post-capture uplink probe failed; owned capture adapter was closed and routes restored")?;
+    probe(true).map_err(|_| "Post-capture uplink probe failed; capture was detached and its routes released")?;
     Ok(owned)
 }
 

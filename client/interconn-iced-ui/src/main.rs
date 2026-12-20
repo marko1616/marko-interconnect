@@ -831,7 +831,11 @@ impl InterconnApp {
                         self.pending_confirm = Some((
                             ConfirmAction::StopWg,
                             "Stop WireGuard Intranet?".into(),
-                            "Stopping WireGuard will safely stop Forward first and interrupt active intranet connections.".into(),
+                            if self.service_mode {
+                                "Stopping WireGuard will stop Forward first and interrupt active intranet connections."
+                            } else {
+                                "Active intranet connections will stop. Forward will keep running, but new requests to the private network will be blocked."
+                            }.into(),
                         ));
                         Task::none()
                     } else {
@@ -853,7 +857,11 @@ impl InterconnApp {
                 };
                 match action {
                     ConfirmAction::StopWg => {
-                        self.busy_label = Some("Stopping Forward and WireGuard...".into());
+                        self.busy_label = Some(if self.service_mode {
+                            "Stopping Forward and WireGuard..."
+                        } else {
+                            "Stopping WireGuard..."
+                        }.into());
                         self.spawn_portable_or_service("control", json!({"op": "stop_wg"}), "changed", false)
                     }
                     ConfirmAction::Recover => self.start_recover(),
@@ -2401,7 +2409,7 @@ impl InterconnApp {
                                     .size(13)
                                     .font(font_ui(Weight::Semibold)),
                                 text(if r.detail.is_empty() {
-                                    "WireGuard is no longer configured for this device; stop WireGuard to remove wg0."
+                                    "WireGuard is no longer configured for this device; stop WireGuard to release its private addresses."
                                 } else {
                                     &r.detail
                                 })

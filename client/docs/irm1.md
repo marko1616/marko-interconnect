@@ -97,7 +97,7 @@
 
 舊版的問題出在第二種情況。換核心時它新建一個 `Selection`，舊工作卻仍從另一個物件讀 A。這正是 [CFG-A2 排除的過期讀取](../../docs/modules/Configuration.lean#L529)。
 
-現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L931)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
+現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L952)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
 
 [舊 UDP 關聯](../src/v1/udp.rs#L313)不用重建。下一次規劃發現核心已換，就先清掉舊的轉發 socket。即使節點名稱、目的 IP 和埠都沒變，也不能把新的資料報送進舊核心。這不表示已建立的 TCP 會自動遷移。
 
@@ -111,7 +111,7 @@ cargo test --locked --test v1_windows irm1_first_match_matrix
 cargo test --locked --lib irm1_retired
 ```
 
-[第一項](../src/v1/flow.rs#L423)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2385)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+[第一項](../src/v1/flow.rs#L423)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2417)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
 
 另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
 
@@ -140,3 +140,9 @@ cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ig
 - [入口](../src/v1/forward/http.rs)由 Hyper 解析邊界，每個請求從未授權開始，通過 Basic（如啟用）和目標檢查才產出 Checked。未授權 407；格式錯誤不交給規劃器。上游只使用已連接的 socket，沒有 HTTP 客戶端自選 DNS、重試、重定向或連接池。去除代理憑據、逐跳欄位與 trailers；每方向只接受未編碼或單一 chunked 傳輸編碼。
 - OBS-A/C/D：單位是請求或已升級的隧道，不是整條 keep-alive 連線；一般 HTTP 的明示 authority 是目標，IP 不額外拾取被替換的 Host，Mixed 沒有進程證據。CONNECT 的升級緩衝屬於該隧道，僅在原嗅探範圍內使用。
 - CFG-A2、RR-A、RT-A、EX-A：每次重新 restore 和 plan；由原 Planner 取得成對的規則與撥號器，原順序、權限與拒絕不變。未增加跨端公理。[反例測試](../src/v1/forward/http/tests.rs)在同一 socket 更換目標、撤回 WG 狀態或省略第二次憑據，核對實際出站或拒絕；不能把第一次的允許當作後續授權。這是實作對照，不是 Windows 驅動或真實站點的可達性證明。
+
+### 可攜版共用介面審查
+
+- CFG-A2：撥號器身分納入本次執行的介面別名及私網前綴；[租約](../src/v1/network.rs)區分角色和程序世代。舊租約不能停止替代程序。前綴不一致時，[檢查](../capture/shared/plan.go)先於更改 peer。
+- OBS-A/C/D、RR-A、RT-A：WG 原始 IP 封包由[分流器](../capture/shared/fabric.go)在 gVisor 前交給 WG，不產生新的程序、域名或 DNS 來源。Mixed 請求仍逐次走原來的還原、規劃及拒絕流程。
+- EX-A：私網代理須匹配活動角色、上行和前綴，再綁定共用介面；WG 關閉時不能改走一般出口。這是 Windows 實作的限制，不是新增的 Lean 定理；其他網卡不受此處約束。[故障注入](../capture/shared/fabric_test.go)、[兩個真實 WG 端點的合成網路測試](../capture/shared/peer_test.go)及[程序協定測試](../src/v1/network/tests.rs)不替代 Windows 驅動實測。

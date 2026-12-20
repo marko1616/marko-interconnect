@@ -973,6 +973,7 @@ struct LiveReceipts {
     capture: Option<ProcessReceipt>,
     wg: Option<ProcessReceipt>,
     capture_adapter: Option<String>,
+    wg_adapter: Option<String>,
 }
 fn receipt_for(role: &str, pid: u32, fallback_image: &Path) -> ProcessReceipt {
     let id = marko_windows_selector_pipe::inspect_process(pid);
@@ -995,14 +996,24 @@ struct RunReceipts {
 }
 impl RunReceipts {
     fn write(&self, live: &LiveReceipts) -> Result<(), String> {
+        let mut children: Vec<_> = [&live.core, &live.capture, &live.wg]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        // The same PID may serve both roles; Recover must not stop it twice.
+        children.dedup_by_key(|r| r.pid);
         let state = RuntimeState {
             schema: 1,
             root_dir: self.root_dir.clone(),
             run_id: self.nonce.clone(),
             clean_exit: false,
             broker: Some(self.broker.clone()),
-            children: [&live.core, &live.capture, &live.wg].into_iter().flatten().cloned().collect(),
-            capture_adapter: live.capture_adapter.clone(),
+            children,
+            capture_adapter: live
+                .capture_adapter
+                .clone()
+                .or_else(|| live.wg_adapter.clone()),
         };
         let result = self.files.write(&state);
         diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "broker", "runtime_state.write",
@@ -1018,7 +1029,7 @@ struct Broker {
     receipts: Arc<RunReceipts>,
     forward: Option<Owned>,
     wg: Option<Owned>,
-    wg_adapters: Vec<String>,
+    network: Arc<crate::v1::network::Network>,
     wg_receipt: Arc<Mutex<Option<Vec<u8>>>>,
     live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
@@ -1064,24 +1075,8 @@ impl Broker {
         if res.is_ok() {
             let mut live = self.live.lock().map_err(error)?;
             live.wg = None;
+            live.wg_adapter = None;
             self.receipts.write(&live)?;
-        }
-        let adapters: Vec<String> = self.wg_adapters.drain(..).collect();
-        if !adapters.is_empty()
-            && marko_windows_selector_pipe::system::is_administrator().unwrap_or(false)
-        {
-            for name in adapters {
-                if is_wg_adapter_name(&name) {
-                    if let Err(e) = remove_wintun_adapter(&name) {
-                        diagnostics::event(
-                            "WARN",
-                            "wg",
-                            "adapter.cleanup_failed",
-                            format!("Could not remove Wintun adapter {name} after stop: {e}"),
-                        );
-                    }
-                }
-            }
         }
         res
     }
@@ -1142,7 +1137,7 @@ impl Broker {
         let spec_check = crate::v1::wg::WgSpec::from_projection(&config)?;
         drop(spec_check);
         let mut t = topology(&payload("marko-capture.exe")?)?;
-        let mut endpoint_names = Vec::new();
+        // Legacy wg0 collision / verified orphan migration only. New sessions use the shared NIC.
         let own_pids: Vec<u32> = self
             .live
             .lock()
@@ -1153,9 +1148,6 @@ impl Broker {
             .as_array()
             .ok_or("WG endpoints missing")?
         {
-            if let Some(ep_name) = ep["name"].as_str() {
-                endpoint_names.push(ep_name.to_owned());
-            }
             if let Some(existing) = t["adapters"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|a| a["name"] == ep["name"]))
@@ -1229,7 +1221,7 @@ impl Broker {
         let link = self.core_link.clone();
         let (commands, inbox) = mpsc::channel();
         self.wg_commands = Some(commands);
-        self.wg_adapters = endpoint_names;
+        let network = self.network.clone();
         self.wg = Some(spawn(move |stop, ready| {
             struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
             impl Drop for Clear {
@@ -1239,17 +1231,20 @@ impl Broker {
                     }
                     if let Ok(mut l) = self.1.lock() {
                         l.wg = None;
+                        l.wg_adapter = None;
                     }
                 }
             }
             let _clear = Clear(shared.clone(), live.clone());
-            let (engine, spec, result) = crate::v1::wg::launch(&helper, &config, b.wg_uplink())?;
+            let (engine, spec, result) =
+                crate::v1::wg::launch_shared(&network, &helper, &config, b.wg_uplink())?;
             diagnostics::event(
                 "INFO",
                 "wg",
                 "engine.ready",
                 format!(
-                    "wg0 up on ifIndex {} (luid={}, changed={}, pending peers: {})",
+                    "WireGuard up on {} ifIndex {} (luid={}, changed={}, pending peers: {})",
+                    network.name(),
                     result.if_index,
                     result.luid,
                     result.changed,
@@ -1258,6 +1253,7 @@ impl Broker {
             );
             if let Ok(mut l) = live.lock() {
                 l.wg = Some(receipt_for("wg", engine.pid(), &helper));
+                l.wg_adapter = Some(network.name().to_owned());
                 let _ = receipts.write(&l);
             }
             *shared.lock().map_err(|_| "WG receipt unavailable")? = Some(receipt);
@@ -1364,7 +1360,7 @@ impl Broker {
         let mut pair = pair
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
-        pair.wg_check = Some(b.portable_wg_check(self.wg_receipt.clone()));
+        pair.wg_check = Some(b.portable_wg_check(self.network.clone(), self.wg_receipt.clone()));
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
         self.refresh.reset(
@@ -1594,7 +1590,7 @@ impl Broker {
                     .map(|l| {
                         (
                             f_running && tun_enabled && l.capture.is_some(),
-                            l.capture_adapter.clone(),
+                            l.capture_adapter.clone().or_else(|| l.wg_adapter.clone()),
                         )
                     })
                     .unwrap_or((false, None));
@@ -1681,7 +1677,11 @@ impl Broker {
                 self.stop_forward()?;
                 Ok(json!("Forward stopped; portable WireGuard kept running"))
             }
-            Request::StopWg | Request::StopAll => {
+            Request::StopWg => {
+                self.stop_wg()?;
+                Ok(json!("WireGuard stopped; Forward state unchanged"))
+            }
+            Request::StopAll => {
                 self.stop_all()?;
                 Ok(json!("Portable instance stopped; no Windows services or other folders were modified"))
             }
@@ -1814,7 +1814,7 @@ impl Broker {
                     ));
                 }
                 let msg = if changed && was_w {
-                    "Applied settings; WireGuard outer UDP was re-pinned in place without dropping wg0"
+                    "Applied settings; WireGuard outer UDP was re-pinned in place without dropping the shared adapter"
                 } else {
                     "Applied profile, uplink, mixed listener, TUN capture, and refresh route settings"
                 };
@@ -1943,7 +1943,7 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         receipts: Arc::new(RunReceipts { files: files.clone(), root_dir: root.to_string_lossy().into_owned(), nonce: nonce.into(), broker: broker_receipt }),
         forward: None,
         wg: None,
-        wg_adapters: Vec::new(),
+        network: crate::v1::network::Network::new()?,
         wg_receipt: Arc::new(Mutex::new(None)),
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,

@@ -18,13 +18,17 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+	"marko.local/capture/shared"
 	"marko.local/capture/topology"
 	"marko.local/capture/wgengine"
 )
 
 // wgPlatform creates wireguard-go devices on Wintun (wintun.dll next to this
 // executable) and DoH resolvers whose sockets are pinned to the uplink.
-type wgPlatform struct{ logf func(string, ...any) }
+type wgPlatform struct {
+	logf    func(string, ...any)
+	network *sharedSession
+}
 
 type wgDevice struct {
 	tun   tun.Device
@@ -46,17 +50,27 @@ func (p wgPlatform) Open(name string, mtu int) (wgengine.Device, error) {
 			windows.CloseHandle(lease)
 		}
 	}()
-	tun.WintunTunnelType = "InterconnWG"
-	t, err := tun.CreateTUN(name, mtu)
-	if err != nil {
-		return nil, err
+	var t tun.Device
+	var luid winipcfg.LUID
+	if p.network != nil {
+		t, err = p.network.Open(name, mtu)
+		if err != nil {
+			return nil, err
+		}
+		luid = p.network.luid
+	} else {
+		tun.WintunTunnelType = "InterconnWG"
+		t, err = tun.CreateTUN(name, mtu)
+		if err != nil {
+			return nil, err
+		}
+		native, ok := t.(*tun.NativeTun)
+		if !ok {
+			t.Close()
+			return nil, errors.New("unexpected TUN implementation")
+		}
+		luid = winipcfg.LUID(native.LUID())
 	}
-	native, ok := t.(*tun.NativeTun)
-	if !ok {
-		t.Close()
-		return nil, errors.New("unexpected TUN implementation")
-	}
-	luid := winipcfg.LUID(native.LUID())
 	row, err := luid.Interface()
 	if err != nil {
 		t.Close()
@@ -72,16 +86,17 @@ func (p wgPlatform) Open(name string, mtu int) (wgengine.Device, error) {
 }
 
 func (d *wgDevice) IpcSet(uapi string) error {
-	if err := d.dev.IpcSet(uapi); err != nil {
-		return err
-	}
-	// The first configuration brings the device up; later calls are no-ops here.
-	return d.dev.Up()
+	return d.dev.IpcSet(uapi)
 }
 
 func (d *wgDevice) IpcGet() (string, error) { return d.dev.IpcGet() }
 
 func (d *wgDevice) BindUplink(up wgengine.Uplink) error {
+	// Open the sockets with no peers yet. Even an immediate keepalive
+	// from the first peer must use the selected uplink, not capture.
+	if err := d.dev.Up(); err != nil {
+		return fmt.Errorf("open WG transport: %w", err)
+	}
 	b, ok := d.bind.(conn.BindSocketToInterface)
 	if !ok {
 		return errors.New("WireGuard bind cannot be pinned to an interface")
@@ -108,6 +123,13 @@ func ignoreMissing(err error) error {
 		return nil
 	}
 	return err
+}
+
+func (d *wgDevice) ConfigureNetwork(before, after wgengine.Network) error {
+	if port, ok := d.tun.(*shared.Port); ok {
+		return port.Configure(after)
+	}
+	return wgengine.ConfigureIndependent(d, before, after)
 }
 
 func (d *wgDevice) AddAddress(p netip.Prefix) error {
@@ -151,7 +173,7 @@ func (d *wgDevice) SetMTU(mtu int) error {
 func (d *wgDevice) Identity() (uint64, uint32) { return uint64(d.luid), d.idx }
 
 func (d *wgDevice) Close() error {
-	d.dev.Close() // closes the TUN, which removes the Wintun adapter
+	d.dev.Close() // in portable mode this closes only the WireGuard port
 	return windows.CloseHandle(d.lease)
 }
 

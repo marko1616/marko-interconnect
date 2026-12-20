@@ -21,7 +21,12 @@ const NODE_TYPES: &[&str] = &[
     "naive",
 ];
 
-pub(super) type WgCheck = std::sync::Arc<dyn Fn(&Policy) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub(super) struct WgCheck {
+    pub(super) owns: std::sync::Arc<dyn Fn(&Policy) -> bool + Send + Sync>,
+    #[cfg(any(windows, test))]
+    pub(super) network: std::sync::Arc<super::network::Network>,
+}
 #[derive(Clone)]
 pub struct Pair {
     pub(super) wg_check: Option<WgCheck>,
@@ -175,9 +180,22 @@ impl Pair {
     #[cfg(any(windows, test))]
     pub(super) fn dial_identity(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
-        Sha256::digest(self.projection.to_string().as_bytes()).into()
+        let mut hash = Sha256::new();
+        hash.update(self.projection.to_string().as_bytes());
+        if let Some(check) = &self.wg_check {
+            hash.update(check.network.name());
+            for prefix in self.policy.private_prefixes() {
+                hash.update([0]);
+                hash.update(prefix);
+            }
+        }
+        hash.finalize().into()
     }
     pub fn same_dial(&self, other: &Self) -> bool {
+        #[cfg(any(windows, test))]
+        if self.wg_check.is_some() || other.wg_check.is_some() {
+            return self.dial_identity() == other.dial_identity();
+        }
         self.projection == other.projection
     }
     pub fn prepare_dial(&self, port: NonZeroU16) -> Result<Dial, &'static str> {
@@ -205,12 +223,17 @@ impl Pair {
             return Err("dial has no authenticated nodes");
         }
         let mut config = self.projection.clone();
-        let prefixes = self.policy.private_prefixes();
-        if self.wg_check.is_some() && !prefixes.is_empty() {
+        #[cfg(any(windows, test))]
+        if let Some(check) = self
+            .wg_check
+            .as_ref()
+            .filter(|_| !self.policy.private_prefixes().is_empty())
+        {
+            let prefixes = self.policy.private_prefixes();
             let user = random_token()?;
             let password = random_token()?;
             config["outbounds"].as_array_mut().ok_or("missing outbounds")?.push(
-                json!({"type":"direct","tag":"owned-wg","bind_interface":"wg0"}));
+                json!({"type":"direct","tag":"owned-wg","bind_interface":check.network.name()}));
             rules.push(json!({"auth_user":[user],"ip_cidr":prefixes,"action":"route","outbound":"owned-wg"}));
             wire_users.push(json!({"username":user,"password":password}));
             users.insert("owned-wg".into(),(user,password));

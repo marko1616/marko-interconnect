@@ -119,6 +119,7 @@ type uplink struct {
 
 // Only this live CreateAdapter handle owns cleanup. Never open/adopt old adapters.
 type ring struct {
+	luid             uint64
 	dll              *windows.LazyDLL
 	adapter, session uintptr
 	event            windows.Handle
@@ -179,64 +180,81 @@ func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string
 			return nil, "", fmt.Errorf("capture address collision")
 		}
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, "", err
-	}
-	r := &ring{dll: windows.NewLazyDLL(filepath.Join(filepath.Dir(exe), "wintun.dll"))}
-	if err = r.dll.Load(); err != nil {
-		return nil, "", err
-	}
-	procCreate, err := resolveProc(r.dll, "WintunCreateAdapter")
-	if err != nil {
-		return nil, "", err
-	}
-	procStartSession, err := resolveProc(r.dll, "WintunStartSession")
-	if err != nil {
-		return nil, "", err
-	}
-	procGetEvent, err := resolveProc(r.dll, "WintunGetReadWaitEvent")
-	if err != nil {
-		return nil, "", err
-	}
-	procGetLUID, err := resolveProc(r.dll, "WintunGetAdapterLUID")
-	if err != nil {
-		return nil, "", err
-	}
-	if r.procReceive, err = resolveProc(r.dll, "WintunReceivePacket"); err != nil {
-		return nil, "", err
-	}
-	if r.procRelease, err = resolveProc(r.dll, "WintunReleaseReceivePacket"); err != nil {
-		return nil, "", err
-	}
-	if r.procAllocSend, err = resolveProc(r.dll, "WintunAllocateSendPacket"); err != nil {
-		return nil, "", err
-	}
-	if r.procSend, err = resolveProc(r.dll, "WintunSendPacket"); err != nil {
-		return nil, "", err
-	}
-	if r.procEndSession, err = resolveProc(r.dll, "WintunEndSession"); err != nil {
-		return nil, "", err
-	}
-	if r.procCloseAdapter, err = resolveProc(r.dll, "WintunCloseAdapter"); err != nil {
-		return nil, "", err
-	}
-
 	nonce := make([]byte, 16)
 	if _, err = rand.Read(nonce); err != nil {
 		return nil, "", err
 	}
 	name := "Interconn-" + hex.EncodeToString(nonce)
+	r, err := createRing(name)
+	if err != nil {
+		return nil, "", err
+	}
+	if egress != "" {
+		if _, err = capture.CompleteOwned(r, func() error { return configureAdapterIPAndRoutes(r.luid, routes, u.IPv4, u.IPv6) }); err != nil {
+			return nil, "", err
+		}
+	}
+	return r, name, nil
+}
+
+// createRing never opens or adopts an existing interface.
+func createRing(name string) (*ring, error) {
+	if !topology.IsOwnedCaptureAdapterName(name) || !strings.HasPrefix(name, "Interconn-") {
+		return nil, fmt.Errorf("invalid capture adapter name")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	r := &ring{dll: windows.NewLazyDLL(filepath.Join(filepath.Dir(exe), "wintun.dll"))}
+	if err = r.dll.Load(); err != nil {
+		return nil, err
+	}
+	procCreate, err := resolveProc(r.dll, "WintunCreateAdapter")
+	if err != nil {
+		return nil, err
+	}
+	procStartSession, err := resolveProc(r.dll, "WintunStartSession")
+	if err != nil {
+		return nil, err
+	}
+	procGetEvent, err := resolveProc(r.dll, "WintunGetReadWaitEvent")
+	if err != nil {
+		return nil, err
+	}
+	procGetLUID, err := resolveProc(r.dll, "WintunGetAdapterLUID")
+	if err != nil {
+		return nil, err
+	}
+	if r.procReceive, err = resolveProc(r.dll, "WintunReceivePacket"); err != nil {
+		return nil, err
+	}
+	if r.procRelease, err = resolveProc(r.dll, "WintunReleaseReceivePacket"); err != nil {
+		return nil, err
+	}
+	if r.procAllocSend, err = resolveProc(r.dll, "WintunAllocateSendPacket"); err != nil {
+		return nil, err
+	}
+	if r.procSend, err = resolveProc(r.dll, "WintunSendPacket"); err != nil {
+		return nil, err
+	}
+	if r.procEndSession, err = resolveProc(r.dll, "WintunEndSession"); err != nil {
+		return nil, err
+	}
+	if r.procCloseAdapter, err = resolveProc(r.dll, "WintunCloseAdapter"); err != nil {
+		return nil, err
+	}
+
 	n, _ := windows.UTF16PtrFromString(name)
 	kind, _ := windows.UTF16PtrFromString("InterconnForward")
 	adapter, _, callErr := syscall.SyscallN(procCreate, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), 0)
 	runtime.KeepAlive(n)
 	runtime.KeepAlive(kind)
 	if adapter == 0 {
-		return nil, "", callErr
+		return nil, callErr
 	}
 	r.adapter = adapter
-	fail := func(e error) (io.ReadWriteCloser, string, error) { r.Close(); return nil, "", e }
+	fail := func(e error) (*ring, error) { r.Close(); return nil, e }
 
 	session, _, callErr := syscall.SyscallN(procStartSession, r.adapter, 0x800000)
 	if session == 0 {
@@ -250,21 +268,14 @@ func openRing(egress string, private []netip.Prefix) (io.ReadWriteCloser, string
 	}
 	r.event = windows.Handle(event)
 
-	if egress != "" {
-		if _, err = capture.CompleteOwned(r, func() error {
-			var luid uint64
-			_, _, _ = syscall.SyscallN(procGetLUID, r.adapter, uintptr(unsafe.Pointer(&luid)))
-			runtime.KeepAlive(&luid)
-			if luid == 0 {
-				return fmt.Errorf("WintunGetAdapterLUID returned zero LUID")
-			}
-			return configureAdapterIPAndRoutes(luid, routes, u.IPv4, u.IPv6)
-		}); err != nil {
-			return nil, "", err
-		}
+	var luid uint64
+	_, _, _ = syscall.SyscallN(procGetLUID, r.adapter, uintptr(unsafe.Pointer(&luid)))
+	runtime.KeepAlive(&luid)
+	if luid == 0 {
+		return fail(fmt.Errorf("WintunGetAdapterLUID returned zero LUID"))
 	}
-	// On route failure CloseAdapter removes only this freshly created interface.
-	return r, name, nil
+	r.luid = luid
+	return r, nil
 }
 
 func isOwnedAdapterName(name string) bool {

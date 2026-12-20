@@ -203,7 +203,7 @@ pub(super) fn plan_resolved(
             policy.hosts(d).and_then(|v| v.first()).copied(),
         ),
     };
-    let owned = || dial.wg_check.as_ref().is_some_and(|check| check(policy));
+    let owned = || dial.wg_check.as_ref().is_some_and(|check| (check.owns)(policy));
     let decision = policy.decide(
         Context {
             domain,

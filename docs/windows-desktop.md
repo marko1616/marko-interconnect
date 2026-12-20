@@ -29,7 +29,7 @@ Stop Forward and WireGuard, exit the application and keep the old folder intact.
 
 ## Local Proxy, TUN Capture, and WireGuard
 
-All three layers are cleanly separated:
+The local proxy, system capture and WireGuard have separate controls. The last two share a single Windows network adapter.
 
 - **Local HTTP / SOCKS5 Proxy (always on while Forward runs)**
   - HTTP/1.0 and 1.1: plain HTTP uses an absolute URL, HTTPS uses CONNECT. Each new request on a reused HTTP connection is authenticated and routed separately. WebSocket upgrades, streamed bodies and chunked uploads are supported. Do not send proxy credentials as origin credentials.
@@ -38,18 +38,31 @@ All three layers are cleanly separated:
   - **Allow LAN sharing (non-loopback)** is off by default and requires proxy authentication.
   - Use **Copy Proxy URL** to copy active `http://` and `socks5://` endpoints.
 - **TUN System Capture (optional, requires UAC)**
-  - When **OFF**: apps must configure a proxy pointing at the local HTTP/SOCKS5 listener.
+  - When **OFF**: use the local HTTP/SOCKS5 listener for Forward. WireGuard still routes configured intranet addresses when running.
   - When **ON**: system traffic is captured through an instance-owned Wintun adapter (`Interconn-<nonce>`) while the local HTTP/SOCKS5 proxy stays active at the same time.
-  - Stopping restores normal routing; no OS-level kill switch is installed.
-- **WireGuard Intranet (independent)**
-  - Runs a native Go `wireguard-go` engine inside `marko-capture.exe --wg` (no second `sing-box.exe`), managing a Wintun adapter named `wg0` (tunnel type: `InterconnWG`).
-  - On confirmed Windows sign-out or shutdown the WG and Forward TUN helpers independently close their own adapters. Cancelling shutdown leaves them running. A forced power cut can still interrupt cleanup.
-  - For a down wg0, Start checks the network GUID, Wintun name and InterconnWG Tunnel PnP identity before requesting single-device removal. It waits for Windows to retire the interface. An active, foreign or replaced interface is not a cleanup target. If blocked, check the displayed device evidence and stop the owning VPN before retrying; do not delete a device by alias alone.
-  - Compatible peer, endpoint, route and uplink changes update `wg0` in place. The engine re-resolves DDNS peer names over the bound uplink. Stopping Forward leaves WireGuard running; an existing SSH session still depends on peer reachability.
+  - Stopping capture removes its general routes and DNS. This is not a system-wide kill switch.
+- **WireGuard Intranet (independent, requires UAC)**
+  - The first of WireGuard or capture creates a single `Interconn-<nonce>` Wintun adapter. Starting the other reuses it. WireGuard alone still needs this adapter for the Windows intranet address and inbound traffic. Neither running means no adapter is required. `wg0` remains a profile name; portable mode no longer creates a second adapter under that name.
+  - `marko-capture.exe --shared` runs wireguard-go. Private IP packets enter the tunnel before general capture. Peer and uplink changes normally apply in place; DDNS refresh uses the pinned uplink. If the private prefixes change, stop Forward, reload WireGuard, then restart Forward with the matching profile.
+  - Stop Forward to keep WireGuard and its existing sessions, subject to peer reachability. Stop WireGuard to withdraw private access: the mixed proxy rejects new private requests; capture does not forward reserved private packets to the general proxy. Existing connections using a removed local address may need to reconnect.
+  - The last stop or confirmed Windows sign-out closes the adapter. Cancelling shutdown leaves it running. A forced shutdown may leave a stale device. On upgrade, exit the old client first. A down legacy `wg0` is eligible for migration cleanup only after the previous product, GUID and exact device identity are verified. Never delete an adapter by alias alone.
+  - A shared helper crash affects **both** roles. Check WireGuard and restart it if needed, even if capture retries successfully. Use **Recover** for a verified orphan, not for a running VPN.
 - **Hot-Reload & Offline Startup Cache**
   - Config refreshes automatically on a configurable interval (default **60 seconds**, adjustable in **Settings** from `10` to `86400` seconds or `0` for manual-only; applies live without restart) even with TUN capture active, or immediately via **Reload Config** on the Dashboard or Proxies page.
   - Rule/node updates apply in place; outbound/dial changes stage and verify a new `sing-box` core before swapping without touching TUN or Wintun; private-network prefix changes prompt a Forward restart instead of silently mutating TUN routes.
   - The last verified profile is stored DPAPI-encrypted inside `data/profile-cache/` so Forward can still start offline if the publisher is temporarily unreachable.
+
+### Check the shared adapter and plain HTTP proxy
+
+With WireGuard running, check a known internal HTTP URL, then repeat through the mixed proxy with TUN off and on. In PowerShell, substitute your actual port and a URL served by your own peer. For example, in the default loopback mode:
+
+```powershell
+Get-NetAdapter -IncludeHidden | Where-Object Name -Like 'Interconn-*'
+curl.exe --noproxy "*" --max-time 10 -o NUL -w "%{http_code}" http://10.77.0.1:8123/map/0
+curl.exe --noproxy "no-bypass.invalid" --proxy http://127.0.0.1:10808 --max-time 10 -o NUL -w "%{http_code}" http://10.77.0.1:8123/map/0
+```
+
+Expect the same application response and one active adapter. A proxy 407 requires credentials. A proxy 403 for this private address calls for checking WG status, allowed prefixes and the selected profile. If both paths fail, check the peer, server listener and firewall. Stop Forward and check direct access again; stop WireGuard last to check adapter removal. To test the inverse order, keep Forward running and stop WireGuard: a new private proxy request must not reach the peer.
 
 ## Dashboard, Proxies, Traffic, Logs, and Settings
 
