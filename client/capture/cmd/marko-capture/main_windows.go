@@ -33,7 +33,7 @@ func run(input *bufio.Reader) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	capture.WatchLogLevel(ctx)
+	capture.EnableFlowEvents()
 	var auth *proxy.Auth
 	if config.Password != "" {
 		user := config.Username

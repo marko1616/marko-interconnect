@@ -50,7 +50,7 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 			// Log at powers of two to expose saturation without logging each drop.
 			n := dropped.Add(1)
 			if n&(n-1) == 0 {
-				note(1, 0, event, netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprintf("dropped_%d", n), 0)
+				note(0, event, netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprintf("dropped_%d", n), 0)
 			}
 			return true
 		}
@@ -67,7 +67,7 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					note(1, 0, "udp_flow_panic", netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprint(r), 0)
+					note(0, "udp_flow_panic", netip.AddrPortFrom(dest, id.LocalPort), time.Now(), fmt.Sprint(r), 0)
 				}
 			}()
 			defer func() { <-slots }()

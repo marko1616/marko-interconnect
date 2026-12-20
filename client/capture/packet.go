@@ -77,10 +77,10 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		}
 		flow := nextFlow.Add(1)
 		started := time.Now()
-		note(2, flow, "tcp_intercept", target, started, "", 0)
+		note(flow, "tcp_intercept", target, started, "", 0)
 		for _, prefix := range excluded {
 			if prefix.Contains(dest) {
-				note(1, flow, "excluded_prefix", target, started, "", 0)
+				note(flow, "excluded_prefix", target, started, "", 0)
 				r.Complete(true)
 				return
 			}
@@ -88,7 +88,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		var wait waiter.Queue
 		endpoint, e := r.CreateEndpoint(&wait)
 		if e != nil {
-			note(1, flow, "local_endpoint_failed", target, started, "", 0)
+			note(flow, "local_endpoint_failed", target, started, "", 0)
 			r.Complete(true)
 			return
 		}
@@ -97,7 +97,7 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					note(1, flow, "tcp_flow_panic", target, started, fmt.Sprint(r), 0)
+					note(flow, "tcp_flow_panic", target, started, fmt.Sprint(r), 0)
 				}
 			}()
 			defer client.Close()
@@ -131,10 +131,10 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 				case strings.Contains(err.Error(), "unknown error "):
 					outcome = "socks_connect_reply_failure"
 				}
-				note(1, flow, outcome, target, started, "", 0)
+				note(flow, outcome, target, started, "", 0)
 				return
 			}
-			note(2, flow, "socks_connected", target, started, "", 0)
+			note(flow, "socks_connected", target, started, "", 0)
 			defer uplink.Close()
 			stop := context.AfterFunc(ctx, func() { client.Close(); uplink.Close() })
 			defer stop()
@@ -142,13 +142,13 @@ func newWithStack(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth,
 			go func() {
 				defer close(done)
 				n, _ := io.Copy(uplink, client)
-				note(2, flow, "copy_finished", target, started, "upload", n)
+				note(flow, "copy_finished", target, started, "upload", n)
 				if u, ok := uplink.(*net.TCPConn); ok {
 					u.CloseWrite()
 				}
 			}()
 			n, _ := io.Copy(client, uplink)
-			note(2, flow, "copy_finished", target, started, "download", n)
+			note(flow, "copy_finished", target, started, "download", n)
 			client.Close()
 			uplink.Close()
 			<-done

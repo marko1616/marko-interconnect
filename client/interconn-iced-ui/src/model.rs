@@ -332,7 +332,6 @@ impl LogEntry {
 pub struct DebugProcessItem {
     pub pid: u32,
     pub name: String,
-    pub path: String,
     pub owned_folder: bool,
     pub elevated: bool,
     pub tracked: bool,
@@ -345,7 +344,6 @@ pub struct DebugAdapterItem {
     pub name: String,
     pub index: u64,
     pub up: bool,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -363,7 +361,6 @@ impl DebugInspectReport {
                     .map(|p| DebugProcessItem {
                         pid: p["pid"].as_u64().unwrap_or(0) as u32,
                         name: p["name"].as_str().unwrap_or("").to_owned(),
-                        path: p["path"].as_str().unwrap_or("").to_owned(),
                         owned_folder: p["owned_folder"].as_bool().unwrap_or(false),
                         elevated: p["elevated"].as_bool().unwrap_or(false),
                         tracked: p["tracked"].as_bool().unwrap_or(false),
@@ -381,7 +378,6 @@ impl DebugInspectReport {
                         name: a["name"].as_str().unwrap_or("").to_owned(),
                         index: a["index"].as_u64().unwrap_or(0),
                         up: a["up"].as_bool().unwrap_or(false),
-                        reason: a["reason"].as_str().unwrap_or("").to_owned(),
                     })
                     .collect()
             })

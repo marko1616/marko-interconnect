@@ -589,7 +589,6 @@ pub fn overlay_scrollable(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> 
             container: container::Style::default(),
             vertical_rail: make_rail(v_color),
             horizontal_rail: make_rail(h_color),
-            gap: None,
         }
     }
 }

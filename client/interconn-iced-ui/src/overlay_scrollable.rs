@@ -1,25 +1,6 @@
-//! Scrollables let users navigate an endless amount of content with a scrollbar.
-//!
-//! # Example
-//! ```text
-//! # mod iced { pub mod widget { pub use iced_widget::*; } }
-//! # pub type State = ();
-//! # pub type Element<'a, Message> = iced_widget::core::Element<'a, Message, iced_widget::Theme, iced_widget::Renderer>;
-//! use iced::widget::{column, scrollable, vertical_space};
-//!
-//! enum Message {
-//!     // ...
-//! }
-//!
-//! fn view(state: &State) -> Element<'_, Message> {
-//!     scrollable(column![
-//!         "Scroll me!",
-//!         vertical_space().height(3000),
-//!         "You did it!",
-//!     ]).into()
-//! }
-//! ```
-#![allow(dead_code)]
+//! Single-axis overlay derived from iced_widget 0.13.4's scrollable.
+//! The thumb fades above the content; it never reserves layout space.
+
 use iced::advanced::layout;
 use iced::advanced::overlay;
 use iced::advanced::renderer;
@@ -52,28 +33,7 @@ where
 
 pub use operation::scrollable::{AbsoluteOffset, RelativeOffset};
 
-/// A widget that can vertically display an infinite amount of content with a
-/// scrollbar.
-///
-/// # Example
-/// ```text
-/// # mod iced { pub mod widget { pub use iced_widget::*; } }
-/// # pub type State = ();
-/// # pub type Element<'a, Message> = iced_widget::core::Element<'a, Message, iced_widget::Theme, iced_widget::Renderer>;
-/// use iced::widget::{column, scrollable, vertical_space};
-///
-/// enum Message {
-///     // ...
-/// }
-///
-/// fn view(state: &State) -> Element<'_, Message> {
-///     scrollable(column![
-///         "Scroll me!",
-///         vertical_space().height(3000),
-///         "You did it!",
-///     ]).into()
-/// }
-/// ```
+/// Scroll one axis with a fading overlay rail.
 #[allow(missing_debug_implementations)]
 pub struct Scrollable<
     'a,
@@ -158,12 +118,6 @@ where
         self
     }
 
-    /// Sets the width of the [`Scrollable`].
-    pub fn width(mut self, width: impl Into<Length>) -> Self {
-        self.width = width.into();
-        self
-    }
-
     /// Sets the height of the [`Scrollable`].
     pub fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
@@ -178,69 +132,6 @@ where
         self
     }
 
-    /// Anchors the vertical [`Scrollable`] direction to the top.
-    pub fn anchor_top(self) -> Self {
-        self.anchor_y(Anchor::Start)
-    }
-
-    /// Anchors the vertical [`Scrollable`] direction to the bottom.
-    pub fn anchor_bottom(self) -> Self {
-        self.anchor_y(Anchor::End)
-    }
-
-    /// Anchors the horizontal [`Scrollable`] direction to the left.
-    pub fn anchor_left(self) -> Self {
-        self.anchor_x(Anchor::Start)
-    }
-
-    /// Anchors the horizontal [`Scrollable`] direction to the right.
-    pub fn anchor_right(self) -> Self {
-        self.anchor_x(Anchor::End)
-    }
-
-    /// Sets the [`Anchor`] of the horizontal direction of the [`Scrollable`], if applicable.
-    pub fn anchor_x(mut self, alignment: Anchor) -> Self {
-        match &mut self.direction {
-            Direction::Horizontal(horizontal)
-            | Direction::Both { horizontal, .. } => {
-                horizontal.alignment = alignment;
-            }
-            Direction::Vertical { .. } => {}
-        }
-
-        self
-    }
-
-    /// Sets the [`Anchor`] of the vertical direction of the [`Scrollable`], if applicable.
-    pub fn anchor_y(mut self, alignment: Anchor) -> Self {
-        match &mut self.direction {
-            Direction::Vertical(vertical)
-            | Direction::Both { vertical, .. } => {
-                vertical.alignment = alignment;
-            }
-            Direction::Horizontal { .. } => {}
-        }
-
-        self
-    }
-
-    /// Embeds the [`Scrollbar`] into the [`Scrollable`], instead of floating on top of the
-    /// content.
-    ///
-    /// The `spacing` provided will be used as space between the [`Scrollbar`] and the contents
-    /// of the [`Scrollable`].
-    pub fn spacing(mut self, new_spacing: impl Into<Pixels>) -> Self {
-        match &mut self.direction {
-            Direction::Horizontal(scrollbar)
-            | Direction::Vertical(scrollbar) => {
-                scrollbar.spacing = Some(new_spacing.into().0);
-            }
-            Direction::Both { .. } => {}
-        }
-
-        self
-    }
-
     /// Sets the style of this [`Scrollable`].
     #[must_use]
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self
@@ -248,13 +139,6 @@ where
         Theme::Class<'a>: From<StyleFn<'a, Theme>>,
     {
         self.class = (Box::new(style) as StyleFn<'a, Theme>).into();
-        self
-    }
-
-    /// Sets the style class of the [`Scrollable`].
-    #[must_use]
-    pub fn class(mut self, class: impl Into<Theme::Class<'a>>) -> Self {
-        self.class = class.into();
         self
     }
 }
@@ -266,13 +150,6 @@ pub enum Direction {
     Vertical(Scrollbar),
     /// Horizontal scrolling
     Horizontal(Scrollbar),
-    /// Both vertical and horizontal scrolling
-    Both {
-        /// The properties of the vertical scrollbar.
-        vertical: Scrollbar,
-        /// The properties of the horizontal scrollbar.
-        horizontal: Scrollbar,
-    },
 }
 
 impl Direction {
@@ -280,7 +157,6 @@ impl Direction {
     pub fn horizontal(&self) -> Option<&Scrollbar> {
         match self {
             Self::Horizontal(scrollbar) => Some(scrollbar),
-            Self::Both { horizontal, .. } => Some(horizontal),
             Self::Vertical(_) => None,
         }
     }
@@ -289,27 +165,8 @@ impl Direction {
     pub fn vertical(&self) -> Option<&Scrollbar> {
         match self {
             Self::Vertical(scrollbar) => Some(scrollbar),
-            Self::Both { vertical, .. } => Some(vertical),
             Self::Horizontal(_) => None,
         }
-    }
-
-    fn align(&self, delta: Vector) -> Vector {
-        let horizontal_alignment =
-            self.horizontal().map(|p| p.alignment).unwrap_or_default();
-
-        let vertical_alignment =
-            self.vertical().map(|p| p.alignment).unwrap_or_default();
-
-        let align = |alignment: Anchor, delta: f32| match alignment {
-            Anchor::Start => delta,
-            Anchor::End => -delta,
-        };
-
-        Vector::new(
-            align(horizontal_alignment, delta.x),
-            align(vertical_alignment, delta.y),
-        )
     }
 }
 
@@ -325,8 +182,6 @@ pub struct Scrollbar {
     width: f32,
     margin: f32,
     scroller_width: f32,
-    alignment: Anchor,
-    spacing: Option<f32>,
 }
 
 impl Default for Scrollbar {
@@ -335,8 +190,6 @@ impl Default for Scrollbar {
             width: 10.0,
             margin: 0.0,
             scroller_width: 10.0,
-            alignment: Anchor::Start,
-            spacing: None,
         }
     }
 }
@@ -364,33 +217,6 @@ impl Scrollbar {
         self.scroller_width = scroller_width.into().0.max(0.0);
         self
     }
-
-    /// Sets the [`Anchor`] of the [`Scrollbar`] .
-    pub fn anchor(mut self, alignment: Anchor) -> Self {
-        self.alignment = alignment;
-        self
-    }
-
-    /// Sets whether the [`Scrollbar`] should be embedded in the [`Scrollable`], using
-    /// the given spacing between itself and the contents.
-    ///
-    /// An embedded [`Scrollbar`] will always be displayed, will take layout space,
-    /// and will not float over the contents.
-    pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
-        self.spacing = Some(spacing.into().0);
-        self
-    }
-}
-
-/// The anchor of the scroller of the [`Scrollable`] relative to its [`Viewport`]
-/// on a given axis.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Anchor {
-    /// Scroller is anchoer to the start of the [`Viewport`].
-    #[default]
-    Start,
-    /// Content is aligned to the end of the [`Viewport`].
-    End,
 }
 
 impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -428,31 +254,11 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let (right_padding, bottom_padding) = match self.direction {
-            Direction::Vertical(Scrollbar {
-                width,
-                margin,
-                spacing: Some(spacing),
-                ..
-            }) => (width + margin * 2.0 + spacing, 0.0),
-            Direction::Horizontal(Scrollbar {
-                width,
-                margin,
-                spacing: Some(spacing),
-                ..
-            }) => (0.0, width + margin * 2.0 + spacing),
-            _ => (0.0, 0.0),
-        };
-
         layout::padded(
             limits,
             self.width,
             self.height,
-            Padding {
-                right: right_padding,
-                bottom: bottom_padding,
-                ..Padding::ZERO
-            },
+            Padding::ZERO,
             |limits| {
                 let child_limits = layout::Limits::new(
                     Size::new(limits.min().width, limits.min().height),
@@ -502,18 +308,14 @@ where
             translation,
         );
 
-        operation.container(
-            self.id.as_ref(),
-            bounds,
-            &mut |operation| {
-                self.content.as_widget().operate(
-                    &mut tree.children[0],
-                    layout.children().next().unwrap(),
-                    renderer,
-                    operation,
-                );
-            },
-        );
+        operation.container(self.id.as_ref(), bounds, &mut |operation| {
+            self.content.as_widget().operate(
+                &mut tree.children[0],
+                layout.children().next().unwrap(),
+                renderer,
+                operation,
+            );
+        });
     }
 
     fn on_event(
@@ -540,9 +342,9 @@ where
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) =
             scrollbars.is_mouse_over(cursor);
 
-        let hovered_scrollbar =
-            (mouse_over_y_scrollbar && scrollbars.y.is_some())
-                || (mouse_over_x_scrollbar && scrollbars.x.is_some());
+        let hovered_scrollbar = (mouse_over_y_scrollbar
+            && scrollbars.y.is_some())
+            || (mouse_over_x_scrollbar && scrollbars.x.is_some());
         if hovered_scrollbar != state.was_scrollbar_hovered {
             state.was_scrollbar_hovered = hovered_scrollbar;
             if hovered_scrollbar {
@@ -806,7 +608,6 @@ where
                         let is_vertical = match self.direction {
                             Direction::Vertical(_) => true,
                             Direction::Horizontal(_) => false,
-                            Direction::Both { .. } => !is_shift_pressed,
                         };
 
                         let movement = if is_vertical {
@@ -824,20 +625,19 @@ where
                     }
                 };
 
-                let aligned = self.direction.align(delta);
                 let now = Instant::now();
                 if scrollbars.active() {
                     state.scrollbar_active_at = Some(now);
                     state.scrollbar_now = Some(now);
                 }
                 if smooth {
-                    if state.smooth_pending.x * aligned.x < 0.0 {
+                    if state.smooth_pending.x * delta.x < 0.0 {
                         state.smooth_pending.x = 0.0;
                     }
-                    if state.smooth_pending.y * aligned.y < 0.0 {
+                    if state.smooth_pending.y * delta.y < 0.0 {
                         state.smooth_pending.y = 0.0;
                     }
-                    state.smooth_pending = state.smooth_pending + aligned;
+                    state.smooth_pending = state.smooth_pending + delta;
                     let initial = state.smooth_pending * 0.25;
                     state.smooth_pending = state.smooth_pending - initial;
                     state.smooth_last_frame = Some(now);
@@ -845,7 +645,7 @@ where
                     shell.request_redraw(window::RedrawRequest::NextFrame);
                 } else {
                     state.clear_smooth();
-                    state.scroll(aligned, bounds, content_bounds);
+                    state.scroll(delta, bounds, content_bounds);
                     if scrollbars.active() {
                         shell.request_redraw(window::RedrawRequest::At(
                             now + SCROLLBAR_HOLD,
@@ -895,11 +695,7 @@ where
                                 scroll_box_touched_at.y - cursor_position.y,
                             );
 
-                            state.scroll(
-                                self.direction.align(delta),
-                                bounds,
-                                content_bounds,
-                            );
+                            state.scroll(delta, bounds, content_bounds);
                             if scrollbars.active() {
                                 state.mark_scrollbar_active(
                                     Instant::now(),
@@ -951,14 +747,16 @@ where
                         },
                     );
                     state.smooth_pending = state.smooth_pending - step;
-                    let prev_x =
-                        state.offset_x.absolute(bounds.width, content_bounds.width);
+                    let prev_x = state
+                        .offset_x
+                        .absolute(bounds.width, content_bounds.width);
                     let prev_y = state
                         .offset_y
                         .absolute(bounds.height, content_bounds.height);
                     state.scroll(step, bounds, content_bounds);
-                    let next_x =
-                        state.offset_x.absolute(bounds.width, content_bounds.width);
+                    let next_x = state
+                        .offset_x
+                        .absolute(bounds.width, content_bounds.width);
                     let next_y = state
                         .offset_y
                         .absolute(bounds.height, content_bounds.height);
@@ -985,12 +783,16 @@ where
                         if hovered_scrollbar || state.scrollers_grabbed() {
                             state.scrollbar_active_at = Some(now);
                         } else {
-                            let elapsed = now.saturating_duration_since(active_at);
+                            let elapsed =
+                                now.saturating_duration_since(active_at);
                             if elapsed < SCROLLBAR_HOLD {
-                                shell.request_redraw(window::RedrawRequest::At(
-                                    active_at + SCROLLBAR_HOLD,
-                                ));
-                            } else if elapsed < SCROLLBAR_HOLD + SCROLLBAR_FADE {
+                                shell.request_redraw(
+                                    window::RedrawRequest::At(
+                                        active_at + SCROLLBAR_HOLD,
+                                    ),
+                                );
+                            } else if elapsed < SCROLLBAR_HOLD + SCROLLBAR_FADE
+                            {
                                 shell.request_redraw(
                                     window::RedrawRequest::NextFrame,
                                 );
@@ -1075,14 +877,19 @@ where
 
         let style = theme.style(&self.class, status);
 
-        if style.container.background.is_some() || style.container.border.width > 0.0 {
+        if style.container.background.is_some()
+            || style.container.border.width > 0.0
+        {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds(),
                     border: style.container.border,
                     shadow: style.container.shadow,
                 },
-                style.container.background.unwrap_or(Background::Color(Color::TRANSPARENT)),
+                style
+                    .container
+                    .background
+                    .unwrap_or(Background::Color(Color::TRANSPARENT)),
             );
         }
 
@@ -1151,30 +958,12 @@ where
                     }
                 };
 
-            let y_alpha = if self
-                .direction
-                .vertical()
-                .is_some_and(|s| s.spacing.is_none())
-            {
-                state.overlay_alpha(
-                    mouse_over_y_scrollbar
-                        || state.y_scroller_grabbed_at.is_some(),
-                )
-            } else {
-                1.0
-            };
-            let x_alpha = if self
-                .direction
-                .horizontal()
-                .is_some_and(|s| s.spacing.is_none())
-            {
-                state.overlay_alpha(
-                    mouse_over_x_scrollbar
-                        || state.x_scroller_grabbed_at.is_some(),
-                )
-            } else {
-                1.0
-            };
+            let y_alpha = state.overlay_alpha(
+                mouse_over_y_scrollbar || state.y_scroller_grabbed_at.is_some(),
+            );
+            let x_alpha = state.overlay_alpha(
+                mouse_over_x_scrollbar || state.x_scroller_grabbed_at.is_some(),
+            );
 
             let draw_y = scrollbars.y.is_some() && y_alpha > 0.001;
             let draw_x = scrollbars.x.is_some() && x_alpha > 0.001;
@@ -1204,28 +993,6 @@ where
                                 fade_rail(style.horizontal_rail, x_alpha),
                                 &scrollbar,
                             );
-                        }
-
-                        if let (true, true, Some(x), Some(y)) =
-                            (draw_x, draw_y, scrollbars.x, scrollbars.y)
-                        {
-                            let background =
-                                style.gap.or(style.container.background);
-
-                            if let Some(background) = background {
-                                renderer.fill_quad(
-                                    renderer::Quad {
-                                        bounds: Rectangle {
-                                            x: y.bounds.x,
-                                            y: x.bounds.y,
-                                            width: y.bounds.width,
-                                            height: x.bounds.height,
-                                        },
-                                        ..renderer::Quad::default()
-                                    },
-                                    background,
-                                );
-                            }
                         }
                     },
                 );
@@ -1427,8 +1194,7 @@ fn fade_rail(mut rail: Rail, alpha: f32) -> Rail {
     }
     rail.border.color = scale_color(rail.border.color, alpha);
     rail.scroller.color = scale_color(rail.scroller.color, alpha);
-    rail.scroller.border.color =
-        scale_color(rail.scroller.border.color, alpha);
+    rail.scroller.border.color = scale_color(rail.scroller.border.color, alpha);
     rail
 }
 
@@ -1539,20 +1305,6 @@ impl Offset {
             }
         }
     }
-
-    fn translation(
-        self,
-        viewport: f32,
-        content: f32,
-        alignment: Anchor,
-    ) -> f32 {
-        let offset = self.absolute(viewport, content);
-
-        match alignment {
-            Anchor::Start => offset,
-            Anchor::End => ((content - viewport).max(0.0) - offset).max(0.0),
-        }
-    }
 }
 
 /// The current [`Viewport`] of the [`Scrollable`].
@@ -1577,20 +1329,6 @@ impl Viewport {
         AbsoluteOffset { x, y }
     }
 
-    /// Returns the [`AbsoluteOffset`] of the current [`Viewport`], but with its
-    /// alignment reversed.
-    ///
-    /// This method can be useful to switch the alignment of a [`Scrollable`]
-    /// while maintaining its scrolling position.
-    pub fn absolute_offset_reversed(&self) -> AbsoluteOffset {
-        let AbsoluteOffset { x, y } = self.absolute_offset();
-
-        AbsoluteOffset {
-            x: (self.content_bounds.width - self.bounds.width).max(0.0) - x,
-            y: (self.content_bounds.height - self.bounds.height).max(0.0) - y,
-        }
-    }
-
     /// Returns the [`RelativeOffset`] of the current [`Viewport`].
     pub fn relative_offset(&self) -> RelativeOffset {
         let AbsoluteOffset { x, y } = self.absolute_offset();
@@ -1604,11 +1342,6 @@ impl Viewport {
     /// Returns the bounds of the current [`Viewport`].
     pub fn bounds(&self) -> Rectangle {
         self.bounds
-    }
-
-    /// Returns the content bounds of the current [`Viewport`].
-    pub fn content_bounds(&self) -> Rectangle {
-        self.content_bounds
     }
 }
 
@@ -1721,26 +1454,16 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) -> Vector {
-        Vector::new(
-            if let Some(horizontal) = direction.horizontal() {
-                self.offset_x.translation(
-                    bounds.width,
-                    content_bounds.width,
-                    horizontal.alignment,
-                )
-            } else {
-                0.0
-            },
-            if let Some(vertical) = direction.vertical() {
-                self.offset_y.translation(
-                    bounds.height,
-                    content_bounds.height,
-                    vertical.alignment,
-                )
-            } else {
-                0.0
-            },
-        )
+        match direction {
+            Direction::Vertical(_) => Vector::new(
+                0.0,
+                self.offset_y.absolute(bounds.height, content_bounds.height),
+            ),
+            Direction::Horizontal(_) => Vector::new(
+                self.offset_x.absolute(bounds.width, content_bounds.width),
+                0.0,
+            ),
+        }
     }
 
     /// Returns whether any scroller is currently grabbed or not.
@@ -1767,13 +1490,12 @@ impl Scrollbars {
     ) -> Self {
         let translation = state.translation(direction, bounds, content_bounds);
 
-        let show_scrollbar_x = direction.horizontal().filter(|scrollbar| {
-            scrollbar.spacing.is_some() || content_bounds.width > bounds.width
-        });
-
-        let show_scrollbar_y = direction.vertical().filter(|scrollbar| {
-            scrollbar.spacing.is_some() || content_bounds.height > bounds.height
-        });
+        let show_scrollbar_x = direction
+            .horizontal()
+            .filter(|_| content_bounds.width > bounds.width);
+        let show_scrollbar_y = direction
+            .vertical()
+            .filter(|_| content_bounds.height > bounds.height);
 
         let y_scrollbar = if let Some(vertical) = show_scrollbar_y {
             let Scrollbar {
@@ -1783,11 +1505,6 @@ impl Scrollbars {
                 ..
             } = *vertical;
 
-            // Adjust the height of the vertical scrollbar if the horizontal scrollbar
-            // is present
-            let x_scrollbar_height = show_scrollbar_x
-                .map_or(0.0, |h| h.width.max(h.scroller_width) + h.margin);
-
             let total_scrollbar_width =
                 width.max(scroller_width) + 2.0 * margin;
 
@@ -1796,7 +1513,7 @@ impl Scrollbars {
                 x: bounds.x + bounds.width - total_scrollbar_width,
                 y: bounds.y,
                 width: total_scrollbar_width,
-                height: (bounds.height - x_scrollbar_height).max(0.0),
+                height: bounds.height.max(0.0),
             };
 
             // Bounds of just the scrollbar
@@ -1806,7 +1523,7 @@ impl Scrollbars {
                     - width / 2.0,
                 y: bounds.y,
                 width,
-                height: (bounds.height - x_scrollbar_height).max(0.0),
+                height: bounds.height.max(0.0),
             };
 
             let ratio = bounds.height / content_bounds.height;
@@ -1839,7 +1556,6 @@ impl Scrollbars {
                 total_bounds: total_scrollbar_bounds,
                 bounds: scrollbar_bounds,
                 scroller,
-                alignment: vertical.alignment,
             })
         } else {
             None
@@ -1853,11 +1569,6 @@ impl Scrollbars {
                 ..
             } = *horizontal;
 
-            // Need to adjust the width of the horizontal scrollbar if the vertical scrollbar
-            // is present
-            let scrollbar_y_width = y_scrollbar
-                .map_or(0.0, |scrollbar| scrollbar.total_bounds.width);
-
             let total_scrollbar_height =
                 width.max(scroller_width) + 2.0 * margin;
 
@@ -1865,7 +1576,7 @@ impl Scrollbars {
             let total_scrollbar_bounds = Rectangle {
                 x: bounds.x,
                 y: bounds.y + bounds.height - total_scrollbar_height,
-                width: (bounds.width - scrollbar_y_width).max(0.0),
+                width: bounds.width.max(0.0),
                 height: total_scrollbar_height,
             };
 
@@ -1875,7 +1586,7 @@ impl Scrollbars {
                 y: bounds.y + bounds.height
                     - total_scrollbar_height / 2.0
                     - width / 2.0,
-                width: (bounds.width - scrollbar_y_width).max(0.0),
+                width: bounds.width.max(0.0),
                 height: width,
             };
 
@@ -1908,7 +1619,6 @@ impl Scrollbars {
                 total_bounds: total_scrollbar_bounds,
                 bounds: scrollbar_bounds,
                 scroller,
-                alignment: horizontal.alignment,
             })
         } else {
             None
@@ -1975,14 +1685,11 @@ impl Scrollbars {
 pub(super) mod internals {
     use iced::{Point, Rectangle};
 
-    use super::Anchor;
-
     #[derive(Debug, Copy, Clone)]
     pub struct Scrollbar {
         pub total_bounds: Rectangle,
         pub bounds: Rectangle,
         pub scroller: Option<Scroller>,
-        pub alignment: Anchor,
     }
 
     impl Scrollbar {
@@ -1998,15 +1705,10 @@ pub(super) mod internals {
             cursor_position: Point,
         ) -> f32 {
             if let Some(scroller) = self.scroller {
-                let percentage = (cursor_position.y
+                (cursor_position.y
                     - self.bounds.y
                     - scroller.bounds.height * grabbed_at)
-                    / (self.bounds.height - scroller.bounds.height);
-
-                match self.alignment {
-                    Anchor::Start => percentage,
-                    Anchor::End => 1.0 - percentage,
-                }
+                    / (self.bounds.height - scroller.bounds.height)
             } else {
                 0.0
             }
@@ -2019,15 +1721,10 @@ pub(super) mod internals {
             cursor_position: Point,
         ) -> f32 {
             if let Some(scroller) = self.scroller {
-                let percentage = (cursor_position.x
+                (cursor_position.x
                     - self.bounds.x
                     - scroller.bounds.width * grabbed_at)
-                    / (self.bounds.width - scroller.bounds.width);
-
-                match self.alignment {
-                    Anchor::Start => percentage,
-                    Anchor::End => 1.0 - percentage,
-                }
+                    / (self.bounds.width - scroller.bounds.width)
             } else {
                 0.0
             }
@@ -2072,8 +1769,6 @@ pub struct Style {
     pub vertical_rail: Rail,
     /// The horizontal [`Rail`] appearance.
     pub horizontal_rail: Rail,
-    /// The [`Background`] of the gap between a horizontal and vertical scrollbar.
-    pub gap: Option<Background>,
 }
 
 /// The appearance of the scrollbar of a scrollable.
@@ -2141,7 +1836,6 @@ pub fn default(theme: &Theme, status: Status) -> Style {
             container: container::Style::default(),
             vertical_rail: scrollbar,
             horizontal_rail: scrollbar,
-            gap: None,
         },
         Status::Hovered {
             is_horizontal_scrollbar_hovered,
@@ -2167,7 +1861,6 @@ pub fn default(theme: &Theme, status: Status) -> Style {
                 } else {
                     scrollbar
                 },
-                gap: None,
             }
         }
         Status::Dragged {
@@ -2194,7 +1887,6 @@ pub fn default(theme: &Theme, status: Status) -> Style {
                 } else {
                     scrollbar
                 },
-                gap: None,
             }
         }
     }

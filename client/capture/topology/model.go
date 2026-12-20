@@ -38,11 +38,6 @@ type Rejection struct {
 	Reason string `json:"reason"`
 }
 
-func Candidates(all []Adapter) ([]Candidate, error) {
-	c, _, e := Evaluate(all)
-	return c, e
-}
-
 // Evaluate is the single validation path for acceptance AND UI rejection evidence.
 func Evaluate(all []Adapter) ([]Candidate, []Rejection, error) {
 	seen := map[uint32]bool{}

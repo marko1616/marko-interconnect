@@ -32,7 +32,7 @@ Configured selector names, memberships and candidate IDs/display names are visib
 
 - Because a server refresh can occur between requests, fetch `/policy/{profile}` and `/sing-box/{profile}` as a pair and verify that every dial outbound tag exists in the policy node list (retry on skew).
 - Remote SRS rule-sets are decoded and cached server-side using the pinned `sing-box` binary (refreshed every 7 days; on refresh failure the last validated decode is retained and retried after 5 minutes).
-- Both projections specify direct bootstrap DNS. The WireGuard endpoint keeps the [sing-box payload format](../server/v1_projection.py#L44), but Windows does not start a second `sing-box.exe`. Rust [validates the envelope](../client/src/v1/projection.rs#L286) and [translates the interface, peers and resolver](../client/src/v1/wg.rs#L61) for the native `wireguard-go` engine in `marko-capture.exe --shared` (portable client). The profile name is logical; the shared adapter is allocated by the broker. The legacy service still uses `--wg`.
+- Both projections specify direct bootstrap DNS. The WireGuard endpoint keeps the [sing-box payload format](../server/v1_projection.py#L44), but Windows does not start a second `sing-box.exe`. Rust [validates the envelope](../client/src/v1/projection.rs#L279) and [translates the interface, peers and resolver](../client/src/v1/wg.rs#L61) for the native `wireguard-go` engine in `marko-capture.exe --shared` (portable client). The profile name is logical; the shared adapter is allocated by the broker. The legacy service still uses `--wg`.
 
 ## Android (SFA) & Legacy Config Endpoints
 

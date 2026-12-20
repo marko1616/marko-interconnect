@@ -180,7 +180,7 @@ func runShared(name string) error {
 	logf := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
 	engine := wgengine.NewEngine(wgPlatform{logf: logf, network: network}, logf)
 	ctx, cancel := context.WithCancel(context.Background())
-	capture.WatchLogLevel(ctx)
+	capture.EnableFlowEvents()
 	release := sync.OnceFunc(func() {
 		cancel()
 		// Releasing the native adapter first also removes all of its routes

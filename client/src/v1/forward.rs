@@ -1625,8 +1625,8 @@ mod tests {
         assert!(network.name().starts_with("Interconn-"));
         let mut other = pair.clone();
         other.wg_check.as_mut().unwrap().network = crate::v1::network::Network::new().unwrap();
-        assert_ne!(pair.dial_identity(), other.dial_identity());
-        assert!(!pair.same_dial(&other));
+        assert!(dial.matches(&pair));
+        assert!(!dial.matches(&other));
         let planning = |addr: &str| plan_resolved(pair.policy(), &dial, "127.0.0.1:1".parse().unwrap(), &super::super::dns::DnsRuntime::new(), Target{host:Host::Ip(addr.parse().unwrap()),port:443}, FlowHints::default()).map(|r| r.route);
         assert_eq!(planning("10.77.0.1").unwrap(),Route::Node("owned-wg".into()));
         assert_ne!(planning("192.0.2.1").unwrap(),Route::Node("owned-wg".into()));

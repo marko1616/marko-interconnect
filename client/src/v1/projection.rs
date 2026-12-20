@@ -191,13 +191,6 @@ impl Pair {
         }
         hash.finalize().into()
     }
-    pub fn same_dial(&self, other: &Self) -> bool {
-        #[cfg(any(windows, test))]
-        if self.wg_check.is_some() || other.wg_check.is_some() {
-            return self.dial_identity() == other.dial_identity();
-        }
-        self.projection == other.projection
-    }
     pub fn prepare_dial(&self, port: NonZeroU16) -> Result<Dial, &'static str> {
         let mut users = BTreeMap::new();
         let mut wire_users = Vec::new();

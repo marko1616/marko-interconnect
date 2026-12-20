@@ -201,7 +201,9 @@ fn publisher_gui_protocol_round_trip() {
         "blacklist-full",
     )
     .unwrap();
-    assert!(!candidate.same_dial(&other));
+    let current = selector.dial().unwrap();
+    assert!(current.matches(&candidate));
+    assert!(!current.matches(&other));
     assert!(selector.refresh(other).is_err());
     assert_eq!(
         view()["groups"]["proxy"]["selected"]["group"],

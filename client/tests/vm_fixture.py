@@ -5,7 +5,7 @@ explicit cert/key. The production GUI does NOT trust a self-signed test CA.
 """
 import argparse, copy, hmac, http.server, ipaddress, json, os
 from pathlib import Path
-import secrets, socket, socketserver, ssl, subprocess, threading, time, urllib.parse
+import secrets, socketserver, ssl, subprocess, threading, time, urllib.parse
 PROFILES=[f'{a}-{b}' for a in ('global','blacklist','whitelist') for b in ('full','proxyonly')]
 
 def save(root,name,value):

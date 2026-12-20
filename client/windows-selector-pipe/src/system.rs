@@ -736,7 +736,10 @@ mod win {
     /// Holds a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     /// Every child process spawned by the attached process is automatically terminated
     /// by the OS kernel if this process exits or is killed abnormally.
-    pub struct KillOnCloseJob(#[allow(dead_code)] OwnedHandle);
+    pub struct KillOnCloseJob {
+        // Owning the handle is the operation: dropping the last handle closes the job.
+        _job: OwnedHandle,
+    }
 
     impl KillOnCloseJob {
         pub fn attach_current_process() -> io::Result<Self> {
@@ -763,7 +766,7 @@ mod win {
             if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(job))
+            Ok(Self { _job: job })
         }
     }
 

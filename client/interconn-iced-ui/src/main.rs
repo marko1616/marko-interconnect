@@ -4460,7 +4460,6 @@ fn overlay_scrollbar_auto_hides_and_reveals_on_scroll_and_edge_hover() {
         iced::widget::Space::new(Length::Fill, Length::Fixed(1600.0)).into();
     let mut el: iced::Element<'_, (), Theme, LayerCounter> =
         overlay_scrollable::Scrollable::new(content)
-            .width(Length::Fill)
             .height(Length::Fill)
             .direction(theme::overlay_v_direction())
             .style(theme::overlay_scrollable(theme::Palette::light()))
