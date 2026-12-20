@@ -53,6 +53,8 @@ Windows TUN 只有取得有效的進程標記才填進程，名稱可有而路�
 
 **T1｜普通 TCP CONNECT。** 不含 SOCKS5 UDP ASSOCIATE、專用 DNS 處理及已建立的流。先還原，失敗就回失敗。對還原後仍為 IP 且埠不在 `21,22,23,25,110,143,587,3306,5900` 的 TCP，先回成功，再讀首包（等待預算 300 ms，最多 16 KiB + 5 bytes），然後規劃、建連。後續失敗只斷流，不補第二個失敗回覆。域名、還原所得域名、上述排除埠走先規劃和建連、成功後才回成功的路徑；經核心時，建連成功指本機核心對這次 CONNECT 回覆成功；不保證遠端網站已能服務。**有無嗅探到名稱不決定是否早回，是否進入嗅探分支才決定。**
 
+**一般 HTTP 代理。** [Mixed HTTP/1](../../client/src/v1/forward/http.rs) 的每個 absolute-form 請求都是新流；不沿用上一項的鑑權結果、目標、規則或上游 socket。驗證後從 URI authority 取得明示域名或 IP，改寫 Host 與 origin-form；互相衝突的原 Host 不作旁證。還原、選路及撥號使用同一套 Router，明文請求不等第二份首包、不提前回 200。HTTP CONNECT 仍按 T1，含同批讀到的首包。成功的 WebSocket 升級後改為雙向位元流。
+
 **T2｜切換。** 同一次 Forward 運行中，所有工作共用一個 `Selection`。原地更新與替換核心都在同一把寫鎖下生效。`Router::plan` 和 `answer` 分別讀取當時的策略與撥號器；一次 `plan_resolved` 內不重取。先前的還原與這兩者不是一個原子操作。切換後才開始的新讀取不能再回到舊值，見 [CFG-A2 對照](../../client/docs/irm1.md)。
 
 [UDP 轉發](../../client/src/v1/udp.rs#L321)重新規劃時，若撥號器已換，會丟棄舊核心的轉發 socket，再按新計畫開啟。這不保證已建立的 TCP 能遷移、已取得舊策略的規劃能完成，或應用快取會同步失效。以下案例若未特別寫並發，操作依列出的次序完成。
@@ -63,4 +65,4 @@ Windows TUN 只有取得有效的進程標記才填進程，名稱可有而路�
 
 將兩種分支壓縮為一個僅存出口的快取，可能丟失本版需要的再判資訊。如果也用它替代新一輪的勝者計算，就必須按路由條文審查。只修改首包等待時間，則不因這五條公理自動要求所有端同步修改。
 
-核對：[規劃](../../client/src/v1/flow.rs#L170) · [策略快照](../../client/src/v1/flow.rs#L109) · [前置判定](../../client/src/v1/policy.rs#L450) · [TCP 入口](../../client/src/v1/forward.rs#L671) · [首包上限](../../client/src/v1/sniff.rs#L95)
+核對：[規劃](../../client/src/v1/flow.rs#L181) · [策略快照](../../client/src/v1/flow.rs#L109) · [前置判定](../../client/src/v1/policy.rs#L450) · [TCP 入口](../../client/src/v1/forward.rs#L582) · [首包上限](../../client/src/v1/sniff.rs#L95)

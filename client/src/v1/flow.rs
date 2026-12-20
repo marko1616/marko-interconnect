@@ -129,13 +129,29 @@ pub(super) fn read_prelude(
     stream: &mut TcpStream,
     wait: Duration,
 ) -> io::Result<(Vec<u8>, Option<Sniffed>)> {
+    read_prelude_from(stream, wait, Vec::new())
+}
+
+/// HTTP upgrades may have already read data beyond the header terminator.
+/// Sniff only the usual bounded prefix; replay the entire buffer once.
+pub(super) fn read_prelude_from(
+    stream: &mut TcpStream,
+    wait: Duration,
+    mut prelude: Vec<u8>,
+) -> io::Result<(Vec<u8>, Option<Sniffed>)> {
     let previous = stream.read_timeout()?;
     let deadline = Instant::now() + wait;
-    let mut prelude = Vec::new();
     let mut chunk = [0u8; 4096];
     let sniffed = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let room = sniff::STREAM_LIMIT - prelude.len();
+        if !prelude.is_empty() {
+            match sniff::stream(&prelude[..prelude.len().min(sniff::STREAM_LIMIT)]) {
+                Progress::Found(found) => break Some(found),
+                Progress::NotMatched => break None,
+                Progress::NeedMore => (),
+            }
+        }
+        let room = sniff::STREAM_LIMIT.saturating_sub(prelude.len());
         if left.is_zero() || room == 0 {
             break None;
         }
@@ -145,11 +161,6 @@ pub(super) fn read_prelude(
             Ok(0) => break None,
             Ok(n) => {
                 prelude.extend_from_slice(&chunk[..n]);
-                match sniff::stream(&prelude) {
-                    Progress::Found(found) => break Some(found),
-                    Progress::NotMatched => break None,
-                    Progress::NeedMore => (),
-                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
             Err(e)

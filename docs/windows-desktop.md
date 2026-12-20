@@ -32,6 +32,7 @@ Stop Forward and WireGuard, exit the application and keep the old folder intact.
 All three layers are cleanly separated:
 
 - **Local HTTP / SOCKS5 Proxy (always on while Forward runs)**
+  - HTTP/1.0 and 1.1: plain HTTP uses an absolute URL, HTTPS uses CONNECT. Each new request on a reused HTTP connection is authenticated and routed separately. WebSocket upgrades, streamed bodies and chunked uploads are supported. Do not send proxy credentials as origin credentials.
   - Default listen address: `127.0.0.1:10808` with no authentication on loopback.
   - Configurable Listen IP, Port (`0` = auto), Username (`interconn`), and Password in **Settings**.
   - **Allow LAN sharing (non-loopback)** is off by default and requires proxy authentication.

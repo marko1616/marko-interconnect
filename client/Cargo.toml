@@ -29,6 +29,12 @@ file-rotate = "=0.8.0"
 tracing = "=0.1.41"
 tracing-subscriber = { version = "=0.3.19", default-features = false, features = ["fmt", "json", "std", "registry"] }
 
+# HTTP/1 framing on already-authorized sockets. No client resolver or proxy pool.
+hyper = { version = "=1.13.1", features = ["http1", "client", "server"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+http-body-util = "=0.1.5"
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros"] }
+
 [profile.release]
 lto = true
 strip = true

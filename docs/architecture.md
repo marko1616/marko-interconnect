@@ -25,6 +25,7 @@ client/                      Rust client workspace
   src/v1/                    Windows portable runtime: forwarder, UDP relay, DNS, egress binding,
                              capture supervisor, refresh/cache, WireGuard supervisor, desktop broker
     flow.rs                  Per-flow planning: FakeIP restore, domain hints, policy decision
+    forward/http.rs          HTTP/1 explicit proxy on policy-authorized sockets (including CONNECT)
     http1.rs                 Bounded HTTP/1.1 framing shared by DoH and uplink-bound refresh
     refresh.rs               TUN-safe refresh control, DPAPI profile cache, uplink-bound HTTPS transport
     wg.rs                    Native wireguard-go subprocess client and in-place reconfigure supervisor

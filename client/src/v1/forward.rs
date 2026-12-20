@@ -386,24 +386,8 @@ impl IngressAuth {
     }
 }
 
-#[cfg(test)]
-fn http_connect(
-    mut stream: TcpStream,
-    auth: Option<&IngressAuth>,
-    open: impl FnOnce(Target) -> io::Result<TcpStream>,
-) -> io::Result<()> {
-    let dest = http_connect_request(&mut stream, auth)?;
-    match open(dest) {
-        Ok(egress) => {
-            Reply::HttpConnect.succeed(&mut stream)?;
-            relay(stream, egress)
-        }
-        Err(e) => {
-            Reply::HttpConnect.fail(&mut stream)?;
-            Err(e)
-        }
-    }
-}
+mod http;
+
 struct Permit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Permit {
     fn take(pool: &std::sync::Arc<std::sync::atomic::AtomicUsize>, max: usize) -> io::Result<Self> {
@@ -413,100 +397,6 @@ impl Permit {
     }
 }
 impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1,std::sync::atomic::Ordering::Relaxed); } }
-/// Parses an HTTP CONNECT request head and enforces proxy authentication (407 on failure).
-fn http_connect_request(stream: &mut TcpStream, auth: Option<&IngressAuth>) -> io::Result<Target> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let mut header = Vec::with_capacity(1024);
-    while header.len() < 8192 && !header.ends_with(b"\r\n\r\n") {
-        header.push(read_n::<1>(stream)?[0]);
-    }
-    if !header.ends_with(b"\r\n\r\n") {
-        return Err(invalid());
-    }
-    let text = std::str::from_utf8(&header).map_err(|_| invalid())?;
-    let mut lines = text.split("\r\n");
-    let mut parts = lines.next().ok_or_else(invalid)?.split(' ');
-    let Some(("CONNECT", authority, "HTTP/1.0" | "HTTP/1.1")) = parts
-        .next()
-        .zip(parts.next())
-        .zip(parts.next())
-        .map(|((a, b), c)| (a, b, c))
-    else {
-        return Err(invalid());
-    };
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
-    let mut credentials = None;
-    for line in lines.take_while(|line| !line.is_empty()) {
-        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        if key.eq_ignore_ascii_case("proxy-authorization") {
-            if credentials.is_some() {
-                return Err(invalid());
-            }
-            credentials = Some(value.trim());
-        }
-    }
-    if let Some(auth) = auth {
-        let accepted = credentials
-            .and_then(|v| v.split_once(' '))
-            .filter(|(s, _)| s.eq_ignore_ascii_case("basic"))
-            .and_then(|(_, v)| STANDARD.decode(v).ok())
-            .is_some_and(|bytes| auth.verify_basic(&bytes));
-        if !accepted {
-            stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"interconn-client\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|p| *p != 0)
-        .ok_or_else(invalid)?;
-    let host = if let Some(ip) = host.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-        Host::Ip(ip.parse::<Ipv6Addr>().map_err(|_| invalid())?.into())
-    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        Host::Ip(ip.into())
-    } else if !host.is_empty()
-        && host.len() <= 253
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
-        Host::Domain(host.into())
-    } else {
-        return Err(invalid());
-    };
-    Ok(Target { host, port })
-}
-
-/// How the ingress protocol reports whether the upstream could be opened.
-#[derive(Clone, Copy)]
-enum Reply {
-    Socks5,
-    HttpConnect,
-}
-
-impl Reply {
-    fn succeed(self, stream: &mut TcpStream) -> io::Result<()> {
-        let bytes: &[u8] = match self {
-            Self::Socks5 => &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-            Self::HttpConnect => b"HTTP/1.1 200 Connection Established\r\n\r\n",
-        };
-        stream.write_all(bytes)
-    }
-    fn fail(self, stream: &mut TcpStream) -> io::Result<()> {
-        let bytes: &[u8] = match self {
-            Self::Socks5 => &FAILURE,
-            Self::HttpConnect => {
-                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-            }
-        };
-        stream.write_all(bytes)
-    }
-}
-
 #[cfg(test)]
 fn handle(
     stream: TcpStream,
@@ -581,9 +471,8 @@ pub(super) fn handle_with_dns_cancel<G>(
         return Err(invalid());
     }
     let session = TcpSession { planner, stop };
-    if first[0] == b'C' {
-        let dest = http_connect_request(&mut stream, auth)?;
-        return session.serve(stream, Reply::HttpConnect, "http", dest, None, promote);
+    if matches!(source, IngressSource::Mixed) && first[0].is_ascii_alphabetic() {
+        return session.http(stream, auth, promote);
     }
     let [5, n] = read_n(&mut stream)? else {
         return Err(invalid());
@@ -655,7 +544,7 @@ pub(super) fn handle_with_dns_cancel<G>(
             stream.write_all(&reply)?;
         }
     }
-    session.serve(stream, Reply::Socks5, source.socks5_label(), dest, tun_process, promote)
+    session.serve_socks(stream, source.socks5_label(), dest, tun_process, promote)
 }
 
 /// One proxied TCP stream after its ingress handshake.
@@ -665,39 +554,9 @@ struct TcpSession<'a, P> {
 }
 
 impl<P: Planner> TcpSession<'_, P> {
-    /// Restore, optionally sniff, plan, dial and relay. An IP destination is answered
-    /// optimistically so the client sends its first bytes; those bytes name the host
-    /// for routing and are then replayed upstream unchanged.
-    fn serve<G>(
-        &self,
-        mut stream: TcpStream,
-        reply: Reply,
-        inbound: &'static str,
-        dest: Target,
-        process: Option<super::diagnostics::ProcessName>,
-        promote: impl FnOnce() -> io::Result<G>,
-    ) -> io::Result<()> {
-        use super::diagnostics::{forward_event, record_up, ForwardEvent, TrafficConn};
-        let dest = match self.planner.restore(dest) {
-            Ok(dest) => dest,
-            Err(e) => {
-                forward_event(ForwardEvent::Plan);
-                reply.fail(&mut stream)?;
-                return Err(e);
-            }
-        };
-        let sniffing = super::flow::sniffable(&dest);
-        let (prelude, sniffed) = if sniffing {
-            reply.succeed(&mut stream)?;
-            super::flow::read_prelude(&mut stream, super::flow::SNIFF_WAIT)?
-        } else {
-            (Vec::new(), None)
-        };
-        let hints = FlowHints {
-            process: process.as_ref(),
-            sniffed: sniffed.as_ref(),
-        };
-        let opened = self
+    fn open(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<(TcpStream, (String, String))> {
+        use super::diagnostics::{forward_event, ForwardEvent};
+        self
             .planner
             .plan(dest, hints)
             .inspect_err(|_| forward_event(ForwardEvent::Plan))
@@ -714,19 +573,53 @@ impl<P: Planner> TcpSession<'_, P> {
                         })
                     })
                     .map(|egress| (egress, labels))
-            });
+            })
+    }
+
+    /// Restore, optionally sniff, plan, dial and relay. An IP destination is answered
+    /// optimistically so the client sends its first bytes; those bytes name the host
+    /// for routing and are then replayed upstream unchanged.
+    fn serve_socks<G>(
+        &self,
+        mut stream: TcpStream,
+        inbound: &'static str,
+        dest: Target,
+        process: Option<super::diagnostics::ProcessName>,
+        promote: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<()> {
+        use super::diagnostics::{forward_event, record_up, ForwardEvent, TrafficConn};
+        let dest = match self.planner.restore(dest) {
+            Ok(dest) => dest,
+            Err(e) => {
+                forward_event(ForwardEvent::Plan);
+                stream.write_all(&FAILURE)?;
+                return Err(e);
+            }
+        };
+        let sniffing = super::flow::sniffable(&dest);
+        let (prelude, sniffed) = if sniffing {
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+            super::flow::read_prelude(&mut stream, super::flow::SNIFF_WAIT)?
+        } else {
+            (Vec::new(), None)
+        };
+        let hints = FlowHints {
+            process: process.as_ref(),
+            sniffed: sniffed.as_ref(),
+        };
+        let opened = self.open(dest, hints);
         let (mut egress, (route_label, dest_label)) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 if !sniffing {
-                    reply.fail(&mut stream)?;
+                    stream.write_all(&FAILURE)?;
                 }
                 return Err(e);
             }
         };
         let _session = promote()?;
         if !sniffing {
-            reply.succeed(&mut stream)?;
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
         }
         let traffic = TrafficConn::start(dest_label, route_label, inbound, process.as_ref());
         if !prelude.is_empty() {
@@ -1540,6 +1433,15 @@ mod tests {
             assert_eq!(read_n::<2>(&mut client).unwrap(), [1, 1]);
         });
     }
+    fn http_connect(
+        stream: TcpStream, auth: Option<&IngressAuth>, check: impl Fn(Target),
+    ) -> io::Result<()> {
+        let dial = fixture(None).0.prepare_dial(12345.try_into().unwrap()).unwrap();
+        handle(stream, Arc::new(dial), auth, |dest| {
+            check(dest.clone());
+            Ok((Route::Direct, dest))
+        })
+    }
     #[test]
     fn custom_mixed_credentials_work_for_http_connect_and_socks5() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1556,11 +1458,11 @@ mod tests {
                 // Wrong username over HTTP CONNECT -> 407 with interconn-client realm
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
-                assert!(http_connect(stream, Some(&auth), |_| panic!("wrong user")).is_err());
+                http_connect(stream, Some(&auth), |_| panic!("wrong user")).unwrap();
                 // Correct custom username + password over HTTP CONNECT -> 200 relay
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
-                http_connect(stream, Some(&auth), |_| TcpStream::connect(destination)).unwrap();
+                http_connect(stream, Some(&auth), |_| ()).unwrap();
                 // Wrong username over SOCKS5 -> auth fail [1, 1]
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
@@ -1640,15 +1542,12 @@ mod tests {
             scope.spawn(|| {
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
-                assert!(
-                    http_connect(stream, Some(&auth), |_| panic!("unauthenticated dial")).is_err()
-                );
+                http_connect(stream, Some(&auth), |_| panic!("unauthenticated dial")).unwrap();
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
                 http_connect(stream, Some(&auth), |target| {
                     assert!(matches!(target.host, Host::Ip(a) if a == destination.ip()));
                     assert_eq!(target.port, destination.port());
-                    TcpStream::connect(destination)
                 })
                 .unwrap();
             });
@@ -1702,7 +1601,7 @@ mod tests {
         live.store(false,std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(planning("10.77.0.1"),Err(_) | Ok(Route::Reject)));
     }
-    fn fixture_private(socks_port: Option<u16>, private: bool) -> (Pair, String) {
+    pub(super) fn fixture_private(socks_port: Option<u16>, private: bool) -> (Pair, String) {
         use serde_json::json;
         let id = "a".repeat(64);
         let alternate = "b".repeat(64);

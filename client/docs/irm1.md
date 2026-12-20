@@ -52,7 +52,7 @@
 
 ### 2. 這一輪知道什麼？
 
-[Rules.lean](../../docs/modules/Rules.lean) 的 `Observation` 對應 [plan_resolved](../src/v1/flow.rs#L170) 交給求值器的 `Context`。
+[Rules.lean](../../docs/modules/Rules.lean) 的 `Observation` 對應 [plan_resolved](../src/v1/flow.rs#L181) 交給求值器的 `Context`。
 
 | Lean | Windows 來源 |
 |---|---|
@@ -78,7 +78,7 @@
 
 ### 4. 誰允許了這次 DNS 或連線？
 
-商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L196)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L193) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
+商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L207)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L193) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
 
 核對 [Execution.lean](../../docs/modules/Execution.lean) 的 `Contracts` 時，從本輪還沒選中任何規則開始，按實際順序問四個問題：
 
@@ -97,7 +97,7 @@
 
 舊版的問題出在第二種情況。換核心時它新建一個 `Selection`，舊工作卻仍從另一個物件讀 A。這正是 [CFG-A2 排除的過期讀取](../../docs/modules/Configuration.lean#L529)。
 
-現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L1038)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
+現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L931)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
 
 [舊 UDP 關聯](../src/v1/udp.rs#L313)不用重建。下一次規劃發現核心已換，就先清掉舊的轉發 socket。即使節點名稱、目的 IP 和埠都沒變，也不能把新的資料報送進舊核心。這不表示已建立的 TCP 會自動遷移。
 
@@ -111,7 +111,7 @@ cargo test --locked --test v1_windows irm1_first_match_matrix
 cargo test --locked --lib irm1_retired
 ```
 
-[第一項](../src/v1/flow.rs#L412)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2486)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+[第一項](../src/v1/flow.rs#L423)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2385)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
 
 另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
 
@@ -127,10 +127,16 @@ cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ig
 |---|---|
 | CFG-A1 | 以配置警告中的 guard 做三種排列，核對服務端綁定、Windows 生成順序和 12 組決策；未逐份驗證全部規則資產、離線來源。 |
 | CFG-A2 | 原地更新、換核心後的重新讀取及本機跨核心流量測試通過。這些案例不涵蓋所有並發歷史，也不是對整個客戶端的形式化證明。 |
-| OBS-A/C/D | [觀測規格](../../docs/modules/Observation.md)對照 [還原與規劃](../src/v1/flow.rs#L170) 及 [decide 入口](../src/v1/policy.rs#L450)。[測試探針](../../tests/formal/observation/Probe.rs)只在臨時副本記錄每輪四欄及最終業務地址。兩條流同 IP、異名，交換結果必須被拒絕；同值異源仍需干預才可辨識。交付邊來自合成案例，不是 Windows 驅動實測。 |
+| OBS-A/C/D | [觀測規格](../../docs/modules/Observation.md)對照 [還原與規劃](../src/v1/flow.rs#L181) 及 [decide 入口](../src/v1/policy.rs#L450)。[測試探針](../../tests/formal/observation/Probe.rs)只在臨時副本記錄每輪四欄及最終業務地址。兩條流同 IP、異名，交換結果必須被拒絕；同值異源仍需干預才可辨識。交付邊來自合成案例，不是 Windows 驅動實測。 |
 | RR-A、RT-A | 普通決策的掃描順序和上述匹配子集相符。測試直接提供 Rust 可接受的欄位組合，不代表服務端開放所有組合。 |
 | EX-A | 已核對普通分支到發起點的控制流程。Lean 的動作類型 `Target` 沒有獨立的指定節點或私網動作。節點選擇、地址來源、核心實際出口與完整事件順序仍缺端到端驗證。 |
 
 ## 現行驗收入口
 
 在倉庫根目錄執行 `bash start.sh verify`，一次執行 IRM-1、F1 固定種子檢查與重放、F2 即時取樣、一般和具備本機夾具的 Rust 測試。詳見[工程驗收](../../docs/engineering.md)。以上實作行號按所標基線保留。
+
+### Mixed HTTP/1 實作審查
+
+- [入口](../src/v1/forward/http.rs)由 Hyper 解析邊界，每個請求從未授權開始，通過 Basic（如啟用）和目標檢查才產出 Checked。未授權 407；格式錯誤不交給規劃器。上游只使用已連接的 socket，沒有 HTTP 客戶端自選 DNS、重試、重定向或連接池。去除代理憑據、逐跳欄位與 trailers；每方向只接受未編碼或單一 chunked 傳輸編碼。
+- OBS-A/C/D：單位是請求或已升級的隧道，不是整條 keep-alive 連線；一般 HTTP 的明示 authority 是目標，IP 不額外拾取被替換的 Host，Mixed 沒有進程證據。CONNECT 的升級緩衝屬於該隧道，僅在原嗅探範圍內使用。
+- CFG-A2、RR-A、RT-A、EX-A：每次重新 restore 和 plan；由原 Planner 取得成對的規則與撥號器，原順序、權限與拒絕不變。未增加跨端公理。[反例測試](../src/v1/forward/http/tests.rs)在同一 socket 更換目標、撤回 WG 狀態或省略第二次憑據，核對實際出站或拒絕；不能把第一次的允許當作後續授權。這是實作對照，不是 Windows 驅動或真實站點的可達性證明。
