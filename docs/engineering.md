@@ -33,7 +33,7 @@ bash start.sh verify
 | --- | --- |
 | 文檔與資產 | [全倉 Markdown 檢查](../scripts/check_docs.py)；校驗 Linux 兩個核心工具、GeoIP、字型與 patched winit。可用 `SING_BOX`、`SING_BOX_SUB` 指定已備好的 1.14.2、1.0.4。 |
 | Python | [服務端單元與整合](../server/tests/README.md)、[管理端](../management/tests/)，含操作輸入、v2 生成、既有設定、狀態及配對。 |
-| Lean 4 與 Rust | `bash start.sh check-lean --audit` 檢查 [IRM-1](modules/README.md) 六模組（含選擇子與觀測）。完整入口另跑[跨元件契約回歸](../tests/formal/README.md)，固定種子 1616、128 筆、負對照、原觀測重放，以及 8 組深度護欄探針。另跑 [F2](modules/Observation.md) 的 128 條合成流、雙流和錯讀對照。給定輸入 x，檢查實際輸出 y 是否附得上契約 P(x,y) 的證據；允許多個合法結果，不比對某條執行軌跡。 |
+| Lean 4 與 Rust | `bash start.sh check-lean --audit` 檢查 [IRM-1](modules/README.md) 所有模組（含[契約邊界](modules/Boundaries.md)）。完整入口另跑[跨元件契約回歸](../tests/formal/README.md)，固定種子 1616、128 筆、負對照、原觀測重放，以及 8 組深度護欄探針。另跑 [F2](modules/Observation.md) 的 128 條合成流、雙流和錯讀對照。給定輸入 x，檢查實際輸出 y 是否附得上契約 P(x,y) 的證據；允許多個合法結果，不比對某條執行軌跡。 |
 | 原生與桌面 | Go capture、Windows selector pipe、Rust 核心與[型別契約](../client/tests/type_contracts.rs)、iced 主機測試。主套件列出的 ignored 項必須由觀測器或專用夾具逐一接手。 |
 | 額外夾具 | 匯出合成 HTTP 發佈、建立臨時 TLS、[VM 資料](../client/tests/vm_fixture.py)、[回環預檢](../client/tests/vm_fixture_smoke.py)、[VM 契約](../client/tests/vm_fixture_contract.rs)、[WG 本機測試](../client/tests/wg_binding_loopback.py)。這些不是 Windows 驅動實測。 |
 

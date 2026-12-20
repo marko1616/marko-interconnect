@@ -49,12 +49,11 @@ In a private terminal, choose **Pair → windows**, confirm and copy the entire 
 - [Engineering acceptance, CI and release steps](docs/engineering.md) — `bash start.sh verify` runs all host checks; `bash scripts/engineering.sh` also builds and checks the package.
 
 - [IRM-1 routing contracts and Lean proofs](docs/modules/README.md) · [Windows implementation, DNS privacy and known gaps](client/docs/irm1.md) (Chinese).
-  - Check the six IRM-1 proof modules with Lean 4.19.0 and audit their axiom dependencies: `bash start.sh check-lean --audit`.
+  - Check all IRM-1 proof modules with Lean 4.19.0 and audit their axiom dependencies: `bash start.sh check-lean --audit`.
 
 - [Windows Portable Client Guide](docs/windows-desktop.md) — setup, proxy + TUN, live connections, logs, and recovery (also shipped in the ZIP as `START-HERE.md`).
 - [Server Configuration (v2)](docs/server-v2.md) — subscriptions, rename rules, country & custom selectors, routing policies, DNS, and WireGuard networks.
 - [Profile API Reference (`/v1/profiles`)](docs/v1-profiles.md) — Windows v1 policy/dial/WireGuard endpoints and Android SFA URLs.
 - [Architecture & Engineering Contracts](docs/architecture.md) — module boundaries, Rust type contracts, and test commands.
-- [Known Undefined Behavior (UB)](docs/undefined-behavior.md) — archived out-of-scope edge cases and routing workarounds.
+- [Contract Boundaries & Underspecified Behavior](docs/modules/Boundaries.md) — when Direct is still allowed, why the same exit can hide different DNS traces, and what is already forbidden.
 - [Interconn V4 TODO](docs/todo-v4.md) — Windows acceptance, product decisions and remaining IRM-1 work.
-- [Deferred Features & TODO Archive](docs/todo.md) — scoped items intentionally deferred for later work.

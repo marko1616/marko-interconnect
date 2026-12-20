@@ -32,7 +32,7 @@
 
 ## 形式化：從單輪結論走到實際請求
 
-[IRM-1](modules/README.md) 已有 Configuration、Routing、Rules、Execution、Selectors、Observation 六份 Lean 規格。CFG-A1/A2、RT-01–10 與選擇子單選語義的既定範圍不重開。**目前能證明的是：給定正確的輸入與授權解釋，單輪應如何決策、由組求出葉節點並授權外發。還不能從一份原始配置和一條連線，自動得出這些輸入，更不能直接證明整個客戶端合規。**
+[IRM-1](modules/README.md) 已有 Configuration、Routing、Rules、Execution、Selectors、Observation 六份規格，以及跨模組的[契約邊界證明](modules/Boundaries.md)。CFG-A1/A2、RT-01–10 與選擇子單選語義的既定範圍不重開。**目前能證明的是：給定正確的輸入與授權解釋，單輪應如何決策、由組求出葉節點並授權外發。還不能從一份原始配置和一條連線，自動得出這些輸入，更不能直接證明整個客戶端合規。**
 
 ### 定義與證明
 
@@ -66,15 +66,15 @@
 - [ ] **P3｜Windows WFP 攔截繞過路由的流量。** 在受管範圍內攔截未進入 Forward 路由決策的外發，區分已授權出口與真正繞行，避免核心、WG 和控制面回環。驗收 IPv4／IPv6、TCP／UDP、DNS、綁定其他介面及路由切換；覆蓋啟停、崩潰與恢復，確認合法連線不被誤攔、攔截原因可查、退出後不遺留規則。
 - [x] **工程交付驗收。** 按[工程手冊](engineering.md)完成遠端 CI、Docker、真機連通、更新與回退；不得以本機交叉編譯代替。
 
-以下只要求**作出決定並記錄取捨**，不代表同意開發。對照 [ICR1 原答](routing-review-icr1.md)、[工程評議](routing-contract-review.md) 和 [UB-001](undefined-behavior.md)。
+以下只要求**作出決定並記錄取捨**，不代表同意開發。對照 [ICR1 原答](routing-review-icr1.md)、[工程評議](routing-contract-review.md) 和 [契約邊界](modules/Boundaries.md)。
 
-- [ ] **Q1｜Mixed 的能力。** 分別決定是否支援明文 HTTP 正向代理、IPv6 監聽、本機進程辨認。現有 SOCKS5／HTTP CONNECT、IPv4 監聽與 TUN 進程證據不能相互替代；IPv6 目的地支援也不等於 IPv6 監聽。
+- [ ] **Q1｜Mixed 的能力。** [明文 HTTP 正向代理](modules/Forward.md)已支援。仍需分別決定 IPv6 監聽、本機進程辨認；TUN 的進程證據不能直接套到 Mixed，IPv6 目的地支援也不等於 IPv6 監聽。
 - [x] **Q2｜不新增「進程 AND 域名」配置。** 不再列為待開發需求。保留 `match.any` 的原子間析取，不以 AND 重解既有配置或改寫第一命中。[RR-D2／D3](modules/Rules.md) 定義原子內合取，不要求產品開放此語法。
 - [ ] **Q3｜使用者能看到哪種失敗？** 分開裁決 SOCKS5／CONNECT 在等待首包時的成功回覆、策略拒絕和撥號失敗；第一個 A 不可達但還有 A／AAAA 時，是否可重試、如何維持原授權。另決定是否提供遠端解析選項，不把它寫成 EX-A 的既有義務。
 
 ## 明確不排入本輪
 
-- [TODO-001](todo.md) 仍封存：WireGuard 服務開機自啟不是 G2 的缺件。Portable 預設不變，不恢復強制常駐服務。受管流量的 WFP 攔截另見 P3。
+- **TODO-001｜WireGuard 服務開機自啟暫緩**（2026-12-14）。不屬於 G2；Portable 仍是預設，服務模式預設按需啟動。若重開，只供已配置 WG 的服務模式明示選用，須處理開機時網卡、路由及服務尚未就緒（延遲啟動、有限重試與離線配置），實機重啟驗證登入前後及斷網再連。WFP 攔截另見 P3。
 - 暫緩 Windows Forward（v1）的多跳代理鏈支援。[服務端原生 sing-box 產物](server-v2.md)已支援有序多跳。
 - 其他暫緩項目：每應用獨立 DNS／Fake-IP、跨重啟保存手選或假地址、ICMP ping、遊戲 UDP NAT 調優、自研 Android 客戶端。
 - 更上層的全網互連與備路、健康監測通知、限時資源授權另行規劃，不併入本輪 Windows 驗收。

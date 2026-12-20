@@ -20,7 +20,7 @@ python3 tests/formal/observation/run.py
 
 **F2 是獨立的[即時驗收](observation/run.py)。** 從目前檢出的源碼建立臨時測試副本，使用獨立 Cargo target，不切換 Git 版本。[輸入](observation/cases.py)在 Rust 運行前建立；[探針](observation/Probe.rs)只記合成流，不從選中的出口推測規則看見的值。[檢查器](observation/Verify.lean)依[觀測契約](../../docs/modules/Observation.md)檢查每輪原件、合法變體、負對照、16 對雙流與刻意錯讀。僅在臨時副本變異，既有回歸必須在原版通過、在錯讀版因預期斷言失敗。看到 `PASS F2 (live)` 才算通過。下列保存、重放與深度選項屬於 F0/F1。
 
-單獨執行 Rust 的 ignored 測試只會產生觀測，**以 Python 命令退出碼為準**。它每次重編 IRM-1 六模組和檢查器，重用 [CheckIRM](../../scripts/CheckIRM.lean) 審計公理依賴。正常案例全被接受，且錯誤對照都在指定檢查被拒絕，才返回 0。缺資料、建置失敗與未找到見證也會讓命令失敗；這些不自動構成產品違規的證明。
+單獨執行 Rust 的 ignored 測試只會產生觀測，**以 Python 命令退出碼為準**。它每次重編 IRM-1 全部模組和檢查器，重用 [CheckIRM](../../scripts/CheckIRM.lean) 審計公理依賴。正常案例全被接受，且錯誤對照都在指定檢查被拒絕，才返回 0。缺資料、建置失敗與未找到見證也會讓命令失敗；這些不自動構成產品違規的證明。
 
 ```sh
 # 保留實際事件。目錄須尚未存在；不指定 --save 時只用臨時目錄。

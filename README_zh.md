@@ -49,12 +49,11 @@ git clone https://github.com/marko1616/marko-interconnect.git && cd marko-interc
 - [工程驗收、CI 和發佈](docs/engineering.md) — `bash start.sh verify` 跑主機測試；`bash scripts/engineering.sh` 另做建置與驗包。
 
 - [IRM-1 模組規格與 Lean 證明](docs/modules/README.md) · [Windows 如何選出口、避免 DNS 洩漏與已知差異](client/docs/irm1.md)。
-  - 以 Lean 4.19.0 檢查六個 IRM-1 模組，並審計公理依賴: `bash start.sh check-lean --audit`.
+  - 以 Lean 4.19.0 檢查所有 IRM-1 證明模組，並審計公理依賴: `bash start.sh check-lean --audit`.
 
 - [Windows 綠色客戶端說明（英文）](docs/windows-desktop.md) — 啟動、代理與 TUN、連線面板、日誌與異常恢復（同時隨 ZIP 打包為 `START-HERE.md`）。
 - [服務端配置指南（v2）](docs/server-v2.md) — 多訂閱、重命名規則、國家／自訂選擇組、分流策略、DNS 與 WireGuard 網路。
 - [配置 API 參考（`/v1/profiles`）](docs/v1-profiles.md) — Windows v1 策略／出站／WireGuard 接口與 Android SFA 地址。
 - [架構與工程約定](docs/architecture.md) — 模組邊界、Rust 型別契約與測試命令。
-- [已知未定義行為（UB）](docs/undefined-behavior.md) — 已歸檔的路由邊界案例與建議替代方案。
+- [契約邊界與未充分指定的行為](docs/modules/Boundaries.md) — 哪些更新時序仍容許直連？相同出口會留下多少 DNS 查詢？哪些答案已被排除？
 - [Interconn V4 TODO](docs/todo-v4.md) — Windows 實機驗收、產品取捨與尚未完成的形式化工作。
-- [延後功能與 TODO 歸檔](docs/todo.md) — 已評估但暫不實作的項目記錄。

@@ -1,7 +1,7 @@
 # Interconn：一條規則究竟承諾了什麼？
 
 2026-12-14 · Windows Forward · 原始碼基線 `93190b2fdd47da9982a6750c58c25c39d9aaa6db`
-[填答者原文與現行情境](routing-review-icr1.md) · [架構](architecture.md) · [UB 歷史](undefined-behavior.md)
+[填答者原文與現行情境](routing-review-icr1.md) · [架構](architecture.md) · [現行契約邊界](modules/Boundaries.md)
 
 **評議稿，不是已採納規格。** 下文的「建議」是 marko-bot 的主張；沒有替填答者改票。例子中的 DNS 結果、地區與故障均是假設；證據是程式分支、規範和上游原始碼，不是線上測量。文中 Rust 短路徑相對於 `client/src/v1/`。
 

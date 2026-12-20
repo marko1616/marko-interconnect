@@ -31,7 +31,7 @@
 | [D3](#d3) | 快取的邊界 | 是 | 不算 | 支持 |
 | [D4](#d4) | 成功的含義 | 待定 | 待定 | 待定 |
 
-[UB-001 原檔](undefined-behavior.md)與本次評分分開保留；不自動增刪 UB 編號。下列 Rust 短路徑相對於 `client/src/v1/`。
+問卷中的「算 UB」是當時的分類票，不是現行定理；判定同一輸入是否仍有兩個合法答案，見[契約邊界](modules/Boundaries.md)。下列 Rust 短路徑相對於 `client/src/v1/`。
 
 ## A · 進程與規則優先序
 
@@ -41,7 +41,7 @@
 
 - 現況：進程規則排在前面，這條登入連線走新加坡。後面的域名規則不再參與，也不會因為域名更具體就改走香港。
 - 取捨：同一個 App 的連線保持同一出口，還是同一個登入服務跨 App 保持同一出口？
-- 來源：UB-001 · docs/undefined-behavior.md § Defined Contract；server/migration.py:233–257；policy.rs:419–441
+- 來源：server/migration.py:233–257；policy.rs:419–441
 - 原答（定義／UB／保留現況）：**待定／算 UB／反對**
 
 > 我們需要結合所有規則明確探討所有優先級的*全序*關係。我朋友要用到這個場景的明確定義。
@@ -52,7 +52,7 @@
 
 - 現況：服務端 v2 的 match.any 是「或」。把進程和域名列成兩項，符合任一項就命中；沒有單一條件可以直接表達兩者的交集。
 - 取捨：這種交集應屬於規則語言的承諾，還是把它明確排除在支援範圍之外就足夠？
-- 來源：UB-001 · docs/undefined-behavior.md § Why It Happens；server/schema/config-v2.json:1862–2040
+- 來源：server/schema/config-v2.json:1862–2040
 - 原答（定義／UB／保留現況）：**待定／算 UB／支持**
 
 > 我甚至需要加强上一個題目的結論看到這個，引入積類型后的序問題還會更麻煩。我支持單純因爲我沒場景目前
@@ -63,7 +63,7 @@
 
 - 現況：TUN 這次有進程資訊，先命中進程。Mixed 不提供進程身分，略過這條規則，改由域名決定出口。
 - 取捨：進程綁定的承諾應限於能識別進程的入口，還是使用者可以要求跨入口一致？
-- 來源：UB-001 · docs/undefined-behavior.md § Ingress asymmetry；forward.rs · IngressSource；policy.rs:469–478
+- 來源：forward.rs · IngressSource；policy.rs:469–478
 - 原答（定義／UB／保留現況）：**待定／待定／有條件**
 
 > 支持僅限系統層面真的無法通過mixed協議獲取代理信息的時候。

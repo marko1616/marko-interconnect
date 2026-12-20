@@ -23,7 +23,7 @@ class LeanCheckTests(unittest.TestCase):
         version, *builds, audit = self.run.call_args_list
         self.assertEqual(version.args[0][-1], "--version")
         self.assertEqual([c.args[0][-1] for c in builds],
-                         ["Configuration.lean", "Routing.lean", "Rules.lean", "Execution.lean", "Selectors.lean", "Observation.lean"])
+                         ["Configuration.lean", "Routing.lean", "Rules.lean", "Execution.lean", "Selectors.lean", "Observation.lean", "Boundaries.lean"])
         self.assertEqual(Path(audit.args[0][-1]), ROOT / "scripts/CheckIRM.lean")
         tmp = Path(audit.kwargs["env"]["LEAN_PATH"])
         self.assertNotEqual(str(tmp), "stale")
