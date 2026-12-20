@@ -1,12 +1,14 @@
 """Application rule validation, precedence and redaction."""
 
+import json
 import unittest
 
 from server import contracts as s_contracts
 from server import redaction as s_redaction
 from server import settings as s_settings
-from server.tests.fixtures.config import application_root
-from server.tests.reference import queries as p_policy_queries
+from server.explain import decision
+from server.tests.fixtures.config import application_root, nodes
+from server.tests.fixtures.v2_helpers import artifact
 
 
 class PolicyTests(unittest.TestCase):
@@ -33,11 +35,12 @@ class PolicyTests(unittest.TestCase):
         root['devices'][0]['application_rules'].insert(0, {'id': 'path-direct', 'process_path': ['/usr/bin/curl'],
             'route': 'direct', 'force_proxy_chain': False})
         settings = s_settings.device_settings(root)['phone']
-        result = p_policy_queries.decision(settings, {'process_name': ['curl'], 'process_path': ['/usr/bin/curl']})
+        ir = json.loads(artifact(settings, nodes()).ir)
+        result = decision(ir, {'process_name': ['curl'], 'process_path': ['/usr/bin/curl']})
         self.assertTrue(result['force_proxy_chain'])
         self.assertEqual(result['rule_id'], 'browser')
-        self.assertFalse(p_policy_queries.decision(settings, {'process_name': ['other']})['matched'])
-        with self.assertRaises(s_contracts.Invalid): p_policy_queries.decision(settings, {'process_name': ['curl', 'other']})
+        self.assertEqual(decision(ir, {'process_name': ['other']})['outcome'], 'unknown')
+        with self.assertRaises(s_contracts.Invalid): decision(ir, {'process_name': ['curl', 'other']})
         root['devices'][0]['application_rules'].append(dict(root['devices'][0]['application_rules'][1], id='duplicate'))
         with self.assertRaisesRegex(s_contracts.Invalid, 'identity_conflict'): s_settings.device_settings(root)
 

@@ -18,18 +18,6 @@ def private_dir(path):
     path.chmod(0o700)
 
 
-def initialize(root=ROOT):
-    path = root / "private-config"
-    private_dir(path)
-    target = path / "settings.json"
-    template = (root / "server/templates/private-config/settings.json").read_bytes()
-    # Never overwrite a user-populated file: keep the original private settings.
-    with target.open("xb") as f:
-        os.chmod(target, 0o600)
-        f.write(template)
-    return target
-
-
 def render(root=ROOT):
     s = copy.deepcopy(load_settings(root / "private-config/settings.json"))
     for name in ("runtime", "state"):

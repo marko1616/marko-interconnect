@@ -17,15 +17,14 @@ from server.tests.fixtures.config import (
     settings,
     system_settings,
 )
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import selection as s_selection
+from server.tests.fixtures.v2_helpers import compile_effective, measured_catalog
 
 
 class SystemWireGuardTests(unittest.TestCase):
     def profile(self, value):
         s_settings.validate(value)
-        chosen, _ = s_selection.select(nodes(), value, lambda *_: 1, no_check)
-        return s_profiles.build_profile(value, chosen)
+        chosen, _ = measured_catalog(nodes(), value, lambda *_: 1, no_check)
+        return compile_effective(value, chosen)
 
     def assert_system_endpoint(self, profile, name='wg0', address='10.77.0.2/24'):
         endpoint, = profile['endpoints']
@@ -106,10 +105,8 @@ class SystemWireGuardTests(unittest.TestCase):
         for mode in ('global', 'blacklist', 'whitelist'):
             with self.subTest(mode=mode):
                 value['mode'] = mode
-                full = s_profiles.variant_profile(base, mode, True,
-                    s_profiles.proxy_options({}), 'https://example.invalid/foreign.srs')
-                client = s_profiles.client_variant(base, value,
-                    foreign_url='https://example.invalid/foreign.srs')
+                full = compile_effective(value, nodes(), variant=mode + '-full')
+                client = self.profile(value)
                 for profile in (full, client):
                     self.assert_system_endpoint(profile, name='wg-private')
                     self.assertEqual(profile['endpoints'], base['endpoints'])
@@ -120,11 +117,10 @@ class SystemWireGuardTests(unittest.TestCase):
         base = self.profile(system_settings())
         for mode in ('global', 'blacklist', 'whitelist'):
             with self.subTest(mode=mode):
-                profile = s_profiles.variant_profile(base, mode, False,
-                    s_profiles.proxy_options({}), 'https://example.invalid/foreign.srs')
-                self.assertNotIn('endpoints', profile)
+                profile = compile_effective(system_settings(), nodes(), variant=mode + '-proxyonly')
+                self.assertFalse(profile['endpoints'])
                 self.assertEqual([inbound['type'] for inbound in profile['inbounds']], ['mixed'])
-                self.assertFalse(any(rule.get('outbound') == 'wg-ipv6'
+                self.assertFalse(any(rule.get('outbound') == base['endpoints'][0]['tag']
                                      for rule in profile['route']['rules']))
                 s_probes.check_profile(profile)
         self.assert_system_endpoint(base)
@@ -141,7 +137,7 @@ class SystemWireGuardTests(unittest.TestCase):
                     value = s_settings.device_settings(root)['phone']
                     self.assertEqual(value['platform'], platform)
                     self.assertEqual(value['wireguard'], device['wireguard'])
-                    profile = s_profiles.client_variant(self.profile(value), value)
+                    profile = self.profile(value)
                     self.assert_system_endpoint(profile, name='wg-private')
                     self.assertEqual([inbound['type'] for inbound in profile['inbounds']],
                                      {'mixed': ['mixed'], 'tun': ['tun'],

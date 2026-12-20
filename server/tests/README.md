@@ -26,8 +26,9 @@ bash start.sh fetch-assets
 ```
 
 Put reusable builders and test doubles in [fixtures](fixtures/). Do not import
-a test module to obtain a helper. [reference](reference/) contains the legacy
-reference implementation used for comparison, not production server code.
+a test module to obtain a helper. Supply synthetic inputs, measurements and
+loopback peers; run the real catalog, device binding and compiler. Check the
+observable result independently, not the output of a second compiler.
 
 The [Rust/Lean contract checks](../../tests/formal/README.md) span the server
 and client. Run them separately; Python discovery does not launch Cargo or Lean.

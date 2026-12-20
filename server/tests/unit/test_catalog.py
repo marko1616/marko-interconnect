@@ -14,8 +14,7 @@ from server import subscriptions as s_subscriptions
 from server import transport as s_transport
 from server.tests.fixtures.catalog import documented_rules, multi_settings
 from server.tests.fixtures.config import no_check, nodes, settings
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import selection as s_selection
+from server.tests.fixtures.v2_helpers import compile_effective, measured_catalog
 
 
 class CatalogTests(unittest.TestCase):
@@ -41,8 +40,8 @@ class CatalogTests(unittest.TestCase):
         s['subscriptions'][1]['rename_rules'] = []
         self.assertEqual([v['rename_rules'] for v in s_subscriptions.subscription_sources(s)], [[], []])
         converted, metadata, _ = s_subscriptions.collect_subscriptions(s, lambda _: b'feed', lambda _: nodes())
-        chosen, _ = s_selection.select(converted, s, lambda *_: 1, no_check, metadata=metadata)
-        self.assertIn('HK a', [n['tag'] for n in chosen['all']])
+        chosen, _ = measured_catalog(converted, s, lambda *_: 1, no_check, metadata=metadata)
+        self.assertIn('HK a', [r['display_name'] for r in chosen.document()['nodes']])
         legacy = settings(); legacy['rename_rules'] = s['rename_rules']
         self.assertEqual(s_subscriptions.subscription_sources(legacy)[0]['rename_rules'], s['rename_rules'])
 
@@ -56,8 +55,8 @@ class CatalogTests(unittest.TestCase):
         def names():
             converted, metadata, _ = s_subscriptions.collect_subscriptions(
                 s, lambda src: src['name'].encode(), convert)
-            chosen, _ = s_selection.select(converted, s, lambda *_: 1, no_check, metadata=metadata)
-            return {n['server_port']: n['tag'] for n in chosen['all'] if n['type'] == 'socks'}
+            chosen, _ = measured_catalog(converted, s, lambda *_: 1, no_check, metadata=metadata)
+            return {n['server_port']: n['tag'] for n in [r['connection'] for r in chosen.document()['nodes']] if n['type'] == 'socks'}
         both = names()
         self.assertEqual(both[100], 'HK-001')
         self.assertEqual(both[200], 'HK-001 [2]')
@@ -226,7 +225,7 @@ class RenameAndPoolTests(unittest.TestCase):
 
     def test_health_counts_do_not_mix_own_hy2_with_subscription_hk(self):
         for own_live in (True, False):
-            chosen, report = s_selection.select(nodes(), settings(),
+            chosen, report = measured_catalog(nodes(), settings(),
                 lambda n, _: None if n['tag'] == 'hk-own-hy2' and not own_live else 1, no_check)
             counts = report['counts']
             for group in ('hk', 'sg', 'other', 'own_hy2', 'all'):
@@ -234,18 +233,20 @@ class RenameAndPoolTests(unittest.TestCase):
                 self.assertLessEqual(counts[group]['healthy'], counts[group]['tested'])
             self.assertEqual(counts['all']['healthy'],
                              sum(counts[group]['healthy'] for group in ('hk', 'sg', 'other', 'own_hy2')))
-            self.assertEqual(counts['all']['retained'], len(chosen['all']))
+            self.assertEqual(counts['all']['retained'], len(chosen.document()['nodes']))
 
     def test_dead_own_hy2_is_not_in_any_selector(self):
-        chosen, info = s_selection.select(nodes(), settings(),
+        chosen, info = measured_catalog(nodes(), settings(),
             lambda n, _: None if n['tag'] == 'hk-own-hy2' else 1, no_check)
         self.assertFalse(info['own_hy2_healthy'])
-        self.assertNotIn('hk-own-hy2', json.dumps(s_profiles.build_profile(settings(), chosen)))
+        self.assertNotIn('hk-own-hy2', json.dumps(compile_effective(settings(), chosen)))
 
     def test_missing_or_failed_sg_never_uses_general_pool(self):
         with self.assertRaisesRegex(s_contracts.Invalid, 'singapore_unavailable'):
-            s_selection.select(nodes() + [dict(nodes()[0], tag='Japan')], settings(),
-                lambda n, _: None if n['tag'].startswith('sg-') else 1, no_check)
+            s = settings()
+            catalog, _ = measured_catalog(nodes() + [dict(nodes()[0], tag='Japan',server_port=5432)], s,
+                lambda n, _: None if n['tag'].startswith('SG ') else 1, no_check)
+            compile_effective(s, catalog)
 
 
 if __name__ == '__main__':

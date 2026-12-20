@@ -9,7 +9,7 @@ from server.tests.fixtures.config import (
     settings,
     system_settings,
 )
-from server.tests.reference import profiles as s_profiles
+from server.tests.fixtures.v2_helpers import model_for, plan_for
 
 
 class SystemWireGuardTests(unittest.TestCase):
@@ -65,7 +65,7 @@ class SystemWireGuardTests(unittest.TestCase):
         system['wireguard']['system'] = True
         named = copy.deepcopy(system)
         named['wireguard']['name'] = 'wg-private'
-        contracts = {s_profiles.client_contract(value) for value in (legacy, system, named)}
+        contracts = {plan_for(model_for(value)).contract for value in (legacy, system, named)}
         self.assertEqual(len(contracts), 3)
 
 

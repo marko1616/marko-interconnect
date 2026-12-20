@@ -2,7 +2,6 @@ from management import docker as cli_docker
 import shutil
 import subprocess
 import sys
-import json
 from pathlib import Path
 import tempfile
 import unittest

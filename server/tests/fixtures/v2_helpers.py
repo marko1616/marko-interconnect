@@ -2,9 +2,13 @@
 
 import copy
 import json
+import time
 
+from server.catalog import CatalogService
 from server.compiler import compile_artifact
-from server.configuration import bind_devices, normalize
+from server.configuration import bind_devices, normalize, resolve
+from server.model import CatalogSnapshot
+from server.sources import static_nodes
 from server.tests.fixtures.catalog import catalog as synthetic_catalog
 
 
@@ -58,9 +62,22 @@ def plan_for(model, variant="canonical"):
     return next(p for p in bind_devices(model) if p.variant == variant)
 
 
+def measured_catalog(nodes, settings, measure, checker, *, metadata=None, measure_download=None):
+    """Inject measurements only. The production catalog owns names, scores and health."""
+    model = model_for(settings)
+    public = resolve(model.document(), model.credentials())
+    catalog = CatalogService(
+        measure, measure_download or measure, checker, time.monotonic
+    ).build(model, (nodes, metadata or {}, static_nodes(public), []))
+    return catalog, catalog.document()["summary"]
+
+
 def artifact(settings, values, variant="canonical"):
     model = model_for(settings)
-    catalog = synthetic_catalog(model, values)
+    if isinstance(values, CatalogSnapshot):
+        catalog = values
+    else:
+        catalog = synthetic_catalog(model, values)
     return compile_artifact(plan_for(model, variant), catalog)
 
 
@@ -71,3 +88,11 @@ def compile_effective(settings, values, inbound=None, *, variant="canonical"):
             inbound if i["type"] == "mixed" else i for i in profile["inbounds"]
         ]
     return profile
+
+
+def published_profiles(publisher):
+    """Read the real immutable generation; no generation is not an empty one."""
+    generation = publisher.control.generation
+    if generation is None:
+        return None
+    return {a.device_id: a.profile for a in generation.artifacts if a.variant == "canonical"}

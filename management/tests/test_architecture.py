@@ -26,12 +26,20 @@ class ArchitectureTests(unittest.TestCase):
             package = module.split('.')[:-1]
             graph[module] = set()
             for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    graph[module].update(alias.name for alias in node.names)
                 if isinstance(node, ast.ImportFrom):
                     self.assertFalse(any(n.name == '*' for n in node.names), str(path))
                     if node.level:
                         base = package[:len(package) - node.level + 1]
                         target = '.'.join(base + ([node.module] if node.module else []))
-                        graph[module].add(target)
+                    else:
+                        target = node.module or ''
+                    graph[module].add(target)
+                    graph[module].update(target + '.' + n.name for n in node.names)
+            for target in graph[module]:
+                self.assertFalse(target == 'tests' or target.startswith(('tests.', 'server.tests.', 'management.tests.'))
+                                 or target in ('server.tests', 'management.tests'), (module, target))
         def visit(module, stack):
             self.assertNotIn(module, stack, ' -> '.join(stack + [module]))
             for target in graph.get(module, ()):

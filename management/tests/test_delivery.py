@@ -135,6 +135,16 @@ class Journey(unittest.TestCase):
                 )
             )
 
+    def test_init_does_not_replace_an_installed_pair(self):
+        cfg, keys = onboarding.new_settings(self.root, self.base, self.feed)
+        target = onboarding.install(self.root, cfg, keys)
+        before = {p.name: p.read_bytes() for p in self.private.iterdir()}
+        different = onboarding.new_settings(self.root, self.base, self.feed)
+        with self.assertRaises(FileExistsError):
+            onboarding.install(self.root, *different)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.private.iterdir()})
+        self.assertEqual(load_model(target).credentials(), keys)
+
     def test_existing_setup_only_starts_after_confirmation(self):
         onboarding.setup(self.root, Answers(self.base, self.feed, True))
         with patch(

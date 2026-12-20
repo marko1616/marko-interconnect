@@ -53,15 +53,6 @@ class Publisher:
         self.rule_assets = rule_assets
 
     @property
-    def data(self):
-        g = self.control.generation
-        return (
-            {a.device_id: a.profile for a in g.artifacts if a.variant == "canonical"}
-            if g
-            else None
-        )
-
-    @property
     def source_status(self):
         return self.sources.source_status
 

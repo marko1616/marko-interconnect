@@ -67,7 +67,8 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(s['shared']['own_hy2']['password'], s['shared']['proxy_chains'][chain]['hops'][0]['password'])
 
     def test_domain_suffix_and_hosts_relationship(self):
-        s = redact(sample())['settings']; match = s['devices'][0]['destination_rules'][0]['match']
+        s = redact(sample())['settings']
+        match = s['devices'][0]['destination_rules'][0]['match']
         self.assertTrue(match['domain'][0].endswith('.' + match['domain_suffix'][0]))
         self.assertEqual(next(iter(s['services']['SERVICE_0002']['hosts'])), match['domain'][0])
 

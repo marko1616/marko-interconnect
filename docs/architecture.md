@@ -18,7 +18,7 @@ server/                      Python profile publisher (python -m server)
   explain.py, projection.py  Route explanation and bounded request projection
   publisher.py, http_api.py, runtime.py  Orchestration and HTTP handlers
   data/, schema/, templates/
-  tests/                     unit/ and integration/ suites; fixtures/ and reference/ support
+  tests/                     unit/ and integration/ suites; shared fixtures/ exercise the production pipeline
 client/                      Rust client workspace
   src/contracts/             Opaque types, typestate transitions, restrictive traits
   src/implementation/        Filesystem, network, and core process implementations

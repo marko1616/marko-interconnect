@@ -22,7 +22,6 @@ from server.publication import CoreValidator
 from server.publisher import Publisher
 from server.settings import decode, load_model
 from server.storage import atomic_write, encode
-from server.tests.fixtures import ROOT
 from server.tests.fixtures.catalog import catalog
 from server.tests.fixtures.config import (
     application_root,
@@ -30,6 +29,7 @@ from server.tests.fixtures.config import (
     nodes,
     root_settings,
 )
+from server.tests.fixtures.v2_helpers import published_profiles
 
 
 class ModelTests(unittest.TestCase):
@@ -123,18 +123,6 @@ class ModelTests(unittest.TestCase):
         )
         with self.assertRaises(Invalid):
             CoreValidator(check_profile).validate(b)
-
-    def test_runtime_does_not_import_v1_compiler_or_test_oracle(self):
-        import ast
-
-        for path in (ROOT / "server").rglob("*.py"):
-            if "tests" in path.parts:
-                continue
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.ImportFrom):
-                    self.assertNotIn("reference", node.module or "")
-        self.assertFalse((ROOT / "server" / "profiles.py").exists())
-        self.assertFalse((ROOT / "server" / "selection.py").exists())
 
 
 class TransactionTests(unittest.TestCase):
@@ -247,7 +235,7 @@ class TransactionTests(unittest.TestCase):
         self.assertIsNone(q.control.generation)
         q = self.publisher()
         q.restore()
-        self.assertEqual(q.data, p.data)
+        self.assertEqual(published_profiles(q), published_profiles(p))
 
     def test_render_secrets_first_preserves_env_and_private_files(self):
         private = self.path / "private-config"

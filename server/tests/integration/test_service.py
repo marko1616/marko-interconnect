@@ -1,7 +1,6 @@
 """Profile validation, publication, HTTP and management commands."""
 
 import base64
-import copy
 import json
 import os
 import re
@@ -24,6 +23,7 @@ from server import contracts as s_contracts
 from server import diagnostics as s_diagnostics
 from server import http_api as s_http_api
 from server import probes as s_probes
+from server import projection
 from server import publisher as s_publisher
 from server import settings as s_settings
 from server import storage as s_storage
@@ -37,31 +37,34 @@ from server.tests.fixtures.config import (
     root_settings,
     settings,
 )
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import selection as s_selection
+from server.tests.fixtures.v2_helpers import (
+    compile_effective,
+    measured_catalog,
+    model_for,
+    published_profiles,
+)
 
 
 class ConfigTests(unittest.TestCase):
     def test_dns_hosts_all_variants_real_core_and_legacy_unchanged(self):
         s = settings(); s.pop('dns_hosts', None)
-        chosen, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        legacy = s_profiles.build_profile(s, chosen)
+        chosen = nodes()
+        legacy = compile_effective(s, chosen)
         s['dns_hosts'] = {}
-        self.assertEqual(s_profiles.build_profile(s, chosen), legacy)
+        self.assertEqual(compile_effective(s, chosen), legacy)
         s['dns_hosts'] = {'exact.example.invalid': ['192.0.2.9', '2001:db8::9']}
-        base = s_profiles.build_profile(s, chosen)
+        base = compile_effective(s, chosen)
         for mode in ('global', 'blacklist', 'whitelist'):
             for full in (False, True):
-                p = s_profiles.variant_profile(base, mode, full, s_profiles.proxy_options({}),
-                                      'https://example.invalid/api/rules/geoip-foreign.srs')
+                p = compile_effective(s, chosen, variant=mode + ('-full' if full else '-proxyonly'))
                 self.assertEqual(p['dns']['rules'][0]['server'], 'dns-hosts')
                 self.assertEqual(p['route']['rules'][1], {
                     'domain': ['exact.example.invalid'], 'action': 'resolve', 'server': 'dns-hosts'})
                 self.assertEqual(p['route']['default_domain_resolver'], 'bootstrap')
                 s_probes.check_profile(p)
-        self.assertEqual(base, s_profiles.build_profile(s, chosen))
+        self.assertEqual(base, compile_effective(s, chosen))
         s['dns_hosts'] = {}
-        self.assertEqual(s_profiles.build_profile(s, chosen), legacy)
+        self.assertEqual(compile_effective(s, chosen), legacy)
 
     def test_domain_regex_routes_dns_and_accepts_legacy_rule_shape(self):
         s = settings()
@@ -70,15 +73,14 @@ class ConfigTests(unittest.TestCase):
         s['direct']['domain_regex'] = [direct_regex]
         s['singapore']['domain_regex'] = [sg_regex]
         s_settings.validate(s)
-        chosen, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        profile = s_profiles.build_profile(s, chosen)
-        sets = {item['tag']: item['rules'] for item in profile['route']['rule_set']
-                if item['type'] == 'inline'}
-        self.assertIn({'domain_regex': [direct_regex]}, sets['force-direct'])
-        self.assertIn({'domain_regex': [sg_regex]}, sets['singapore'])
+        chosen = nodes()
+        profile = compile_effective(s, chosen)
+        for regex, outbound in [(direct_regex, 'direct'), (sg_regex, 'sg')]:
+            self.assertIn({'domain_regex': [regex], 'action': 'route', 'outbound': outbound},
+                          profile['route']['rules'])
         self.assertIn({'domain_regex': [direct_regex], 'action': 'route', 'server': 'bootstrap'},
                       profile['dns']['rules'])
-        self.assertIn({'domain_regex': [sg_regex], 'action': 'route', 'server': 'dns-sg'},
+        self.assertIn({'domain_regex': [sg_regex], 'action': 'route', 'server': 'dispatcher-dns-sg'},
                       profile['dns']['rules'])
         s_probes.check_profile(profile)
         s['direct'].pop('domain_regex')
@@ -92,31 +94,26 @@ class ConfigTests(unittest.TestCase):
         root = root_settings(s)
         effective = s_settings.device_settings(root)['phone']
         self.assertIsNone(effective['wireguard'])
-        chosen, _ = s_selection.select(nodes(), effective, lambda n, s: 1, no_check)
-        base = s_profiles.build_profile(effective, chosen)
-        self.assertEqual(base['inbounds'], [])
+        chosen, _ = measured_catalog(nodes(), effective, lambda n, s: 1, no_check)
+        base = compile_effective(effective, chosen)
+        self.assertEqual([i['type'] for i in base['inbounds']], ['mixed'])
         self.assertEqual(base['endpoints'], [])
         for mode in ('global', 'blacklist', 'whitelist'):
-            profile = s_profiles.variant_profile(base, mode, False, s_profiles.proxy_options({}),
-                                        'https://example.invalid/foreign.srs')
+            profile = compile_effective(effective, chosen, variant=mode + '-proxyonly')
             self.assertEqual([x['type'] for x in profile['inbounds']], ['mixed'])
-            self.assertNotIn('endpoints', profile)
+            self.assertFalse(profile['endpoints'])
             s_probes.check_profile(profile)
-            with self.assertRaisesRegex(s_contracts.Invalid, 'wireguard_not_configured'):
-                s_profiles.variant_profile(base, mode, True, s_profiles.proxy_options({}),
-                                  'https://example.invalid/foreign.srs')
+            self.assertNotIn(mode + '-full', model_for(effective).document()['devices']['fixture']['variants'])
 
     def test_six_variants_and_proxy_arguments(self):
         s = settings()
-        chosen, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        base = s_profiles.build_profile(s, chosen)
+        chosen = nodes()
         self.assertEqual(len(s_constants.CONFIG_PATHS), 6)
         for mode in ('global', 'blacklist', 'whitelist'):
             for full in (True, False):
-                p = s_profiles.variant_profile(base, mode, full, s_profiles.proxy_options({}),
-                                      'https://example.invalid/foreign.srs')
+                p = compile_effective(s, chosen, variant=mode + ('-full' if full else '-proxyonly'))
                 self.assertEqual(any(x['type'] == 'tun' for x in p['inbounds']), full)
-                self.assertEqual('endpoints' in p, full)
+                self.assertEqual(bool(p['endpoints']), full)
                 self.assertEqual(p['inbounds'][-1]['type'], 'mixed')
                 self.assertEqual(p['inbounds'][-1]['listen'], '127.0.0.1')
                 self.assertEqual(p['inbounds'][-1]['listen_port'], 10808)
@@ -129,12 +126,12 @@ class ConfigTests(unittest.TestCase):
                         self.assertEqual(rule_set['http_client'], {'detour': 'proxy'})
                         self.assertNotIn('download_detour', rule_set)
                 s_probes.check_profile(p)
-        inbound = s_profiles.proxy_options({'port': ['20808'], 'listen': ['::1'],
+        inbound = projection.proxy_options({'port': ['20808'], 'listen': ['::1'],
                                    'user': ['alice'], 'password': ['secret']})
         self.assertEqual(inbound['users'], [{'username': 'alice', 'password': 'secret'}])
         for query in ({'port': ['0']}, {'port': ['65536']}, {'listen': ['example.com']},
                       {'user': ['alice']}, {'port': ['10808', '10809']}):
-            with self.assertRaises(s_contracts.Invalid): s_profiles.proxy_options(query)
+            with self.assertRaises(s_contracts.Invalid): projection.proxy_options(query)
 
     def test_real_core_normal_fallback_empty_whitelist(self):
         self.assertTrue(Path(s_constants.CORE).is_file(), 'real 1.14.2 core required')
@@ -142,8 +139,8 @@ class ConfigTests(unittest.TestCase):
             for empty in (False, True):
                 s = settings()
                 if empty: s['singapore'] = {'ip_cidr': [], 'domain': [], 'domain_suffix': []}
-                c, _ = s_selection.select(nodes(), s, lambda n, s: None if backup and n['tag'].startswith('hk-0') else 3)
-                s_probes.check_profile(s_profiles.build_profile(s, c))
+                c, _ = measured_catalog(nodes(), s, lambda n, s: None if backup and n['tag'].startswith('HK ') else 3, no_check)
+                s_probes.check_profile(compile_effective(s, c))
 
     def test_bare_wireguard_address_is_normalized_and_accepted(self):
         # Field regression: sing-box netip.ParsePrefix needs an explicit mask,
@@ -151,8 +148,8 @@ class ConfigTests(unittest.TestCase):
         s = settings(); s['wireguard']['address'] = '10.77.0.5'
         s_settings.validate(s)
         self.assertEqual(s['wireguard']['address'], '10.77.0.5/32')
-        chosen, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        profile = s_profiles.build_profile(s, chosen)
+        chosen = nodes()
+        profile = compile_effective(s, chosen)
         self.assertEqual(profile['endpoints'][0]['address'], ['10.77.0.5/32'])
         s_probes.check_profile(profile)
         # A non-host mask is still refused, and normalisation is idempotent.
@@ -209,7 +206,7 @@ class PublisherTests(unittest.TestCase):
         self.s['shared']['dns_hosts'] = {'custom.invalid': ['192.0.2.9']}
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh())
-        old, snapshot = copy.deepcopy(self.p.data), self.p.snapshot.read_bytes()
+        old, snapshot = published_profiles(self.p), self.p.snapshot.read_bytes()
         for data in old.values():
             self.assertEqual(json.loads(data)['dns']['servers'][0]['predefined'],
                              {'custom.invalid': ['192.0.2.9']})
@@ -217,31 +214,31 @@ class PublisherTests(unittest.TestCase):
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.error, 'dns_hosts_ip')
-        self.assertEqual(self.p.data, old)
+        self.assertEqual(published_profiles(self.p), old)
         self.assertEqual(self.p.snapshot.read_bytes(), snapshot)
         self.s['shared']['dns_hosts']['custom.invalid'] = ['2001:db8::9']
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh())
-        self.assertNotEqual(self.p.data, old)
+        self.assertNotEqual(published_profiles(self.p), old)
         restored = s_publisher.Publisher(self.settings, self.p.snapshot)
         restored.restore()
-        self.assertEqual(restored.data, self.p.data)
+        self.assertEqual(published_profiles(restored), published_profiles(self.p))
         del self.s['shared']['dns_hosts']
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh())
-        for data in self.p.data.values():
+        for data in published_profiles(self.p).values():
             self.assertNotIn('dns-hosts', data.decode())
 
     def test_refresh_failure_and_restart_preserve_valid_snapshot(self):
         self.assertTrue(self.p.refresh(), self.p.status())
-        old = self.p.data
+        old = published_profiles(self.p)
         def fail(s): raise ValueError('SECRET_SUBSCRIPTION')
         self.p.sources.fetcher = fail
         self.assertFalse(self.p.refresh())
-        self.assertEqual(self.p.data, old)
+        self.assertEqual(published_profiles(self.p), old)
         self.assertNotIn('SECRET', json.dumps(self.p.status()))
         q = s_publisher.Publisher(self.settings, self.p.snapshot); q.restore()
-        self.assertEqual(q.data, old)
+        self.assertEqual(published_profiles(q), old)
         self.assertEqual(self.p.snapshot.stat().st_mode & 0o777, 0o600)
 
     def test_two_devices_share_probe_but_receive_distinct_checked_profiles(self):
@@ -250,28 +247,28 @@ class PublisherTests(unittest.TestCase):
         calls = []
         self.p.catalog.measure = self.p.catalog.measure_download = lambda n, s: calls.append(n['tag']) or 1
         self.assertTrue(self.p.refresh(), self.p.status())
-        self.assertEqual(set(self.p.data), {'phone', 'tablet'})
-        phone = json.loads(self.p.data['phone'])
-        tablet = json.loads(self.p.data['tablet'])
+        self.assertEqual(set(published_profiles(self.p)), {'phone', 'tablet'})
+        phone = json.loads(published_profiles(self.p)['phone'])
+        tablet = json.loads(published_profiles(self.p)['tablet'])
         self.assertEqual(len(calls), 12)
         self.assertEqual(phone['endpoints'][0]['address'], ['10.77.0.2/32'])
         self.assertEqual(tablet['endpoints'][0]['address'], ['10.77.0.3/32'])
         self.assertNotEqual(phone['endpoints'][0]['private_key'], tablet['endpoints'][0]['private_key'])
         restored = s_publisher.Publisher(self.settings, self.p.snapshot); restored.restore()
-        self.assertEqual(restored.data, self.p.data)
+        self.assertEqual(published_profiles(restored), published_profiles(self.p))
         self.s['devices'].pop()
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         changed = s_publisher.Publisher(self.settings, self.p.snapshot); changed.restore()
-        self.assertIsNone(changed.data)
+        self.assertIsNone(published_profiles(changed))
 
     def test_wireguard_and_proxyonly_devices_publish_together(self):
         self.s['devices'].append({'id': 'server', 'api_key': 'server_' + 'z' * 40})
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh(), self.p.status())
-        self.assertEqual(json.loads(self.p.data['server'])['endpoints'], [])
+        self.assertEqual(json.loads(published_profiles(self.p)['server'])['endpoints'], [])
         restored = s_publisher.Publisher(self.settings, self.p.snapshot)
         restored.restore()
-        self.assertEqual(restored.data, self.p.data)
+        self.assertEqual(published_profiles(restored), published_profiles(self.p))
         server = ThreadingHTTPServer(('127.0.0.1', 0), s_http_api.handler_for(self.p))
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
@@ -293,7 +290,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_one_device_check_failure_preserves_previous_batch(self):
         self.assertTrue(self.p.refresh())
-        old = self.p.data
+        old = published_profiles(self.p)
         old_snapshot = self.p.snapshot.read_bytes()
         self.s = add_second_device(self.s)
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
@@ -302,7 +299,7 @@ class PublisherTests(unittest.TestCase):
                 raise s_contracts.Invalid('tablet_check_failed')
         self.p.validator.checker = reject_tablet
         self.assertFalse(self.p.refresh())
-        self.assertEqual(self.p.data, old)
+        self.assertEqual(published_profiles(self.p), old)
         self.assertEqual(self.p.snapshot.read_bytes(), old_snapshot)
         self.assertEqual(self.p.status()['error'], 'tablet_check_failed')
 
@@ -318,7 +315,7 @@ class PublisherTests(unittest.TestCase):
         self.s['devices'][0]['api_key'] = 'y' * 40
         s_storage.atomic_write(self.settings, s_storage.encode(self.s))
         q = s_publisher.Publisher(self.settings, self.p.snapshot); q.restore()
-        self.assertIsNone(q.data)
+        self.assertIsNone(published_profiles(q))
 
     def test_http_auth_get_post_not_ready_and_key_rotation(self):
         self.s['public_base_url'] = 'https://example.invalid/sfa/'
@@ -378,8 +375,8 @@ class PublisherTests(unittest.TestCase):
             req = urllib.request.Request(f'http://127.0.0.1:{server.server_port}/api/config-global-full?key={device["api_key"]}')
             with opener.open(req, timeout=2) as response:
                 self.assertEqual(json.loads(response.read())['endpoints'][0]['address'],
-                                 json.loads(self.p.data[ident])['endpoints'][0]['address'])
-        self.assertNotEqual(self.p.data['phone'], self.p.data['tablet'])
+                                 json.loads(published_profiles(self.p)[ident])['endpoints'][0]['address'])
+        self.assertNotEqual(published_profiles(self.p)['phone'], published_profiles(self.p)['tablet'])
 
 
 class RenderTests(unittest.TestCase):
@@ -388,9 +385,9 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn('wireguard', template['devices'][0])
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
-            shutil.copytree(ROOT / 'server/templates', r / 'server/templates')
             shutil.copytree(ROOT / 'server/data', r / 'server/data')
-            target = cli_settings.initialize(r)
+            target = r / 'private-config/settings.json'
+            cli_settings.private_dir(target.parent)
             s = root_settings(settings())
             s['devices'][0].pop('wireguard')
             s_storage.atomic_write(target, s_storage.encode(s))
@@ -403,10 +400,10 @@ class RenderTests(unittest.TestCase):
     def test_real_mount_shape_and_permissions(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = Path(tmp)
-            shutil.copytree(ROOT / 'server/templates', r / 'server/templates')
             shutil.copytree(ROOT / 'server/data', r / 'server/data')
-            target = cli_settings.initialize(r)
-            with self.assertRaises(FileExistsError): cli_settings.initialize(r)
+            target = r / 'private-config/settings.json'
+            cli_settings.private_dir(target.parent)
+            s_storage.atomic_write(target, (ROOT / 'server/templates/private-config/settings.json').read_bytes())
             with self.assertRaises(s_contracts.Invalid): cli_settings.render(r)
             s = root_settings(); s['shared']['dns_hosts'] = {'custom.invalid': ['192.0.2.9']}
             s['shared']['direct'] = {'domain': ['extra.example.invalid'], 'domain_suffix': [], 'ip_cidr': []}
@@ -576,7 +573,7 @@ class DiagnosticsTests(unittest.TestCase):
         s = settings()
         sp = root / "settings.json"; s_storage.atomic_write(sp, s_storage.encode(root_settings(s)))
         def reject_on_final(profile):
-            # select() checks the candidate list first; only the final profile carries rule_set.
+            # measured_catalog() checks the candidate list first; only the final profile carries rule_set.
             if "rule_set" in profile.get("route", {}):
                 raise s_contracts.Invalid("tool_failed")
         p = s_publisher.Publisher(sp, root / "snapshot.json", fetcher=lambda s: b"sub",
@@ -611,10 +608,10 @@ class ManualNodeTests(unittest.TestCase):
         sub = b"trojan://synthetic@sg.example.invalid:443?sni=sg.example.invalid#SG sub\n"
         manual = b"trojan://synthetic@hk.example.invalid:443?sni=hk.example.invalid#HK manual\n"
         merged = s_subscriptions.merge_nodes(s_transport.convert(sub), s_transport.convert(manual))
-        chosen, info = s_selection.select(merged, settings(), lambda n, s: 3, no_check)
+        chosen, info = measured_catalog(merged, settings(), lambda n, s: 3, no_check)
         self.assertFalse(info["hk_fallback"])
-        self.assertEqual(len(chosen["hk"]), 2)
-        self.assertEqual([n['tag'] for n in chosen['hk']], ['HK manual', 'hk-own-hy2'])
+        self.assertEqual(len(chosen.document()['nodes']), 3)
+        self.assertEqual({n['display_name'] for n in chosen.document()['nodes'] if n['country']=='HK'}, {'HK manual', 'hk-own-hy2'})
 
     def test_publisher_merges_and_rejects_manual_nodes(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)

@@ -1,6 +1,5 @@
 """Multi-source, naming, clock separation and fail-safe publication regressions."""
 import base64
-import copy
 import json
 import os
 import shutil
@@ -24,8 +23,11 @@ from server import subscriptions as s_subscriptions
 from server import transport as s_transport
 from server.tests.fixtures.catalog import documented_rules, multi_settings
 from server.tests.fixtures.config import no_check, nodes, root_settings, settings
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import selection as s_selection
+from server.tests.fixtures.v2_helpers import (
+    compile_effective,
+    measured_catalog,
+    published_profiles,
+)
 
 
 class CatalogTests(unittest.TestCase):
@@ -41,26 +43,25 @@ class CatalogTests(unittest.TestCase):
                         'server': 'node.example.invalid', 'server_port': 443,
                         'method': 'aes-128-gcm', 'password': 'synthetic'}],
             b'second': [{'type': 'vless', 'tag': name, 'server': 'other.example.invalid',
-                        'server_port': 443, 'uuid': '00000000-0000-4000-8000-000000000001'}
-                       for name in ['🇸🇬AWS新加坡04 | 电信移动优化', '🇸🇬AWS新加坡03丨电信移动', '🇯🇵AWS日本09 | 电信移动']]}
+                        'server_port': port, 'uuid': '00000000-0000-4000-8000-000000000001'}
+                       for port, name in enumerate(
+                           ['🇸🇬AWS新加坡04 | 电信移动优化', '🇸🇬AWS新加坡03丨电信移动', '🇯🇵AWS日本09 | 电信移动'], 443)]}
         converted, metadata, _ = s_subscriptions.collect_subscriptions(s, lambda src: src['name'].encode(),
                                                         lambda data: fixtures[data])
-        chosen, summary = s_selection.select(converted, s, lambda *_: 1, no_check, metadata=metadata)
-        self.assertEqual([n['tag'] for n in chosen['sg']], ['新加坡-AWS-001', '新加坡-AWS-002'])
-        self.assertEqual(summary['display_types']['AWS'], 3)
-        self.assertEqual(summary['display_types']['家宽'], 1)
-        profile = s_profiles.build_profile(s, chosen)
+        chosen, _ = measured_catalog(converted, s, lambda *_: 1, no_check, metadata=metadata)
+        sg = [r['connection'] for r in chosen.document()['nodes'] if r['country'] == 'SG']
+        self.assertCountEqual([n['tag'] for n in sg], ['新加坡-AWS-001', '新加坡-AWS-002'])
+        self.assertEqual({n['type'] for n in sg}, {'vless'})
+        profile = compile_effective(s, chosen)
         selectors = {n['tag']: n for n in profile['outbounds'] if n['type'] == 'selector'}
         self.assertEqual(set(selectors), {'proxy', 'sg', 'country-HKG', 'country-SGP', 'country-JPN'})
         self.assertEqual(selectors['proxy']['default'], '香港-家宽-001')
         self.assertIn('日本-AWS-001', selectors['proxy']['outbounds'])
-        self.assertEqual(selectors['sg']['outbounds'], ['新加坡-AWS-001', '新加坡-AWS-002'])
-        self.assertTrue(all(n['type'] == 'vless' for n in chosen['sg']))
+        self.assertCountEqual(selectors['sg']['outbounds'], ['新加坡-AWS-001', '新加坡-AWS-002'])
         self.assertFalse(any(str(v).startswith('WRONG-') for v in s_redaction.walk(profile)))
         for mode in ('global', 'blacklist', 'whitelist'):
             for full in (True, False):
-                p = s_profiles.variant_profile(profile, mode, full, s_profiles.proxy_options({}),
-                                      'https://example.invalid/foreign.srs')
+                p = compile_effective(s, chosen, variant=mode + ('-full' if full else '-proxyonly'))
                 self.assertNotIn('hk', list(s_redaction.walk(p)))
                 s_probes.check_profile(p)
 
@@ -108,19 +109,19 @@ class CatalogTests(unittest.TestCase):
                     self.assertEqual(s_transport.fetch(literal), bodies['/first'])
                     self.assertEqual(state['paths'], ['/first?filter[region]={hk,sg}'])
                     self.assertTrue(publisher.refresh(), publisher.status())
-                    profile = json.loads(publisher.data['phone'])
+                    profile = json.loads(published_profiles(publisher)['phone'])
                     pool = next(n for n in profile['outbounds'] if n['tag'] == 'proxy')
                     self.assertIn('香港-家宽-001', pool['outbounds'])
                     self.assertIn('新加坡-家宽-001', pool['outbounds'])
                     self.assertTrue(all(agent.startswith('curl/') for agent in state['agents']))
                     state['failed'] = {'/first'}
                     self.assertTrue(publisher.refresh(), publisher.status())
-                    self.assertIn('香港-家宽-001', publisher.data['phone'].decode())
+                    self.assertIn('香港-家宽-001', published_profiles(publisher)['phone'].decode())
                     self.assertEqual(publisher.status()['selection']['sources'][0]['status'], 'stale')
-                    previous = publisher.snapshot.read_bytes(), copy.deepcopy(publisher.data)
+                    previous = publisher.snapshot.read_bytes(), published_profiles(publisher)
                     state['failed'] = {'/first', '/second'}
                     self.assertFalse(publisher.refresh())
-                    self.assertEqual(previous, (publisher.snapshot.read_bytes(), publisher.data))
+                    self.assertEqual(previous, (publisher.snapshot.read_bytes(), published_profiles(publisher)))
                     state['failed'] = set()
                     self.assertTrue(publisher.refresh(), publisher.status())
                     self.assertFalse(publisher.status()['stale'])
@@ -142,38 +143,40 @@ class CatalogTests(unittest.TestCase):
 
 class RenameAndPoolTests(unittest.TestCase):
     def test_endpoint_name_is_reserved_for_full_profile(self):
-        data = nodes() + [dict(nodes()[0], tag='wg-ipv6', server_port=12345)]
-        chosen, _ = s_selection.select(data, settings(), lambda *_: 1, no_check)
-        p = s_profiles.build_profile(settings(), chosen)
+        reserved = compile_effective(settings(), nodes())['endpoints'][0]['tag']
+        data = nodes() + [dict(nodes()[0], tag=reserved, server_port=12345)]
+        chosen, _ = measured_catalog(data, settings(), lambda *_: 1, no_check)
+        p = compile_effective(settings(), chosen)
         names = [n['tag'] for n in p['outbounds'] + p['endpoints']]
         self.assertEqual(len(names), len(set(names)))
-        self.assertIn('wg-ipv6 [2]', names)
+        self.assertIn(reserved, names)
+        self.assertIn('node ' + reserved, names)
         s_probes.check_profile(p)
 
     def test_rename_preserves_protocol_and_singapore_classification(self):
         s = settings(); s['rename_rules'] = [
             {'pattern': '(HK|SG) (.*)', 'replacement': 'display-$2-$index'}]
-        chosen, summary = s_selection.select(nodes(), s, lambda *_: 1, no_check)
-        self.assertEqual(chosen['sg'][0]['tag'], 'display-a-002')
-        self.assertTrue(all(n['type'] == 'socks' for n in chosen['sg']))
-        self.assertEqual(summary['display_types']['a'], 2)
-        p = s_profiles.build_profile(s, chosen)
-        self.assertEqual(next(n for n in p['outbounds'] if n['tag'] == 'sg')['outbounds'],
-                         [n['tag'] for n in chosen['sg']])
-        self.assertEqual(next(d for d in p['dns']['servers'] if d['tag'] == 'dns-sg')['detour'], 'sg')
+        chosen, _ = measured_catalog(nodes(), s, lambda *_: 1, no_check)
+        sg = [r['connection'] for r in chosen.document()['nodes'] if r['country'] == 'SG']
+        self.assertCountEqual([n['tag'] for n in sg], ['display-a-002', 'display-b-002'])
+        self.assertEqual({n['type'] for n in sg}, {'socks'})
+        p = compile_effective(s, chosen)
+        self.assertCountEqual(next(n for n in p['outbounds'] if n['tag'] == 'sg')['outbounds'],
+                              [n['tag'] for n in sg])
+        self.assertEqual(next(d for d in p['dns']['servers'] if d['tag'] == 'dispatcher-dns-sg')['detour'], 'sg')
         s_probes.check_profile(p)
 
     def test_global_selector_has_all_healthy_regions_not_top_k(self):
         s = settings(); s['top_k'] = 1
         data = nodes() + [dict(nodes()[0], tag='Japan', server_port=19),
                           dict(nodes()[0], tag='United States', server_port=20)]
-        chosen, _ = s_selection.select(data, s, lambda n, _: None if n['tag'] == 'other-002' else 1, no_check)
-        self.assertEqual(len(chosen['all']), 7)  # 6 subscription nodes plus verified own_hy2.
-        self.assertEqual(len(chosen['sg']), 1)
-        p = s_profiles.build_profile(s, chosen)
+        chosen, _ = measured_catalog(data, s, lambda n, _: None if n['tag'] == 'United States' else 1, no_check)
+        self.assertEqual(len(chosen.document()['nodes']), 7)  # 6 subscription nodes plus verified own_hy2.
+        p = compile_effective(s, chosen)
+        self.assertEqual(len(next(n for n in p['outbounds'] if n['tag'] == 'sg')['outbounds']), 1)
         pool = next(n for n in p['outbounds'] if n['tag'] == 'proxy')
         self.assertIn('Japan', pool['outbounds'])
-        self.assertIn('HK c', pool['outbounds'])
+        self.assertTrue({'HK c', 'SG a', 'SG b'} <= set(pool['outbounds']))
         self.assertNotIn('United States', pool['outbounds'])
         self.assertEqual(len(pool['outbounds']), len(set(pool['outbounds'])))
         s_probes.check_profile(p)
@@ -215,10 +218,10 @@ class ClockAndRecoveryTests(unittest.TestCase):
         q = s_publisher.Publisher(self.settings_path, self.p.snapshot, fetcher=lambda _: b'fixture',
                         converter=lambda _: nodes(), measure=lambda *_: 1)
         q.restore()
-        self.assertIsNone(q.data)
+        self.assertIsNone(published_profiles(q))
         self.assertEqual(q.snapshot.read_bytes(), old)
         self.assertTrue(q.refresh(), q.status())
-        profile = json.loads(q.data['phone'])
+        profile = json.loads(published_profiles(q)['phone'])
         self.assertEqual({n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'}, {'proxy', 'sg', 'country-HKG', 'country-SGP'})
 
     def test_probe_exceptions_are_negative_cached_until_expiry(self):
@@ -246,13 +249,13 @@ class ClockAndRecoveryTests(unittest.TestCase):
                                          if data.startswith(b'socks://') else original(data))
         s_storage.atomic_write(self.settings_path, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh(False, False))
-        self.assertIn('OLD-Japan', self.p.data['phone'].decode())
+        self.assertIn('OLD-Japan', published_profiles(self.p)['phone'].decode())
         self.now = 30
         shared['rename_rules'][0]['replacement'] = 'NEW-$1'
         s_storage.atomic_write(self.settings_path, s_storage.encode(self.s))
         self.assertTrue(self.p.refresh(False, False))
-        self.assertIn('NEW-Japan', self.p.data['phone'].decode())
-        self.assertNotIn('OLD-Japan', self.p.data['phone'].decode())
+        self.assertIn('NEW-Japan', published_profiles(self.p)['phone'].decode())
+        self.assertNotIn('OLD-Japan', published_profiles(self.p)['phone'].decode())
         self.assertEqual(self.fetch_count, 1)
 
     def test_fetch_and_probe_clocks_are_independent(self):
@@ -285,12 +288,12 @@ class ClockAndRecoveryTests(unittest.TestCase):
 
     def test_all_sources_failed_preserves_exact_snapshot_and_recovers(self):
         self.assertTrue(self.p.refresh())
-        old = self.p.snapshot.read_bytes(), copy.deepcopy(self.p.data)
+        old = self.p.snapshot.read_bytes(), published_profiles(self.p)
         original = self.p.sources.fetcher
         self.p.sources.fetcher = lambda _: (_ for _ in ()).throw(RuntimeError('private-url-must-not-escape'))
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.status()['error'], 'all_subscriptions_failed')
-        self.assertEqual(old, (self.p.snapshot.read_bytes(), self.p.data))
+        self.assertEqual(old, (self.p.snapshot.read_bytes(), published_profiles(self.p)))
         self.assertNotIn('private-url', json.dumps(self.p.status()))
         self.p.sources.fetcher = original
         self.assertTrue(self.p.refresh())
@@ -298,11 +301,11 @@ class ClockAndRecoveryTests(unittest.TestCase):
 
     def test_sg_failure_retains_previous_batch(self):
         self.assertTrue(self.p.refresh())
-        old = self.p.snapshot.read_bytes(), copy.deepcopy(self.p.data)
+        old = self.p.snapshot.read_bytes(), published_profiles(self.p)
         self.p.catalog.measure = lambda n, _: None if n['tag'].startswith('SG ') else 1
         self.assertFalse(self.p.refresh())
         self.assertEqual(self.p.status()['error'], 'singapore_unavailable')
-        self.assertEqual(old, (self.p.snapshot.read_bytes(), self.p.data))
+        self.assertEqual(old, (self.p.snapshot.read_bytes(), published_profiles(self.p)))
 
 
 if __name__ == '__main__':

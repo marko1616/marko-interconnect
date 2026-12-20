@@ -59,9 +59,5 @@ def valid_target(target):
         target[8:] == 'ukn' or target[8:].upper() in BY_CODE)
 
 
-def target_tag(target, settings):
-    return country_tag(target[8:], settings) if valid_target(target) else target
-
-
 def reserved_tags():
     return {'ukn'} | {'country-' + r[k] for r in ROWS for k in ('alpha_2', 'alpha_3', 'numeric')}

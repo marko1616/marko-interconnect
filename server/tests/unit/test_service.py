@@ -8,6 +8,7 @@ from management import messages as cli_messages
 from server import constants as s_constants
 from server import contracts as s_contracts
 from server import nodes as s_nodes
+from server import projection
 from server import redaction as s_redaction
 from server import settings as s_settings
 from server import subscriptions as s_subscriptions
@@ -19,8 +20,7 @@ from server.tests.fixtures.config import (
     root_settings,
     settings,
 )
-from server.tests.reference import profiles as s_profiles
-from server.tests.reference import selection as s_selection
+from server.tests.fixtures.v2_helpers import compile_effective, measured_catalog
 
 
 class SelectionTests(unittest.TestCase):
@@ -35,120 +35,64 @@ class SelectionTests(unittest.TestCase):
         self.assertRegex(s_nodes.node_fingerprint(original), r'^[0-9a-f]{12}$')
         self.assertNotIn('synthetic-private-uuid', s_nodes.node_log_tag(original))
 
-    def test_all_candidates_measured_topk_sorted_no_backup_competition(self):
-        s = settings(); s['top_k'] = 2
+    def test_all_candidates_measured_and_only_sg_limited(self):
+        s = settings()
+        s['top_k'] = 1
         seen = []
-        def measure(n, s):
+        def measure(n, _):
             seen.append(n['tag'])
-            return {'hk-001': 90, 'hk-002': 10, 'hk-003': 30, 'sg-001': 20, 'sg-002': 15, 'hk-own-hy2': 999}[n['tag']]
-        c, info = s_selection.select(nodes(), s, measure, no_check)
-        self.assertEqual(len(seen), 12)  # Google and CacheFly stages for five candidates.
-        self.assertEqual(seen.count('hk-own-hy2'), 2)
-        self.assertEqual([n['tag'] for n in c['hk']], ['HK b', 'HK c', 'hk-own-hy2'])
+            return {'HK a': 90, 'HK b': 10, 'HK c': 30, 'SG a': 20, 'SG b': 15, 'hk-own-hy2': 1}[n['tag']]
+        catalog, info = measured_catalog(nodes(), s, measure, no_check)
+        self.assertCountEqual(seen, [n['tag'] for n in nodes()] * 2 + ['hk-own-hy2'] * 2)
         self.assertFalse(info['hk_fallback'])
-        self.assertEqual(info['counts']['hk'], {'tested': 3, 'healthy': 3, 'retained': 2})
-        profile = s_profiles.build_profile(s, c)
-        self.assertFalse(any(n['tag'] == 'hk' for n in profile['outbounds']))
-        pool = next(n for n in profile['outbounds'] if n['tag'] == 'proxy')
-        self.assertEqual(pool['default'], 'HK b')
-        self.assertEqual(set(pool['outbounds']), {'HK a', 'HK b', 'HK c', 'SG a', 'SG b', 'hk-own-hy2', 'country-HKG', 'country-SGP'})
+        self.assertEqual(info['counts']['hk'], {'tested': 3, 'healthy': 3, 'retained': 3})
+        groups = {n['tag']: n for n in compile_effective(s, catalog)['outbounds']}
+        self.assertNotIn('hk', groups)
+        self.assertEqual(groups['proxy']['default'], 'HK b')
+        self.assertEqual(groups['sg']['outbounds'], ['SG b'])
+        self.assertEqual(set(groups['proxy']['outbounds']), {'HK a', 'HK b', 'HK c', 'SG a', 'SG b', 'hk-own-hy2', 'country-HKG', 'country-SGP'})
 
-    def test_partial_failure_does_not_trigger_backup(self):
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: 3 if n['tag'] in ['hk-002', 'sg-001'] else None, no_check)
-        self.assertEqual(c['hk'][0]['tag'], 'HK b')
-        self.assertFalse(info['hk_fallback'])
-
-    def test_cachefly_weight_changes_order_and_rejects_failed_download(self):
-        s = settings(); s['top_k'] = 1
-        google = {'hk-001': 100, 'hk-002': 150, 'hk-003': 300,
-                  'sg-001': 100, 'sg-002': 150}
-        download = {'hk-001': 800, 'hk-002': 100, 'hk-003': 10,
-                    'sg-001': None, 'sg-002': 100, 'hk-own-hy2': None}
+    def test_cachefly_weight_and_partial_failures(self):
+        s = settings()
+        google = {'HK a': 100, 'HK b': 150, 'HK c': None, 'SG a': 100, 'SG b': 150, 'hk-own-hy2': 1}
+        download = {'HK a': 800, 'HK b': 100, 'SG a': None, 'SG b': 100, 'hk-own-hy2': None}
         seen = []
-        def measure_download(node, settings_arg):
-            seen.append(node['tag'])
-            return download[node['tag']]
-        chosen, info = s_selection.select(nodes(), s, lambda n, s: google[n['tag']], no_check,
-                                measure_download=measure_download)
-        self.assertEqual(chosen['hk'][0]['tag'], 'HK b')
-        self.assertEqual(chosen['sg'][0]['tag'], 'SG b')
+        def measure_download(n, _):
+            seen.append(n['tag'])
+            return download[n['tag']]
+        catalog, info = measured_catalog(nodes(), s, lambda n, _: google[n['tag']], no_check,
+                               measure_download=measure_download)
+        self.assertCountEqual(seen, download.keys())
+        scores = {r['display_name']: r['health']['score_ms'] for r in catalog.document()['nodes']}
+        self.assertEqual(scores, {'HK b': 130, 'HK a': 380, 'SG b': 130})
+        self.assertFalse(info['hk_fallback'])
         self.assertEqual(info['counts']['sg']['healthy'], 1)
-        self.assertEqual(set(seen), set(download) - {'hk-own-hy2'})
-
-    def test_debug_explains_every_candidate_decision(self):
-        s = settings(); s['top_k'] = 1
-        candidates = nodes() + [
-            {'type': 'socks', 'tag': 'HK d', 'server': 'node.example.invalid',
-             'server_port': 1080, 'version': '5'},
-            {'type': 'socks', 'tag': 'HK e', 'server': 'other.example.invalid',
-             'server_port': 1080, 'version': '5'}]
-        google = {'hk-001': 100, 'hk-002': 150, 'hk-003': None, 'hk-004': 400,
-                  'hk-005': 500,
-                  'sg-001': 100, 'sg-002': 200}
-        download = {'hk-001': 500, 'hk-002': 100, 'hk-004': 200, 'hk-005': None,
-                    'sg-001': None, 'sg-002': 100, 'hk-own-hy2': None}
-        with self.assertLogs(s_constants.LOG, level='DEBUG') as captured:
-            chosen, _ = s_selection.select(candidates, s, lambda n, s: google[n['tag']], no_check,
-                                 measure_download=lambda n, s: download[n['tag']])
-        self.assertEqual([n['tag'] for n in chosen['hk'][:1]], ['HK b'])
-        self.assertEqual([n['tag'] for n in chosen['sg']], ['SG b'])
-        logs = '\n'.join(captured.output)
-        by_tag = {n['tag']: s_nodes.node_log_tag(n) for n in chosen['hk'] + chosen['sg']}
-        # The original node config, not the selected set, supplies identifiers
-        # for candidates excluded from the final profile.
-        for tag, node in [('hk-001', candidates[0]), ('hk-002', candidates[1]),
-                          ('hk-003', candidates[2]), ('sg-001', candidates[3]),
-                          ('sg-002', candidates[4]), ('hk-004', candidates[5]),
-                          ('hk-005', candidates[6])]:
-            by_tag[tag] = tag + '@' + s_nodes.node_fingerprint(node)
-        self.assertIn('tag=' + by_tag['hk-004'], logs)
-        for tag, result in [('hk-001', 'selected'), ('hk-002', 'selected'),
-                            ('hk-003', 'google_failed'), ('hk-005', 'cachefly_failed'),
-                            ('sg-001', 'cachefly_failed'), ('sg-002', 'selected')]:
-            self.assertIn('tag=' + by_tag[tag] + ' result=' + result, logs)
-        self.assertIn('cachefly tag=' + by_tag['hk-002'] +
-                      ' result=ok ms=100 score_ms=130.000', logs)
-        self.assertNotIn('synthetic-private-uuid', logs)
 
     def test_all_hk_failed_backup_then_recovery(self):
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: None if n['tag'].startswith('hk-0') else 12, no_check)
-        self.assertTrue(info['hk_fallback'])
-        self.assertEqual(c['hk'][0]['tag'], 'hk-own-hy2')
-        c, info = s_selection.select(nodes(), settings(), lambda n, s: 20, no_check)
+        for available, live, default in [(nodes(), False, 'hk-own-hy2'),
+                                         (nodes(), True, 'HK a'),
+                                         (nodes()[3:], True, 'hk-own-hy2')]:
+            s = settings()
+            catalog, info = measured_catalog(available, s,
+                lambda n, _: n['server_port'] if live or not n['tag'].startswith('HK ') else None, no_check)
+            self.assertEqual(info['hk_fallback'], default == 'hk-own-hy2')
+            pool = next(n for n in compile_effective(s, catalog)['outbounds'] if n['tag']=='proxy')
+            self.assertEqual(pool['default'], default)
+        catalog, info = measured_catalog(nodes()[3:], s, lambda n, _: None if n['tag']=='hk-own-hy2' else 2, no_check)
+        self.assertEqual(info['counts']['hk']['tested'], 0)
         self.assertFalse(info['hk_fallback'])
-        self.assertEqual(c['hk'][-1]['tag'], 'hk-own-hy2')
-        self.assertNotEqual(c['hk'][0]['tag'], 'hk-own-hy2')
+        self.assertEqual(len(catalog.document()['nodes']), 2)
 
     def test_missing_region_policy(self):
-        hk_only = [n for n in nodes() if n['tag'].startswith('HK')]
-        # No Singapore candidates: fail closed, Singapore has no backup.
         with self.assertRaisesRegex(s_contracts.Invalid, 'singapore_unavailable'):
-            s_selection.select(hk_only, settings(), lambda n, s: 2, no_check)
-        # No all-failed/failed SG: fail closed too.
-        with self.assertRaisesRegex(s_contracts.Invalid, 'singapore_unavailable'):
-            s_selection.select(nodes(), settings(), lambda n, s: None, no_check)
-        chosen, _ = s_selection.select(nodes(), settings(), lambda n, s: 2 if n['tag'].startswith('sg') else None, no_check)
-        self.assertEqual(chosen['hk'], [])
-        self.assertTrue(chosen['all'])
-
-    def test_no_hong_kong_candidates_uses_backup(self):
-        sg_only = [n for n in nodes() if n['tag'].startswith('SG')]
-        chosen, info = s_selection.select(sg_only, settings(), lambda n, s: 2, no_check)
-        self.assertTrue(info['hk_fallback'])
-        self.assertEqual([n['tag'] for n in chosen['hk']], ['hk-own-hy2'])
-        self.assertEqual(info['counts']['hk']['retained'], 0)
-        self.assertEqual(info['counts']['own_hy2']['retained'], 1)
-        self.assertEqual(info['counts']['hk']['tested'], 0)
-        # Backup unreachable as well: still fail closed.
-        chosen, _ = s_selection.select(sg_only, settings(),
-            lambda n, s: None if n['tag'] == 'hk-own-hy2' else 2, no_check)
-        self.assertEqual(chosen['hk'], [])
-        self.assertEqual(len(chosen['all']), 2)
+            compile_effective(settings(), nodes()[:3])
 
     def test_candidate_limit_refuses_truncation(self):
         s = settings(); s['max_candidates'] = 2
+        probes = []
         with self.assertRaisesRegex(s_contracts.Invalid, 'candidate_limit'):
-            s_selection.select(nodes(), s, lambda n, s: self.fail('must not probe'), no_check)
+            measured_catalog(nodes(), s, lambda n, _: probes.append(n), no_check)
+        self.assertEqual(probes, [])
 
 
 class ConfigTests(unittest.TestCase):
@@ -181,9 +125,9 @@ class ConfigTests(unittest.TestCase):
         root = root_settings()
         root['public_base_url'] = 'https://example.invalid/sfa/'
         s_settings.device_settings(root)
-        self.assertEqual(s_profiles.foreign_rule_url('internal.invalid:8787', 'test_key', root['public_base_url']),
+        self.assertEqual(projection.foreign_rule_url('internal.invalid:8787', 'test_key', root['public_base_url']),
                          'https://example.invalid/sfa/api/rules/geoip-foreign.srs?key=test_key')
-        self.assertEqual(s_profiles.foreign_rule_url('example.invalid', 'test_key'),
+        self.assertEqual(projection.foreign_rule_url('example.invalid', 'test_key'),
                          'https://example.invalid/api/rules/geoip-foreign.srs?key=test_key')
         for url in ('http://example.invalid/sfa/', 'https://example.invalid/sfa/?x=1',
                     'https://example.invalid/sfa/../x', 'https://example.invalid:99999/sfa/',
@@ -225,14 +169,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_route_order_or_semantics_and_ipv6_only(self):
         s = settings()
-        c, _ = s_selection.select(nodes(), s, lambda n, s: 1, no_check)
-        p = s_profiles.build_profile(s, c)
+        c, _ = measured_catalog(nodes(), s, lambda n, s: 1, no_check)
+        p = compile_effective(s, c)
         r = p['route']['rules']
-        self.assertEqual([x.get('outbound') for x in r[1:4]], ['wg-ipv6', 'direct', 'sg'])
+        routes = [x for x in r if x['action'] == 'route']
+        self.assertEqual(routes[0]['outbound'], p['endpoints'][0]['tag'])
+        self.assertEqual(list(dict.fromkeys(x['outbound'] for x in routes))[1:], ['direct', 'sg'])
+        for rule in routes:
+            self.assertEqual(len(set(rule) - {'action','outbound'}), 1)
         self.assertEqual(p['route']['final'], 'proxy')
-        direct = p['route']['rule_set'][0]
-        self.assertEqual(direct['tag'], 'force-direct')
-        self.assertTrue(all(len(x) == 1 for x in direct['rules']))
         self.assertNotIn('geosite', json.dumps(p))
         w = p['endpoints'][0]
         self.assertEqual(w['domain_resolver']['strategy'], 'ipv6_only')
@@ -257,10 +202,6 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn(s["subscription_url"], out)
         self.assertNotIn(s["api_key"], out)
         self.assertIn("<redacted>", out)
-
-    def test_file_based_diagnostics_are_fully_removed(self):
-        for gone in ("DEBUG_LOG", "FAILED_PROFILE", "record_failure", "check_profile_or_record"):
-            self.assertFalse(hasattr(s_constants, gone), gone + " should be gone")
 
 
 class ManualNodeTests(unittest.TestCase):

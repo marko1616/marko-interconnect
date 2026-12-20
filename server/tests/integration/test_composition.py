@@ -25,7 +25,7 @@ from server.tests.fixtures.config import (
     nodes,
     settings,
 )
-from server.tests.reference import profiles as s_profiles
+from server.tests.fixtures.v2_helpers import compile_effective, published_profiles
 
 
 class LifecycleTests(unittest.TestCase):
@@ -124,7 +124,7 @@ class LifecycleTests(unittest.TestCase):
             {'pattern': '(.*)', 'replacement': 'TAG-$1'}]
         self.save(); self.now = 10
         self.assertTrue(self.p.refresh(False, False))
-        self.assertIn('TAG-HK a', self.p.data['phone'].decode())
+        self.assertIn('TAG-HK a', published_profiles(self.p)['phone'].decode())
         self.assertEqual(self.calls, ['tag', 'other'])
 
     def test_url_change_never_reuses_other_credential_cache(self):
@@ -192,7 +192,7 @@ class LifecycleTests(unittest.TestCase):
         self.save()
         self.p.sources.converter = lambda _: [dict(nodes()[0], tag='Japan')]
         self.assertTrue(self.p.refresh(), self.p.status())
-        profile = json.loads(self.p.data['phone'])
+        profile = json.loads(published_profiles(self.p)['phone'])
         self.assertEqual({n['tag'] for n in profile['outbounds'] if n['type'] == 'selector'}, {'proxy', 'country-JPN'})
 
 
@@ -212,23 +212,25 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual(s_settings.features(clients['dns-client']), {'dns'})
 
     def test_all_sixteen_basic_combinations_and_modes_with_real_core(self):
-        chosen = {'all': nodes(), 'hk': nodes()[:3], 'sg': nodes()[3:]}
+        chosen = nodes()
         names = ['normal', 'sg-business', 'resolver', 'bypass']
         for mask in itertools.product((False, True), repeat=4):
             selected = [name for name, yes in zip(names, mask) if yes]
             root = composed(selected)
             st = s_settings.device_settings(root)['phone']
-            base = s_profiles.build_profile(st, chosen)
+            base = compile_effective(st, chosen)
             tags = {n['tag'] for n in base['outbounds']}
             self.assertEqual('proxy' in tags, 'normal' in selected)
             self.assertEqual('sg' in tags, 'sg-business' in selected)
             self.assertEqual(any(r['action'] == 'hijack-dns' for r in base['route']['rules']), 'resolver' in selected)
-            self.assertEqual(any(n['tag'] == 'dns-sg' for n in base['dns']['servers']),
-                             {'resolver', 'sg-business'} <= set(selected))
+            self.assertEqual(any(n['tag'] == 'dispatcher-dns-sg' for n in base['dns']['servers']),
+                             'sg-business' in selected)
+            self.assertEqual(any(r.get('server') == 'dispatcher-dns-sg' for r in base['dns']['rules']),
+                             'sg-business' in selected)
             for mode in ('global', 'blacklist', 'whitelist') if 'normal' in selected else ('global',):
                 st['mode'] = mode
                 with self.subTest(selected=selected, mode=mode):
-                    profile = s_profiles.client_variant(base, st, foreign_url='https://example.invalid/foreign.srs')
+                    profile = compile_effective(st, chosen)
                     s_probes.check_profile(profile)
                     self.assertEqual(profile['route']['final'], 'proxy' if 'normal' in selected and mode != 'whitelist' else 'direct')
 
@@ -239,7 +241,7 @@ class CompositionTests(unittest.TestCase):
             if wireguard:
                 root['devices'][0]['wireguard'] = settings()['wireguard']
             st = s_settings.device_settings(root)['phone']
-            p = s_profiles.client_variant(s_profiles.build_profile(st, {'all': nodes(), 'hk': nodes()[:3], 'sg': []}), st)
+            p = compile_effective(st, nodes())
             s_probes.check_profile(p)
             self.assertEqual(bool(p['endpoints']), wireguard)
             self.assertEqual([i['type'] for i in p['inbounds']],

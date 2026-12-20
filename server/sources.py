@@ -16,6 +16,13 @@ from .subscriptions import collect_subscriptions, subscription_sources
 from .validation import require
 
 
+def static_nodes(config):
+    return {
+        name: dict(native_connection(n["connection"]), tag=n.get("display_name", name))
+        for name, n in config["catalog"]["static_nodes"].items()
+    }
+
+
 class SourceAdapters:
     def __init__(self, snapshot, fetcher, converter, checker, clock):
         self.fetcher, self.converter, self.checker, self.clock = (
@@ -59,13 +66,7 @@ class SourceAdapters:
                 ),
                 "all_subscriptions_failed",
             )
-            static = {
-                name: dict(
-                    native_connection(n["connection"]), tag=n.get("display_name", name)
-                )
-                for name, n in config["catalog"]["static_nodes"].items()
-            }
-            return nodes, metadata, static, reports
+            return nodes, metadata, static_nodes(config), reports
         finally:
             self._startup_closed = True
 
