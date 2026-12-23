@@ -37,7 +37,6 @@ client/                      Rust client workspace
   windows-selector-pipe/     Windows named-pipe ACL and takeover guard crate
   tests/                     Rust contract and integration tests
 tests/formal/                Python inputs, Rust observations and Lean contract checks
-skills/type-driven-development/  Static type-contract engineering rules (Rust/Haskell)
 ```
 
 ## Key Design Boundaries
