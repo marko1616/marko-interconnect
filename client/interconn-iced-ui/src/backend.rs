@@ -45,9 +45,6 @@ pub fn atomic_write_json(exe: &Path, leaf: &str, value: &Value) -> Result<(), St
     let tmp = dest.with_extension(format!("{}.tmp", random_hex_32()));
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
-    }
     fs::rename(&tmp, &dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
@@ -172,13 +169,14 @@ pub fn save_draft(exe: &Path, draft: &DraftSettings) -> Result<(), String> {
     )
 }
 
-pub fn store_session(exe: &Path, storage: &Value) {
+pub fn store_session(exe: &Path, storage: &Value) -> Result<(),String> {
     if let Some(cred) = storage["credential"].as_str() {
-        let _ = atomic_write_json(exe, "session.json", &json!({ "credential": cred }));
+        atomic_write_json(exe, "session.json", &json!({ "credential": cred }))?;
     }
     if storage["preferences"].is_object() {
-        let _ = atomic_write_json(exe, "preferences.json", &storage["preferences"]);
+        atomic_write_json(exe, "preferences.json", &storage["preferences"])?;
     }
+    Ok(())
 }
 
 pub fn clear_session_file(exe: &Path) {
@@ -238,6 +236,7 @@ fn describe_broker_exit(code: u32, stderr: &str) -> String {
         26 => "Portable control pipe creation or ACL setup failed",
         27 => "Portable control pipe poll failed",
         28 => "Portable runtime recovery is required before starting",
+        29 => "Cannot supervise portable processes; check Job restrictions and retry",
         _ => "Portable broker process exited unexpectedly",
     };
     let clean: String = stderr
@@ -521,7 +520,7 @@ impl PortableBroker {
             self.ever_connected = true;
             let parsed = parse_reply(&reply_bytes, "portable control pipe")?;
             if let Some(ref st) = parsed.storage {
-                store_session(&self.exe, st);
+                store_session(&self.exe, st).map_err(|e|format!("Runtime changed but session could not be saved: {e}. Check data folder permissions before restart."))?;
             }
             Ok(parsed)
         }
@@ -552,7 +551,7 @@ impl PortableBroker {
         }
         match &mut self.proc {
             BrokerProc::Normal(c) => {
-                for _ in 0..80 {
+                for _ in 0..400 {
                     if let Some(exit) = c.try_wait().map_err(|e| e.to_string())? {
                         return if exit.success() { Ok(()) } else { Err(format!("Broker cleanup exited with {exit}")) };
                     }
@@ -561,7 +560,7 @@ impl PortableBroker {
             }
             #[cfg(windows)]
             BrokerProc::Elevated(e) => {
-                let _ = e.wait_timeout(4000);
+                let _ = e.wait_timeout(20000);
                 if let Some(code) = e.exit_code() {
                     return if code == 0 { Ok(()) } else { Err(format!("Broker cleanup exited with code {code}")) };
                 }
@@ -593,6 +592,13 @@ pub fn execute_portable(
     let mut guard = broker_slot.child.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
     if broker_slot.suspended.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Portable runtime is switching modes or closing".into());
+    }
+    if let Some(old)=guard.as_mut(){
+        if !old.is_alive(){
+            let detail=old.exit_summary();
+            guard.take();
+            return Err(lock_context(&exe,detail));
+        }
     }
     let need_restart = match guard.as_mut() {
         None => true,

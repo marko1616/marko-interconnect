@@ -4,6 +4,10 @@ use super::super::{
     RuntimeState, VerifiedMixedListener,
 };
 use super::*;
+use super::super::supervision::{matches_device, receive, send, Roles};
+#[path = "guardian.rs"]
+mod guardian;
+pub(super) use guardian::guardian;
 #[path = "portable_files.rs"]
 mod files;
 use files::RuntimeFiles;
@@ -75,11 +79,6 @@ fn load_local() -> Result<Option<(Installation, String)>, String> {
         v["uplink_guid"].as_str().unwrap_or("").to_owned(),
     )))
 }
-fn read_runtime_state() -> Option<RuntimeState> {
-    let p = home().ok()?.join("data/runtime-state.json");
-    let raw = std::fs::read(p).ok()?;
-    serde_json::from_slice(&raw).ok()
-}
 fn observe_live_process(pid: u32) -> ObservedProcess {
     let id = marko_windows_selector_pipe::inspect_process(pid);
     ObservedProcess {
@@ -111,7 +110,7 @@ fn live_adapter_names(t: &Value) -> Vec<String> {
 }
 fn build_recovery_plan(t: &Value) -> Result<RecoveryPlan, String> {
     let root_dir = home()?.to_string_lossy().into_owned();
-    let state = read_runtime_state();
+    let state = files::read(&home()?.join("data/runtime-state.json")).map_err(error)?;
     let adapters = live_adapter_names(t);
     Ok(RuntimeState::plan_recovery(
         state.as_ref(),
@@ -120,7 +119,7 @@ fn build_recovery_plan(t: &Value) -> Result<RecoveryPlan, String> {
         &adapters,
     ))
 }
-pub(super) fn inventory(manifest: &str) -> Result<Value, String> {
+pub(super) fn inventory(manifest: &str, startup: bool) -> Result<Value, String> {
     eprintln!("MARKO_STAGE:Verifying portable folder components (no credentials read)");
     verify_payload(manifest)?;
     eprintln!("MARKO_STAGE:Reading native adapter, address, and route snapshot (30s limit)");
@@ -135,7 +134,20 @@ pub(super) fn inventory(manifest: &str) -> Result<Value, String> {
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(json!({}));
-    let recovery = build_recovery_plan(&t)?;
+    let mut recovery = build_recovery_plan(&t)?;
+    if startup && recovery.needed && !recovery.foreign_ignored {
+        // On first launch only. A rescan must not tear down a live session.
+        match recover_inner(manifest, true) {
+            Ok(v) if v["ready_to_start"] == true => return inventory(manifest, false),
+            Ok(v) => {
+                recovery.summary = v["summary"]
+                    .as_str()
+                    .unwrap_or("Run Recover to inspect leftovers")
+                    .into()
+            }
+            Err(e) => recovery.summary = format!("Automatic cleanup unavailable: {e}"),
+        }
+    }
     Ok(json!({
         "topology": t,
         "port": super::super::free_port().map_err(error)?,
@@ -148,6 +160,7 @@ pub(super) fn inventory(manifest: &str) -> Result<Value, String> {
         "recovery": recovery,
     }))
 }
+
 fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     use std::os::windows::fs::OpenOptionsExt;
     let files: std::collections::BTreeMap<String, String> =
@@ -323,7 +336,7 @@ fn remove_orphan_via_helper(target: &super::super::OrphanTarget) -> super::super
             instance_id: v["removed_instance_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&target.instance_id)
+                .unwrap_or_default()
                 .to_owned(),
             ok: v["ok"].as_bool().unwrap_or(false) && out.status.success(),
             stage: v["stage"].as_str().unwrap_or("remove_orphan").to_owned(),
@@ -363,7 +376,7 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
         let plan = build_recovery_plan(&t)?;
 
         // 1. Stop verified owned leftover processes for this folder first.
-        if !plan.foreign_ignored && plan.needed {
+        if nonce.is_none() && !plan.foreign_ignored && plan.needed {
             for item in &plan.items {
                 if item.kind == RecoveryItemKind::TerminateOwnedProcess {
                     if let (Some(pid), Some(ct), Some(img)) =
@@ -400,7 +413,7 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
 
         if !targets.is_empty() {
             // 3. Re-verify no live marko-capture.exe is holding a capture adapter after UAC.
-            let active_caps = stray_runtime_pids("marko-capture.exe", &[]);
+            let active_caps = active_captures()?;
             if !active_caps.is_empty() {
                 let pids = active_caps
                     .iter()
@@ -429,7 +442,14 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
             }
 
             // 4. Re-verify identity/state and remove each uniquely matched orphan via native API.
+            let receipt=files::read(&home()?.join("data/runtime-state.json")).map_err(error)?;
             for target in &targets {
+                if let Some(state)=receipt.as_ref(){
+                    if plan.foreign_ignored || state.capture_adapter.as_deref().is_some_and(|n|n!=target.name)
+                        || !matches_device(state.schema,&target.name,&target.instance_id) {
+                        return Err("Runtime receipt or target changed during elevation; inspect and retry".into());
+                    }
+                }
                 let outcome = remove_orphan_via_helper(target);
                 response.outcomes.push(outcome);
             }
@@ -457,8 +477,128 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
     run_result
 }
 
+fn session_lock(user: &UserFiles) -> Result<std::fs::File, String> {
+    let data = home()?.join("data");
+    user.run(|| {
+        std::fs::create_dir_all(&data)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(data.join("guardian.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&f)?;
+        Ok(f)
+    })
+    .map_err(|e| super::super::PortableBrokerStage::RuntimeLock.format_error(e))
+}
+
+fn active_captures() -> Result<Vec<u32>, String> {
+    Ok(
+        marko_windows_selector_pipe::system::list_runtime_processes()
+            .map_err(error)?
+            .into_iter()
+            .filter(|p| p.exe_name.eq_ignore_ascii_case("marko-capture.exe"))
+            .map(|p| p.pid)
+            .collect(),
+    )
+}
+
+// Wait for asynchronous Job/PnP teardown. A failed sample never proves absence.
+fn settled_inventory(expected: Option<&str>) -> Result<Value, String> {
+    let helper = payload("marko-capture.exe")?;
+    let start = Instant::now();
+    loop {
+        let t = topology(&helper)?;
+        if !t["adapters"].is_array() || !t["stale"].is_array() {
+            return Err("Incomplete topology; cannot confirm cleanup".into());
+        }
+        if !expected.is_some_and(|name| {
+            live_adapter_names(&t)
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(name))
+        }) || start.elapsed() >= Duration::from_secs(2)
+        {
+            return Ok(t);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn reconcile_dead(nonce: &str, adapter: &str, user: &UserFiles) -> Result<(), String> {
+    let root = home()?;
+    let data = root.join("data");
+    let files = RuntimeFiles::acquire(&data, user.clone(), nonce).map_err(error)?;
+    let Some(st) = user
+        .run(|| files::read(&data.join("runtime-state.json")))
+        .map_err(error)?
+    else {
+        return Ok(());
+    };
+    if st.run_id != nonce
+        || super::super::norm_path(&st.root_dir) != super::super::norm_path(&root.to_string_lossy())
+    {
+        return Err("Runtime owner changed; refusing to clean another session".into());
+    }
+    if st.capture_adapter.as_deref() != Some(adapter) {
+        return Err("Runtime adapter changed; run Recover to inspect the actual device".into());
+    }
+    if let Some(name) = st.capture_adapter.as_deref() {
+        let t = settled_inventory(Some(name))?;
+        if live_adapter_names(&t)
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(name))
+        {
+            if !super::super::is_owned_capture_adapter_name(name) || !active_captures()?.is_empty()
+            {
+                return Err("Cannot prove the old adapter is unused; run Recover".into());
+            }
+            let id = inspect_orphan_via_helper(name, name)?;
+            if !matches_device(2, name, &id) {
+                return Err(
+                    "Shared adapter GUID changed; refusing to uninstall a replacement".into(),
+                );
+            }
+            let target = super::super::OrphanTarget {
+                name: name.into(),
+                instance_id: id,
+                owned_record: name.into(),
+            };
+            let result = remove_orphan_via_helper(&target);
+            guardian::record(user, "orphan.result", json!(&result));
+            let after = settled_inventory(Some(name))?;
+            let check = super::super::evaluate_orphan_recovery(
+                &[target],
+                &[result],
+                &live_adapter_names(&after),
+            );
+            if !check.failures.is_empty() {
+                return Err(format!("Recover: {}", check.failures.join("; ")));
+            }
+        }
+    }
+    files.clear().map_err(error)?;
+    guardian::record(user, "recovery.clean", json!({"generation":nonce}));
+    Ok(())
+}
+
 pub(super) fn recover(manifest: &str) -> Result<Value, String> {
-    eprintln!("MARKO_STAGE:Verifying portable components for recovery");
+    recover_inner(manifest, false)
+}
+
+fn recover_inner(manifest: &str, startup: bool) -> Result<Value, String> {
+    let user = UserFiles::from_parent(std::process::id()).map_err(error)?;
+    let _session = session_lock(&user)?;
+    guardian::record(&user, "recover.begin", Value::Null);
+    let result = recover_locked(manifest, startup);
+    match &result {
+        Ok(v) => guardian::record(&user, "recover.result", v.clone()),
+        Err(e) => guardian::record(&user, "recover.error", json!(e)),
+    }
+    result
+}
+
+fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
     let _payload = verify_payload(manifest)?;
     let root = home()?;
     let root_str = root.to_string_lossy().into_owned();
@@ -477,8 +617,23 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
     let t = topology(&payload("marko-capture.exe")?)?;
     let plan = build_recovery_plan(&t)?;
 
-    // Cross-check with trusted owned runtime-state.json when it belongs to this folder.
-    let trusted_owned_adapter = read_runtime_state()
+    // The folder receipt narrows candidates; it does not authorize deletion on its own.
+    let receipt = files::read(&directory.join("runtime-state.json")).map_err(error)?;
+    if startup
+        && (!plan.needed
+            || plan.foreign_ignored
+            || plan
+                .items
+                .iter()
+                .any(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess)
+            || !receipt
+                .as_ref()
+                .is_some_and(|r| matches!(r.schema, 1 | 2) && valid_recover_nonce(&r.run_id)))
+    {
+        return Err("Live or unverified previous session; use manual Recover".into());
+    }
+    let schema = receipt.as_ref().map_or(1, |r| r.schema);
+    let trusted_owned_adapter = receipt
         .filter(|st| {
             super::super::norm_path(&st.root_dir) == super::super::norm_path(&root_str)
                 && !st.clean_exit
@@ -486,31 +641,71 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         .and_then(|st| st.capture_adapter)
         .unwrap_or_default();
 
-    // PIDs of owned marko-capture.exe processes that this recovery plan is already stopping.
-    let owned_stop_pids: Vec<u32> = plan
+    let mut cleaned = Vec::new();
+    let mut need_uac = plan
         .items
         .iter()
-        .filter(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess)
-        .filter_map(|x| x.pid)
-        .collect();
-    let other_active_captures = stray_runtime_pids("marko-capture.exe", &owned_stop_pids);
+        .any(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess && x.requires_elevation);
+    for item in &plan.items {
+        if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
+            if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
+                match marko_windows_selector_pipe::terminate_verified_process(pid, ct, img) {
+                    Ok(true) => cleaned.push(format!("Stopped leftover {} (PID {pid})", item.role)),
+                    Ok(false) => cleaned.push(format!(
+                        "Verified {} (PID {pid}) had already exited",
+                        item.role
+                    )),
+                    Err(e) if e.raw_os_error() == Some(5) => {
+                        need_uac = true;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "[terminate_owned_process] Failed to stop leftover {} (PID {pid}): {e}",
+                            item.role
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
+    // Process-only elevation deliberately precedes candidate selection. No
+    // device verdict from a still-live capture is carried into phase two.
+    if need_uac {
+        let exe = std::env::current_exe().map_err(error)?;
+        let code = marko_windows_selector_pipe::elevate(&exe, "--portable-recover")
+            .map_err(|e| format!("Cannot stop elevated leftovers: {e}"))?;
+        if code != 0 {
+            return Err(format!(
+                "Stopping elevated leftovers failed (code {code}); retry Recover"
+            ));
+        }
+        cleaned.push("Elevated process cleanup completed".into());
+    }
+    let t = settled_inventory(
+        (!trusted_owned_adapter.is_empty()).then_some(trusted_owned_adapter.as_str()),
+    )?;
+    let plan = build_recovery_plan(&t)?;
+    if plan
+        .items
+        .iter()
+        .any(|x| x.kind == RecoveryItemKind::TerminateOwnedProcess)
+    {
+        return Err("An owned process is still running; no device removed. Retry Recover.".into());
+    }
+    let other_active_captures = active_captures()?;
     // Discover stale InterconnForward/MarkoForward orphan candidates directly from
     // `--topology` `stale` (works even without runtime-state.json, and never touches wg0).
     let stale_candidates = super::super::extract_stale_capture_candidates(&t);
     let mut orphan_targets: Vec<super::super::OrphanTarget> = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
 
-    for (name, is_up) in &stale_candidates {
-        if !super::super::is_owned_capture_adapter_name(name) {
+    for (name, _) in &stale_candidates {
+        if (startup && trusted_owned_adapter != *name)
+            || !super::super::is_owned_capture_adapter_name(name)
+        {
             refusals.push(format!(
                 "[verify] Refusing to remove non-owned stale adapter '{name}'"
-            ));
-            continue;
-        }
-        if *is_up {
-            refusals.push(format!(
-                "[verify] Adapter '{name}' is currently Up; refusing to remove active interface"
             ));
             continue;
         }
@@ -526,6 +721,9 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
             continue;
         }
         match inspect_orphan_via_helper(name, &trusted_owned_adapter) {
+            Ok(id) if !matches_device(schema, name, &id) => refusals.push(format!(
+                "Device identity changed for {name}; nothing removed"
+            )),
             Ok(instance_id) => orphan_targets.push(super::super::OrphanTarget {
                 name: name.clone(),
                 instance_id,
@@ -566,35 +764,10 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         }));
     }
 
-    let mut cleaned = Vec::new();
-    let mut need_uac = plan.requires_elevation || !orphan_targets.is_empty();
-    for item in &plan.items {
-        if item.kind == RecoveryItemKind::TerminateOwnedProcess && !item.requires_elevation {
-            if let (Some(pid), Some(ct), Some(img)) = (item.pid, item.create_time, &item.image) {
-                match marko_windows_selector_pipe::terminate_verified_process(pid, ct, img) {
-                    Ok(true) => cleaned.push(format!("Stopped leftover {} (PID {pid})", item.role)),
-                    Ok(false) => cleaned.push(format!(
-                        "Verified {} (PID {pid}) had already exited",
-                        item.role
-                    )),
-                    Err(e) if e.raw_os_error() == Some(5) => {
-                        need_uac = true;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "[terminate_owned_process] Failed to stop leftover {} (PID {pid}): {e}",
-                            item.role
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     let mut elevated_outcomes: Vec<super::super::OrphanOutcome> = Vec::new();
     let mut elevated_error: Option<String> = None;
 
-    if need_uac {
+    if !orphan_targets.is_empty() {
         eprintln!("MARKO_STAGE:Requesting UAC to remove verified orphaned capture device or stop elevated process");
         let mut nonce_bytes = [0u8; 16];
         getrandom::getrandom(&mut nonce_bytes).map_err(error)?;
@@ -627,31 +800,21 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
 
         if let Some(resp) = parsed_res {
             elevated_outcomes = resp.outcomes;
-            if !resp.ok && !resp.error.is_empty() {
-                elevated_error = Some(format!("[{}] {}", resp.stage, resp.error));
+            if !resp.ok || code != 0 {
+                elevated_error = Some(format!(
+                    "[{}] Elevated cleanup exited with {code}: {}",
+                    resp.stage, resp.error
+                ));
             }
         } else if code != 0 {
             elevated_error = Some(format!(
                 "[elevated_recover] Elevated recovery helper exited with code {code} without structured result"
             ));
         }
-
-        if code == 0 {
-            for item in &plan.items {
-                if item.kind == RecoveryItemKind::TerminateOwnedProcess && item.requires_elevation {
-                    if let Some(pid) = item.pid {
-                        cleaned.push(format!(
-                            "Stopped elevated leftover {} (PID {pid})",
-                            item.role
-                        ));
-                    }
-                }
-            }
-        }
     }
 
     // Re-run the exact same TUN startup inventory check before declaring success or clearing state.
-    let t_after = topology(&payload("marko-capture.exe")?)?;
+    let t_after = settled_inventory(None)?;
     let post_stale: Vec<String> = t_after["stale"]
         .as_array()
         .map(|arr| {
@@ -660,11 +823,8 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let eval = super::super::evaluate_orphan_recovery(
-        &orphan_targets,
-        &elevated_outcomes,
-        &post_stale,
-    );
+    let eval =
+        super::super::evaluate_orphan_recovery(&orphan_targets, &elevated_outcomes, &post_stale);
     cleaned.extend(eval.cleaned);
 
     let after = build_recovery_plan(&t_after)?;
@@ -679,6 +839,9 @@ pub(super) fn recover(manifest: &str) -> Result<Value, String> {
         })
         .map(|x| x.label.clone())
         .collect();
+    for stale in post_stale {
+        remaining.push(format!("Still present in startup inventory: {stale}"));
+    }
     for f in eval.failures {
         if !remaining.contains(&f) {
             remaining.push(f);
@@ -993,6 +1156,7 @@ struct RunReceipts {
     root_dir: String,
     nonce: String,
     broker: ProcessReceipt,
+    reserved: String,
 }
 impl RunReceipts {
     fn write(&self, live: &LiveReceipts) -> Result<(), String> {
@@ -1004,7 +1168,7 @@ impl RunReceipts {
         // The same PID may serve both roles; Recover must not stop it twice.
         children.dedup_by_key(|r| r.pid);
         let state = RuntimeState {
-            schema: 1,
+            schema: 2,
             root_dir: self.root_dir.clone(),
             run_id: self.nonce.clone(),
             clean_exit: false,
@@ -1013,7 +1177,8 @@ impl RunReceipts {
             capture_adapter: live
                 .capture_adapter
                 .clone()
-                .or_else(|| live.wg_adapter.clone()),
+                .or_else(|| live.wg_adapter.clone())
+                .or_else(|| Some(self.reserved.clone())),
         };
         let result = self.files.write(&state);
         diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "broker", "runtime_state.write",
@@ -1310,6 +1475,9 @@ impl Broker {
             .map_err(|_| "WireGuard did not confirm the uplink change".to_string())?
     }
     fn start_forward(&mut self) -> Result<(), String> {
+        self.start_forward_selected(Default::default())
+    }
+    fn start_forward_selected(&mut self, choices: std::collections::BTreeMap<String, crate::v1::Member>) -> Result<(), String> {
         if self.forward.as_ref().is_some_and(Owned::running) {
             return Ok(());
         }
@@ -1360,6 +1528,10 @@ impl Broker {
         let mut pair = pair
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
+        for (group, member) in choices {
+            pair.policy_mut().select(&group, member)
+                .map_err(|_|"Saved manual selection is no longer valid; review the nodes and restart")?;
+        }
         pair.wg_check = Some(b.portable_wg_check(self.network.clone(), self.wg_receipt.clone()));
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
@@ -1887,14 +2059,73 @@ impl Broker {
         }
     }
 }
-pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
+impl Broker {
+    fn roles(&self) -> Roles {
+        let forward = self.forward.as_ref().is_some_and(Owned::running);
+        Roles {
+            forward,
+            wg: self.wg.as_ref().is_some_and(Owned::running),
+            tun: forward
+                && self
+                    .installation
+                    .as_ref()
+                    .is_some_and(|i| i.preferences.tun_enabled()),
+        }
+    }
+
+    fn identity(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&(&self.installation, &self.guid)).map_err(error)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn restore(&mut self, input: &Value) -> Result<Value, String> {
+        let wanted: Roles = serde_json::from_value(input["roles"].clone()).map_err(error)?;
+        if !wanted.active() || self.roles().active() || input["identity"] != self.identity()? {
+            return Err(
+                "Saved session changed or unavailable; verify settings and start manually".into(),
+            );
+        }
+        if wanted.wg {
+            self.start_wg()?;
+        }
+        if wanted.forward {
+            self.start_forward_selected(
+                serde_json::from_value(input["choices"].clone()).map_err(error)?,
+            )?;
+        }
+        if self.roles() != wanted || (wanted.wg && !self.network.wireguard_ready()) {
+            return Err("Recovery could not restore the previous Forward / WireGuard roles".into());
+        }
+        if wanted.tun && self.live.lock().map_err(error)?.capture.is_none() {
+            return Err("Recovery could not restore TUN; proxy-only fallback refused".into());
+        }
+        Ok(json!("Previous runtime restored"))
+    }
+}
+
+pub(super) fn worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
+    let result = run_worker(nonce, sid, parent, manifest);
+    if let Err(e) = &result {
+        if let Ok(user) = UserFiles::from_parent(parent) {
+            guardian::record(&user, "worker.error", json!(e));
+        }
+    }
+    result
+}
+fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(), String> {
     use super::super::PortableBrokerStage as Stage;
-    // Bind all child runtimes (sing-box.exe, marko-capture.exe) to this broker's
-    // lifetime via a Windows Job Object so crashes or forced termination never leak them.
-    let _job = marko_windows_selector_pipe::system::KillOnCloseJob::attach_current_process().ok();
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    // Admission is sent only after AssignProcessToJobObject succeeds.
+    if receive(&mut input, 32).map_err(|e| Stage::Job.format_error(e))? != nonce.as_bytes()
+        || !valid_recover_nonce(nonce)
+    {
+        return Err(Stage::Job.format_error("Missing worker admission"));
+    }
     let _payload = verify_payload(manifest).map_err(|e| Stage::PayloadVerify.format_error(e))?;
-    let current_sid = marko_windows_selector_pipe::system::current_user_sid()
-        .map_err(|e| Stage::SidMismatch.format_error(format!("Unable to query current Windows user SID: {e}")))?;
+    let current_sid = marko_windows_selector_pipe::system::current_user_sid().map_err(|e| {
+        Stage::SidMismatch.format_error(format!("Unable to query current Windows user SID: {e}"))
+    })?;
     if current_sid.trim() != sid {
         return Err(Stage::SidMismatch.format_error(
             "Temporary elevation must use the same Windows user account; no network runtime was started or credential saved",
@@ -1905,45 +2136,79 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
     let user = UserFiles::from_parent(parent).map_err(|e| Stage::ParentWatch.format_error(e))?;
     let root = home()?;
     let data = root.join("data");
-    let files = RuntimeFiles::acquire(&data, user.clone(), nonce).map_err(|e|
-        Stage::RuntimeLock.format_error(format!("Cannot acquire the portable directory lock: {e}")))?;
+    let files = RuntimeFiles::acquire(&data, user.clone(), nonce).map_err(|e| {
+        Stage::RuntimeLock.format_error(format!("Cannot acquire the portable directory lock: {e}"))
+    })?;
     // A new lock owner may replace an empty/stale marker, but never erase
     // evidence for still-live children or an adapter that may need recovery.
-    let previous = user.run(|| files::read(&data.join("runtime-state.json")))
-        .map_err(|e| Stage::RecoveryRequired.format_error(format!("Cannot read previous runtime receipt: {e}")))?;
+    let previous = user
+        .run(|| files::read(&data.join("runtime-state.json")))
+        .map_err(|e| {
+            Stage::RecoveryRequired
+                .format_error(format!("Cannot read previous runtime receipt: {e}"))
+        })?;
     if let Some(previous) = previous {
         let root_str = root.to_string_lossy();
         let adapter_names = if previous.capture_adapter.is_some()
             && super::super::norm_path(&previous.root_dir) == super::super::norm_path(&root_str)
         {
-            live_adapter_names(&topology(&payload("marko-capture.exe")?)
-                .map_err(|e| Stage::RecoveryRequired.format_error(e))?)
-        } else { Vec::new() };
-        let plan = RuntimeState::plan_recovery(Some(&previous), &root_str, observe_live_process, &adapter_names);
-        if plan.items.iter().any(|item| matches!(item.kind, RecoveryItemKind::TerminateOwnedProcess | RecoveryItemKind::RemoveOwnedAdapter)) {
+            live_adapter_names(
+                &topology(&payload("marko-capture.exe")?)
+                    .map_err(|e| Stage::RecoveryRequired.format_error(e))?,
+            )
+        } else {
+            Vec::new()
+        };
+        let plan = RuntimeState::plan_recovery(
+            Some(&previous),
+            &root_str,
+            observe_live_process,
+            &adapter_names,
+        );
+        if plan.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                RecoveryItemKind::TerminateOwnedProcess | RecoveryItemKind::RemoveOwnedAdapter
+            )
+        }) {
             return Err(Stage::RecoveryRequired.format_error("Verified leftovers from a previous run remain. Use Recover before starting another runtime."));
         }
     }
     let files = Arc::new(files); // Keep the lock through disk-writer drain.
-    let _logs = crate::v1::diagnostic_disk::start_disk(data.join("logs"), nonce, move |work| user.run(work));
-    diagnostics::event("INFO", "broker", "runtime_lock.acquired", format!("run={nonce} pid={}", std::process::id()));
-    let mut pipe = marko_windows_selector_pipe::Pipe::portable_detailed(sid, nonce, false)
-        .map_err(|e| Stage::PipeCreate.format_error(e))?;
-    let initial = load_local().ok().flatten();
+    let _logs = crate::v1::diagnostic_disk::start_disk(data.join("logs"), nonce, move |work| {
+        user.run(work)
+    });
+    diagnostics::event(
+        "INFO",
+        "broker",
+        "runtime_lock.acquired",
+        format!("run={nonce} pid={}", std::process::id()),
+    );
+    let initial = load_local().unwrap_or_else(|e| {
+        diagnostics::event("WARN", "broker", "session.unavailable", e);
+        None
+    });
     let (installation, guid) = initial
         .map(|(i, g)| (Some(i), g))
         .unwrap_or((None, String::new()));
     let self_exe = std::env::current_exe().map_err(error)?;
     let broker_receipt = receipt_for("broker", std::process::id(), &self_exe);
+    let network = crate::v1::network::Network::new()?;
     let mut b = Broker {
         installation,
         guid,
         nonce: nonce.into(),
         sid: sid.into(),
-        receipts: Arc::new(RunReceipts { files: files.clone(), root_dir: root.to_string_lossy().into_owned(), nonce: nonce.into(), broker: broker_receipt }),
+        receipts: Arc::new(RunReceipts {
+            files: files.clone(),
+            root_dir: root.to_string_lossy().into_owned(),
+            nonce: nonce.into(),
+            broker: broker_receipt,
+            reserved: network.name().into(),
+        }),
         forward: None,
         wg: None,
-        network: crate::v1::network::Network::new()?,
+        network,
         wg_receipt: Arc::new(Mutex::new(None)),
         live: Arc::new(Mutex::new(LiveReceipts::default())),
         storage: None,
@@ -1962,20 +2227,25 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
         wg_commands: None,
     };
     b.receipts.write(&LiveReceipts::default())?;
+    send(&mut output, b.network.name().as_bytes()).map_err(error)?;
     let mut shutdown = false;
     let mut status_log = crate::v1::status_log::StatusLog::default();
     while watch.alive() && !shutdown {
-        pipe.poll_detailed(|raw| {
+        let frame =
+            receive(&mut input, 1024 * 1024).map_err(|e| Stage::PipePoll.format_error(e))?;
+        let raw = frame.as_slice();
+        {
             let started = Instant::now();
             let mut is_status = false;
             let result = (|| {
                 let v = super::super::json_boundary::object(raw, "portable IPC")?;
                 let action = v["action"].as_str().ok_or("missing portable action")?;
                 match action {
+                    "resume-generation" => b.restore(&v),
                     "control" => {
                         is_status = v["payload"]["op"] == "status";
                         b.control(v["payload"].clone())
-                    },
+                    }
                     "install" => b.install(v["payload"].clone()),
                     "forget" => {
                         b.stop_all()?;
@@ -2000,19 +2270,35 @@ pub(super) fn broker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Res
                     diagnostics::event(level, "broker", name, message);
                 }
             }
-            super::super::json_boundary::portable_reply(match result {
+            let reply = match result {
                 Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
                 Err(e) => json!({"ok":false,"error":e,"storage":storage}),
-            }, is_status)
-        })
-        .map_err(|e| Stage::PipePoll.format_error(e))?;
-        thread::sleep(Duration::from_millis(20));
+            };
+            let response = serde_json::to_vec(&json!({
+                "reply":reply, "status":is_status, "roles":b.roles(), "identity":b.identity()?
+            }))
+            .map_err(error)?;
+            send(&mut output, &response).map_err(|e| Stage::PipePoll.format_error(e))?;
+        }
     }
-    if !shutdown { b.stop_all()?; }
-    let cleared = b.receipts.files.clear().map_err(error);
-    diagnostics::event(if cleared.is_ok() { "INFO" } else { "ERROR" }, "broker", "runtime_state.clear",
-        format!("run={nonce} {}", cleared.as_ref().err().map_or("clean shutdown", |e| e.as_str())));
-    cleared
+    if !shutdown {
+        b.stop_all()?;
+    }
+    // Keep the receipt until Guardian has verified the Job and adapter are gone.
+    let finalized = b.receipts.write(&LiveReceipts::default());
+    diagnostics::event(
+        if finalized.is_ok() { "INFO" } else { "ERROR" },
+        "broker",
+        "runtime_state.final",
+        format!(
+            "run={nonce} {}",
+            finalized
+                .as_ref()
+                .err()
+                .map_or("clean shutdown", |e| e.as_str())
+        ),
+    );
+    finalized
 }
 
 pub(super) fn probe_broker(
@@ -2035,7 +2321,7 @@ pub(super) fn probe_broker(
                     match v["action"].as_str() {
                         Some("preflight") => {
                             done = true;
-                            inventory(manifest)
+                            inventory(manifest,false)
                         }
                         Some("shutdown") => {
                             done = true;

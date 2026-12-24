@@ -425,7 +425,7 @@ impl InterconnApp {
         };
 
         app.push_local_log(LogLevel::Info, "gui", "app.start", "Interconn iced UI started");
-        let task = app.spawn_oneshot("preflight", json!({}), "preflight");
+        let task = app.spawn_oneshot("preflight", json!({"startup":true}), "preflight");
         (app, task)
     }
 
@@ -1539,7 +1539,6 @@ impl InterconnApp {
                 let stale_or_collision = !v["active_capture"].as_bool().unwrap_or(false)
                     && (!stale_names.is_empty() || !collision_names.is_empty());
                 if stale_or_collision {
-                    self.tun_capture = false;
                     let mut reasons = Vec::new();
                     if !stale_names.is_empty() {
                         reasons.push(format!("stale=[{}]", stale_names.join(", ")));
@@ -1551,14 +1550,14 @@ impl InterconnApp {
                     self.push_local_log(
                         LogLevel::Warn,
                         "gui",
-                        "inventory.tun_disabled",
+                        "inventory.tun_blocked",
                         detail.clone(),
                     );
                     self.banner = Some((
                         BannerKind::Warning,
                         "Stale Capture Adapter Detected".into(),
                         format!(
-                            "TUN capture was switched off to prevent route collision ({detail}). Use Recover in Settings or run in proxy-only mode."
+                            "TUN preference preserved. Resolve the adapter conflict ({detail}) or use Recover in Settings before starting TUN."
                         ),
                     ));
                 } else if self.recovery_needed {
@@ -1684,6 +1683,9 @@ impl InterconnApp {
             "recover" => {
                 let ready = v["ready_to_start"].as_bool().unwrap_or(false);
                 self.recovery_needed = !ready;
+                self.push_local_log(if ready {LogLevel::Info}else{LogLevel::Warn},
+                    "gui","recover.result",format!("ready={ready} cleaned={} remaining={} reboot={}",
+                        v["cleaned"],v["remaining"],v["need_reboot"]));
                 self.banner = Some((
                     if ready {
                         BannerKind::Success
@@ -1725,6 +1727,10 @@ impl InterconnApp {
                 return self.update(Message::RescanUplinks);
             }
             "status" => {
+                if v["auto_restored"]==true {
+                    self.push_local_log(LogLevel::Info,"gui","runtime.restored","Session Guardian restored the previous network roles");
+                    self.banner=Some((BannerKind::Info,"Recovered".into(),"Previous network roles restored. Existing connections may need to reconnect.".into()));
+                }
                 if self.status_failure.take().is_some() {
                     self.push_local_log(LogLevel::Info, "gui", "status.recovered", "Status queries are responding again");
                 }

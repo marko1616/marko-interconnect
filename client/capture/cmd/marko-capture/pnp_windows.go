@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -73,9 +74,9 @@ type orphanRemoveReport struct {
 	StillInStale      bool   `json:"still_in_stale"`
 }
 
-func queryDevNodeState(devInst windows.DEVINST) (present bool, started bool, cr uint32) {
+func queryDevNodeState(devInst windows.DEVINST) (present bool, started bool, problemFlag bool, cr uint32) {
 	if err := procCMGetDevNodeStatus.Find(); err != nil {
-		return false, false, crNoSuchNode
+		return false, false, false, ^uint32(0)
 	}
 	var status, problem uint32
 	r, _, _ := syscall.SyscallN(
@@ -89,9 +90,9 @@ func queryDevNodeState(devInst windows.DEVINST) (present bool, started bool, cr 
 	runtime.KeepAlive(&problem)
 	code := uint32(r)
 	if code == crSuccess {
-		return true, (status & dnStarted) != 0, 0
+		return true, (status & dnStarted) != 0, status&0x400 != 0, 0 // DN_HAS_PROBLEM
 	}
-	return false, false, code
+	return false, false, false, code
 }
 
 func readDeviceStringProp(devInfo windows.DevInfo, devData *windows.DevInfoData, key *windows.DEVPROPKEY) string {
@@ -137,13 +138,14 @@ func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
 		if err != nil || !topology.IsSWDWintunInstanceID(instanceID) {
 			continue
 		}
-		present, started, cr := queryDevNodeState(devData.DevInst)
+		present, started, problem, cr := queryDevNodeState(devData.DevInst)
 		out = append(out, topology.PnPDevice{
 			InstanceID:   instanceID,
 			WintunName:   readDeviceStringProp(devInfo, devData, &devpkeyWintunName),
 			Description:  readDeviceDesc(devInfo, devData),
 			Present:      present,
 			Started:      started,
+			Problem:      problem,
 			DevNodeError: cr,
 		})
 	}
@@ -232,8 +234,8 @@ func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
 		// Final pre-uninstall re-verification on the exact devData handle.
 		wName := readDeviceStringProp(devInfo, devData, &devpkeyWintunName)
 		desc := readDeviceDesc(devInfo, devData)
-		_, started, _ := queryDevNodeState(devData.DevInst)
-		if wName != expected.WintunName || desc != expected.Description || started {
+		_, started, problem, cr := queryDevNodeState(devData.DevInst)
+		if wName != expected.WintunName || desc != expected.Description || started != expected.Started || cr != expected.DevNodeError || problem != expected.Problem {
 			return false, fmt.Errorf("device %s state/identity changed immediately before uninstall (name=%q desc=%q started=%v)", instanceID, wName, desc, started)
 		}
 		matchedData = devData
@@ -271,6 +273,14 @@ func uninstallDevice(devInfo windows.DevInfo, matchedData *windows.DevInfoData, 
 }
 
 func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRemoveReport {
+	if !topology.IsOwnedCaptureAdapterName(name) {
+		return orphanRemoveReport{Stage: "verify", Code: "invalid_target_name", Error: "invalid recovery target", Name: name}
+	}
+	lease, err := reserveWG(name)
+	if err != nil {
+		return orphanRemoveReport{Stage: "verify", Code: "active_capture", Error: err.Error(), Name: name}
+	}
+	defer windows.CloseHandle(lease)
 	inv, err := collectNativeInventory()
 	if err != nil {
 		return orphanRemoveReport{OK: false, Stage: "post_uac_topology", Code: "inventory_failed", Error: err.Error(), Name: name}
@@ -335,12 +345,37 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 			StillInStale:      stillStale,
 		}
 	}
-	if stillStale {
+	// DiUninstallDevice completion need not coincide with IP Helper visibility.
+	// Repeat reads only; never reissue the uninstall. Verify the PnP instance too.
+	deadline := time.Now().Add(4 * time.Second)
+	present := true
+	for {
+		rows, err := enumerateWintunPnPDevices()
+		if err != nil {
+			return orphanRemoveReport{Stage: "post_remove_verify", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
+		}
+		present = false
+		for _, row := range rows {
+			if strings.EqualFold(row.InstanceID, selected.InstanceID) && (row.Present || row.DevNodeError != crNoSuchNode) {
+				present = true
+			}
+		}
+		if (!stillStale && !present) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+		inv, err := collectNativeInventory()
+		if err != nil {
+			return orphanRemoveReport{Stage: "post_remove_verify", Code: "inventory_failed", Error: err.Error(), Name: name}
+		}
+		stillStale, _ = topologyFlagsFor(inv, name)
+	}
+	if stillStale || present {
 		return orphanRemoveReport{
 			OK:                false,
 			Stage:             "post_remove_verify",
 			Code:              "still_in_stale",
-			Error:             fmt.Sprintf("PnP device %s was removed, but TUN is still blocked: %s still appears in startup stale inventory", selected.InstanceID, name),
+			Error:             fmt.Sprintf("PnP device %s removal is pending: %s is still visible in PnP or startup inventory", selected.InstanceID, name),
 			Name:              name,
 			RemovedInstanceID: selected.InstanceID,
 			NeedReboot:        false,

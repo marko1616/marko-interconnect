@@ -81,6 +81,7 @@ Expect the same application response and one active adapter. A proxy 407 require
 
 ## Logs and Diagnostics
 
+- `data/logs/guardian.jsonl`: early startup errors, worker PID and exit code, Job drain, Recover and automatic restart outcomes.
 - `data/logs/broker.jsonl`: structured rolling JSONL log from the portable broker (~8 MiB per file, up to 9 backups).
 - `data/logs/interconn-client.jsonl`: GUI lifecycle and renderer startup logs.
 - `data/logs/proc/`: bounded stderr archives of the 20 most recent child exits (with credentials redacted).
@@ -90,6 +91,27 @@ Expect the same application response and one active adapter. A proxy 407 require
 
 The broker records owned PIDs, creation times, executable paths, and the owned Wintun adapter name in `data/runtime-state.json` while holding `data/runtime.lock`.
 
-- If a process crashes or is killed unexpectedly, the next launch detects the leftover state and highlights **Recover**.
+- If a running Broker exits unexpectedly, the session Guardian reaps its Job, checks the adapter and attempts one online rebuild of the confirmed roles and manual selections. If verification or startup fails, inspect the log and use **Recover**. No timed retries are scheduled.
+- On a new GUI launch, a matching abandoned receipt triggers cleanup; a still-live owner, identity conflict or missing permission requires attention. A rescan never initiates cleanup. New receipts bind the random name to the requested Wintun device GUID. Old installations use the existing product and device checks.
 - **Recover** cleans only processes and adapters verified to belong to this folder and preserves `data/preferences.json`, `data/draft.json`, and `data/session.json`.
 - If another window or broker is actively using the same folder, close that running session instead of deleting `data/runtime.lock`.
+
+### Portable supervision and recovery contract
+
+The authenticated GUI control endpoint belongs to a session Guardian outside the worker Job.
+It does not install a service, driver or firewall. Successful job assignment precedes worker
+admission. Only the Guardian owns the non-inheritable kill-on-close handle.
+
+| State | Evidence / action | Next |
+|---|---|---|
+| Starting | Verify payload and GUI user; worker waits for admission until assigned | Serving or explicit startup failure |
+| Serving | Retain acknowledged roles, never the last raw command or password | Exit, Stop or Reap |
+| Reap | Consume old Job, terminate descendants and observe zero active processes | Reconcile or report failure |
+| Reconcile | Reacquire folder lock, compare generation, wait for release and verify owned device | Restore or report failure |
+| Restore | New nonce, saved user session, original roles only; no replay of install or configuration requests | Serving or explicit failure |
+| Stop | Cancel the relevant intent before forwarding; no automatic restart on shutdown | Remaining roles or Exit |
+
+A crash during rebuild is not a committed runtime. No retry scheduler, backoff or circuit
+breaker is added here. A complete supervisor failure leaves next-launch recovery to the GUI.
+During cleanup Windows may use its normal routes. Do not infer system-wide blocking or
+preservation of existing connections from automatic restart.

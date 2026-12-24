@@ -18,6 +18,7 @@ type PnPDevice struct {
 	Description  string `json:"description"`
 	Present      bool   `json:"present"`
 	Started      bool   `json:"started"`
+	Problem      bool   `json:"problem"`
 	DevNodeError uint32 `json:"devnode_error,omitempty"`
 }
 
@@ -108,12 +109,6 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 			Message: fmt.Sprintf("an active marko-capture.exe process is running; refusing to remove %q", check.TargetName),
 		}
 	}
-	if check.TopologyAdapterUp {
-		return PnPDevice{}, &OrphanError{
-			Code:    "adapter_up",
-			Message: fmt.Sprintf("adapter %q is currently Up; refusing to remove active interface", check.TargetName),
-		}
-	}
 	if check.OwnedRecordAdapter != "" && check.OwnedRecordAdapter != check.TargetName {
 		return PnPDevice{}, &OrphanError{
 			Code:    "ownership_mismatch",
@@ -137,7 +132,17 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 			nonProductMatches = append(nonProductMatches, fmt.Sprintf("%s (desc=%q)", d.InstanceID, d.Description))
 			continue
 		}
-		if d.Started {
+		if d.DevNodeError != 0 && d.DevNodeError != CRNoSuchDevNode {
+			return PnPDevice{}, &OrphanError{Code: "devnode_unknown", Message: fmt.Sprintf("cannot verify PnP status for %s (CONFIGRET %#x)", d.InstanceID, d.DevNodeError)}
+		}
+		// The shared helper reserves this name across the entire device lifetime.
+		// Only a journaled, demonstrably unhealthy devnode can override stale
+		// Up/Started observations; never treat query failure as proof of death.
+		damaged := check.OwnedRecordAdapter == check.TargetName && (d.Problem || d.DevNodeError == CRNoSuchDevNode)
+		if check.TopologyAdapterUp && !damaged {
+			return PnPDevice{}, &OrphanError{Code: "adapter_up", Message: fmt.Sprintf("adapter %q is still Up; ownership or PnP failure not established", check.TargetName)}
+		}
+		if d.Started && !damaged {
 			startedMatches = append(startedMatches, d.InstanceID)
 			continue
 		}
@@ -162,7 +167,7 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 			Message: fmt.Sprintf("no disconnected SWD\\WINTUN PnP device matched DEVPKEY_Wintun_Name=%q (%s)", check.TargetName, expectedDesc),
 		}
 	}
-	if len(matches) > 1 {
+	if len(matches) > 1 || len(nonProductMatches) > 0 {
 		ids := make([]string, 0, len(matches))
 		for _, m := range matches {
 			ids = append(ids, m.InstanceID)

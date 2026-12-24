@@ -703,7 +703,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     let is_portable_broker = matches!(
         args.get(1).map(String::as_str),
-        Some("--portable-broker" | "--portable-probe")
+        Some("--portable-broker" | "--portable-worker" | "--portable-probe")
     );
     if is_portable_broker {
         let nonce = args.get(2).ok_or("missing portable nonce")?;
@@ -714,8 +714,10 @@ pub fn entry(manifest: &str) -> Result<(), String> {
             .ok_or("missing owner process")?;
         return if args[1] == "--portable-probe" {
             portable::probe_broker(nonce, sid, parent, manifest)
+        } else if args[1] == "--portable-worker" {
+            portable::worker(nonce, sid, parent, manifest)
         } else {
-            portable::broker(nonce, sid, parent, manifest)
+            portable::guardian(nonce, sid, parent, manifest)
         };
     }
     if args.get(1).map(String::as_str) == Some("--portable-recover") {
@@ -784,7 +786,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
                 let action = args.get(2).map(String::as_str).unwrap_or("");
                 if args[1] == "--ui-task" {
                     match action {
-                        "preflight" => portable::inventory(manifest),
+                        "preflight" => portable::inventory(manifest, v["startup"] == true),
                         "connect" => task("connect", v, manifest),
                         "recover" => portable::recover(manifest),
                         "debug-inspect" => portable::debug_inspect(&v, manifest),

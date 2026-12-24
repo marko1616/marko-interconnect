@@ -138,6 +138,8 @@ mod win {
             len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, code: u32) -> i32;
+        fn QueryInformationJobObject(job: Handle, class: u32, info: Handle, len: u32, written: *mut u32) -> i32;
     }
 
     #[repr(C)]
@@ -733,16 +735,23 @@ mod win {
         Ok(())
     }
 
-    /// Holds a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-    /// Every child process spawned by the attached process is automatically terminated
-    /// by the OS kernel if this process exits or is killed abnormally.
-    pub struct KillOnCloseJob {
-        // Owning the handle is the operation: dropping the last handle closes the job.
-        _job: OwnedHandle,
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAccounting {
+        times: [i64; 4],
+        faults: u32,
+        total: u32,
+        active: u32,
+        terminated: u32,
     }
+    const _: () = assert!(std::mem::size_of::<BasicAccounting>() == 48);
+
+    /// Guardian is outside this anonymous Job. Only the caller owns the
+    /// non-inheritable handle; no breakaway or implicit self-termination.
+    pub struct KillOnCloseJob(OwnedHandle);
 
     impl KillOnCloseJob {
-        pub fn attach_current_process() -> io::Result<Self> {
+        pub fn attach_worker(child: &std::process::Child) -> io::Result<Self> {
             let job = unsafe { CreateJobObjectW(null_mut(), null()) };
             if job.is_null() {
                 return Err(io::Error::last_os_error());
@@ -763,10 +772,49 @@ mod win {
             {
                 return Err(io::Error::last_os_error());
             }
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { _job: job })
+            Ok(Self(job))
+        }
+
+        pub fn reap(self) -> io::Result<()> {
+            let handle = self.0.as_raw_handle();
+            // SAFETY: handle is owned for this call; class 1 writes exactly
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION into an aligned buffer.
+            if unsafe { TerminateJobObject(handle, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let start = std::time::Instant::now();
+            loop {
+                let mut info = BasicAccounting::default();
+                if unsafe {
+                    QueryInformationJobObject(
+                        handle,
+                        1,
+                        (&mut info as *mut BasicAccounting).cast(),
+                        std::mem::size_of::<BasicAccounting>() as u32,
+                        null_mut(),
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if info.active == 0 {
+                    return Ok(());
+                }
+                if start.elapsed().as_secs() >= 10 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "{} portable Job processes still active; run Recover",
+                            info.active
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
         }
     }
 
@@ -803,7 +851,7 @@ mod win {
         entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut out = Vec::new();
         if unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) } == 0 {
-            return Ok(out);
+            return Err(io::Error::last_os_error());
         }
         loop {
             let len = entry
@@ -825,6 +873,10 @@ mod win {
                 });
             }
             if unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) } == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(18) { // ERROR_NO_MORE_FILES
+                    return Err(e);
+                }
                 break;
             }
         }
@@ -905,5 +957,42 @@ mod tests {
         assert!(!is_debug_runtime_exe("explorer.exe"));
         assert!(!is_debug_runtime_exe("svchost.exe"));
         assert!(!is_debug_runtime_exe("interconn-iced-ui.exe"));
+    }
+}
+
+#[cfg(all(windows, test))]
+mod job_tests {
+    use super::KillOnCloseJob;
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn disposable_job_does_not_kill_its_supervisor() {
+        for graceful in [true, false] {
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "system::job_tests::sleeper", "--ignored"])
+                .spawn()
+                .unwrap();
+            let job = KillOnCloseJob::attach_worker(&worker).unwrap();
+            assert!(worker.try_wait().unwrap().is_none());
+            if graceful {
+                job.reap().unwrap()
+            } else {
+                drop(job)
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            while worker.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "Job did not terminate its worker");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!worker.wait().unwrap().success());
+        }
+    }
+    #[test]
+    #[ignore = "Child fixture for disposable_job_does_not_kill_its_supervisor"]
+    fn sleeper() {
+        std::thread::sleep(Duration::from_secs(20));
     }
 }

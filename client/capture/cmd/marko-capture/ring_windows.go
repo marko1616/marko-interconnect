@@ -247,7 +247,15 @@ func createRing(name string) (*ring, error) {
 
 	n, _ := windows.UTF16PtrFromString(name)
 	kind, _ := windows.UTF16PtrFromString("InterconnForward")
-	adapter, _, callErr := syscall.SyscallN(procCreate, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), 0)
+	// Pin the SWD instance to the broker's random pre-creation receipt.
+	// WinTun 0.14.1 uses RequestedGUID as the software device instance ID.
+	h := strings.TrimPrefix(name, "Interconn-")
+	guid, err := windows.GUIDFromString(fmt.Sprintf("{%s-%s-%s-%s-%s}", h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+	if err != nil {
+		return nil, err
+	}
+	adapter, _, callErr := syscall.SyscallN(procCreate, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(kind)), uintptr(unsafe.Pointer(&guid)))
+	runtime.KeepAlive(&guid)
 	runtime.KeepAlive(n)
 	runtime.KeepAlive(kind)
 	if adapter == 0 {

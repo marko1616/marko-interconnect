@@ -194,3 +194,26 @@ func TestSelectOrphanForRemovalSafetyMatrix(t *testing.T) {
 		t.Fatalf("expected not_in_stale, got %v", err)
 	}
 }
+
+func TestJournaledBrokenSharedDeviceAndNegativeControls(t *testing.T) {
+	name := "Interconn-0123456789abcdef0123456789abcdef"
+	d := PnPDevice{InstanceID: `SWD\WINTUN\{11111111-2222-3333-4444-555555555555}`, WintunName: name, Description: "InterconnForward Tunnel", Started: true, Present: true, Problem: true}
+	c := OrphanCheck{TargetName: name, OwnedRecordAdapter: name, ExpectedInstanceID: d.InstanceID, InTopologyStale: true, TopologyAdapterUp: true}
+	if _, err := SelectOrphanForRemoval([]PnPDevice{d}, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*PnPDevice, *OrphanCheck){
+		func(d *PnPDevice, c *OrphanCheck) { d.Problem = false },
+		func(d *PnPDevice, c *OrphanCheck) { d.DevNodeError = 5 },
+		func(d *PnPDevice, c *OrphanCheck) { c.HasActiveCapture = true },
+		func(d *PnPDevice, c *OrphanCheck) { c.OwnedRecordAdapter = "" },
+		func(d *PnPDevice, c *OrphanCheck) { c.ExpectedInstanceID += "X" },
+		func(d *PnPDevice, c *OrphanCheck) { d.Description = "WireGuard Tunnel" },
+	} {
+		x, y := d, c
+		change(&x, &y)
+		if _, err := SelectOrphanForRemoval([]PnPDevice{x}, y); err == nil {
+			t.Fatalf("unsafe target accepted: %+v %+v", x, y)
+		}
+	}
+}

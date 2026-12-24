@@ -167,6 +167,11 @@ func openShared(name string) (*ring, error) {
 // The broker sends role-specific commands over its two inherited pipes. The
 // helper is also the sole Wintun owner through every attach and detach.
 func runShared(name string) error {
+	lease, err := reserveWG(name)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(lease)
 	ring, err := openShared(name)
 	if err != nil {
 		// This is the only reply and precedes the command loop. The UI

@@ -117,6 +117,7 @@ pub enum PortableBrokerStage {
     PipeCreate,
     PipePoll,
     RecoveryRequired,
+    Job,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

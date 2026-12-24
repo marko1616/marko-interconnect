@@ -1,6 +1,8 @@
 //! Desktop orchestration. Raw UI/pipe input never becomes a launch argument.
 mod contract;
 #[cfg(any(windows, test))]
+mod supervision;
+#[cfg(any(windows, test))]
 mod json_boundary;
 #[cfg(any(windows, test))]
 mod probe;
@@ -380,6 +382,10 @@ pub(super) fn evaluate_orphan_recovery(
             ));
             continue;
         };
+        if outcome.ok && !outcome.instance_id.eq_ignore_ascii_case(&target.instance_id) {
+            eval.failures.push(format!("[identity_changed] Wrong device result for {}",target.name));
+            continue;
+        }
         let inst = if outcome.instance_id.is_empty() {
             target.instance_id.as_str()
         } else {
@@ -607,7 +613,24 @@ impl PortableBrokerStage {
             Self::PipeCreate => 26,
             Self::PipePoll => 27,
             Self::RecoveryRequired => 28,
+            Self::Job => 29,
         }
+    }
+    #[cfg(any(windows, test))]
+    pub(super) fn from_code(code: i32) -> Option<Self> {
+        [
+            Self::NativeLock,
+            Self::PayloadVerify,
+            Self::SidMismatch,
+            Self::ParentWatch,
+            Self::RuntimeLock,
+            Self::PipeCreate,
+            Self::PipePoll,
+            Self::RecoveryRequired,
+            Self::Job,
+        ]
+        .into_iter()
+        .find(|s| s.exit_code() == code)
     }
     pub const fn tag(self) -> &'static str {
         match self {
@@ -619,6 +642,7 @@ impl PortableBrokerStage {
             Self::PipeCreate => "pipe-create",
             Self::PipePoll => "pipe-poll",
             Self::RecoveryRequired => "recovery-required",
+            Self::Job => "job",
         }
     }
     pub fn format_error(self, detail: impl std::fmt::Display) -> String {
@@ -636,6 +660,7 @@ impl PortableBrokerStage {
             "pipe-create" => Some(Self::PipeCreate),
             "pipe-poll" => Some(Self::PipePoll),
             "recovery-required" => Some(Self::RecoveryRequired),
+            "job" => Some(Self::Job),
             _ => None,
         }
     }
@@ -655,10 +680,16 @@ fn portable_broker_stage_tags_and_exit_codes_roundtrip() {
         (PortableBrokerStage::RuntimeLock, 25, "runtime-lock"),
         (PortableBrokerStage::PipeCreate, 26, "pipe-create"),
         (PortableBrokerStage::PipePoll, 27, "pipe-poll"),
-        (PortableBrokerStage::RecoveryRequired, 28, "recovery-required"),
+        (
+            PortableBrokerStage::RecoveryRequired,
+            28,
+            "recovery-required",
+        ),
+        (PortableBrokerStage::Job, 29, "job"),
     ];
     for (stage, code, tag) in stages {
         assert_eq!(stage.exit_code(), code);
+        assert_eq!(PortableBrokerStage::from_code(code), Some(stage));
         assert_eq!(stage.tag(), tag);
         let formatted = stage.format_error("Win32 error 5");
         assert_eq!(PortableBrokerStage::from_error(&formatted), Some(stage));
@@ -918,6 +949,9 @@ fn orphan_recovery_evaluation_never_reports_false_success() {
         need_reboot: false,
         still_in_stale: false,
     }];
+    let mut replacement = ok_out.clone();
+    replacement[0].instance_id = "another instance".into();
+    assert!(!evaluate_orphan_recovery(&targets, &replacement, &[]).failures.is_empty());
     let eval_ok = evaluate_orphan_recovery(&targets, &ok_out, &[]);
     assert_eq!(eval_ok.cleaned.len(), 1);
     assert!(eval_ok.failures.is_empty() && !eval_ok.need_reboot);
