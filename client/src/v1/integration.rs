@@ -316,8 +316,8 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     let dns_copy = dns.clone();
     let ingress = Listener::start(move |s| {
         let router = flow::Router {
-            selection: &state_copy,
-            dns: &dns_copy,
+            selection: state_copy.clone(),
+            dns: dns_copy.clone(),
         };
         let _ = forward::handle_with_dns_cancel(
             s,

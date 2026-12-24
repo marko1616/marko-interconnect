@@ -1,5 +1,9 @@
-//! SOCKS UDP ownership: TCP control lifetime; associations never cross node or destination.
+//! One control lifetime, many independent destinations. Only the event loop sends business data.
 mod contract;
+pub(super) use contract::Epoch;
+mod jobs;
+mod relay;
+use super::diagnostics::{forward_event as count, ForwardEvent as Event};
 use super::{
     diagnostics::{ProcessName, TrafficConn},
     flow::{self, FlowHints, Planner},
@@ -7,7 +11,18 @@ use super::{
     sniff::{Progress, QuicSniffer, Sniffed},
     Dial, Route,
 };
+use contract::{Datagram, Slot, Stage};
 use contract::{Entry, Flow, Transport};
+pub(super) use jobs::wake_all;
+use jobs::{Jobs, Outcome, PlannerRef};
+use mio::{Interest, Token};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
@@ -53,7 +68,13 @@ fn address(b: &[u8]) -> io::Result<(Target, usize)> {
     Ok((Target { host, port }, n + 2))
 }
 pub(super) fn packet(dest: &Target, data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut b = vec![0, 0, 0];
+    let mut b = Vec::new();
+    encode(&mut b, dest, data)?;
+    Ok(b)
+}
+fn encode(b: &mut Vec<u8>, dest: &Target, data: &[u8]) -> io::Result<()> {
+    b.clear();
+    b.extend([0, 0, 0]);
     match &dest.host {
         Host::Ip(IpAddr::V4(a)) => {
             b.push(1);
@@ -76,7 +97,7 @@ pub(super) fn packet(dest: &Target, data: &[u8]) -> io::Result<Vec<u8>> {
     if b.len() > 65507 {
         return Err(invalid());
     }
-    Ok(b)
+    Ok(())
 }
 pub(super) fn unpack(b: &[u8]) -> io::Result<(Target, &[u8])> {
     if b.get(..3) != Some(&[0, 0, 0]) {
@@ -100,7 +121,8 @@ impl Flow {
                 };
                 let socket = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
                 socket.connect(SocketAddr::new(ip, dest.port))?;
-                Transport::Direct(socket)
+                socket.set_nonblocking(true)?;
+                Transport::Direct(mio::net::UdpSocket::from_std(socket))
             }
             Route::Node(id) => {
                 let (u, p) = dial.credentials(id).ok_or_else(invalid)?;
@@ -133,7 +155,11 @@ impl Flow {
                 })?;
                 socket.connect(SocketAddr::new(ip, relay.port))?;
                 control.set_nonblocking(true)?;
-                Transport::Core { socket, control }
+                socket.set_nonblocking(true)?;
+                Transport::Core {
+                    socket: mio::net::UdpSocket::from_std(socket),
+                    control: mio::net::TcpStream::from_std(control),
+                }
             }
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         };
@@ -141,51 +167,30 @@ impl Flow {
             transport,
             target: dest,
         };
-        flow.socket().set_nonblocking(true)?;
+
         Ok(flow)
     }
-    fn socket(&self) -> &UdpSocket {
+    fn socket(&self) -> &mio::net::UdpSocket {
         match &self.transport {
-            Transport::Direct(s) => s,
-            Transport::Core { socket, .. } => socket,
+            Transport::Direct(s) | Transport::Core { socket: s, .. } => s,
         }
     }
-    fn send(&self, data: &[u8]) -> io::Result<()> {
-        let n = match &self.transport {
-            Transport::Direct(s) => s.send(data)?,
-            Transport::Core { socket, .. } => socket.send(&packet(&self.target, data)?)?,
+    fn wire(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+        let bytes = match self.transport {
+            Transport::Direct(_) => data.to_vec(),
+            Transport::Core { .. } => packet(&self.target, data)?,
         };
-        if n == 0 && !data.is_empty() {
-            return Err(invalid());
-        }
-        Ok(())
+        Ok(bytes)
     }
-    fn recv(&self) -> io::Result<Option<Vec<u8>>> {
-        let mut b = vec![0; 65535];
-        match self.socket().recv(&mut b) {
-            Ok(n) => {
-                b.truncate(n);
-                if matches!(self.transport, Transport::Core { .. }) {
-                    let (from, data) = unpack(&b)?;
-                    if from != self.target {
-                        return Err(invalid());
-                    }
-                    Ok(Some(data.to_vec()))
-                } else {
-                    Ok(Some(b))
-                }
+    fn decode<'a>(&self, b: &'a [u8]) -> io::Result<&'a [u8]> {
+        if let Transport::Core { .. } = self.transport {
+            let (from, data) = unpack(b)?;
+            if from != self.target {
+                return Err(invalid());
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if let Transport::Core { control, .. } = &self.transport {
-                    match control.peek(&mut [0]) {
-                        Ok(_) => return Err(io::ErrorKind::BrokenPipe.into()),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(None)
-            }
-            Err(e) => Err(e),
+            Ok(data)
+        } else {
+            Ok(b)
         }
     }
 }
@@ -197,11 +202,14 @@ pub(super) fn exchange(
     data: &[u8],
 ) -> io::Result<Vec<u8>> {
     let flow = Flow::open(&planned.0, planned.1, dial, core)?;
-    flow.send(data)?;
+    flow.socket().send(&flow.wire(data)?)?;
+    let mut b = vec![0; 65535];
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(data) = flow.recv()? {
-            return Ok(data);
+        match flow.socket().recv(&mut b) {
+            Ok(n) => return Ok(flow.decode(&b[..n])?.to_vec()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e),
         }
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -209,296 +217,6 @@ pub(super) fn exchange(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-/// Datagrams held back while the first packets of a new flow are sniffed.
-struct Pending {
-    original: Target,
-    sniffer: QuicSniffer,
-    queued: Vec<Vec<u8>>,
-    deadline: Instant,
-}
-
-const MAX_FLOWS: usize = 32;
-const MAX_PENDING: usize = 8;
-const IDLE_FLOW: Duration = Duration::from_secs(60);
-
-/// One SOCKS UDP association. Flows are keyed by (core generation, route, dial target, requested
-/// destination) and never shared across nodes or destinations.
-struct Association<'a, P> {
-    socket: UdpSocket,
-    peer: IpAddr,
-    endpoint: Option<SocketAddr>,
-    flows: Vec<Entry>,
-    pending: Vec<Pending>,
-    source: IngressSource,
-    process: Option<ProcessName>,
-    planner: &'a P,
-    generation: std::sync::Weak<Dial>,
-}
-
-enum Admission {
-    Ready(Option<Sniffed>),
-    Held,
-}
-
-impl<P: Planner> Association<'_, P> {
-    fn on_datagram(&mut self, dest: Target, data: &[u8]) -> io::Result<()> {
-        if dest.port == 53 {
-            if let (Ok(response), Some(peer)) = (self.planner.answer(data), self.endpoint) {
-                self.socket.send_to(&packet(&dest, &response)?, peer)?;
-            }
-            return Ok(());
-        }
-        if let Some(i) = self.pending.iter().position(|p| p.original == dest) {
-            let pending = &mut self.pending[i];
-            pending.queued.push(data.to_vec());
-            match pending.sniffer.push(data) {
-                Progress::NeedMore => (),
-                decided => {
-                    let pending = self.pending.swap_remove(i);
-                    self.release(pending, found(decided));
-                }
-            }
-            return Ok(());
-        }
-        // Later datagrams of a known destination reuse the hint its flow was opened with.
-        let known = self.flows.iter().find(|f| f.original == dest).map(|f| f.sniffed.clone());
-        let sniffed = match known {
-            Some(hint) => hint,
-            None => match self.admit(&dest, data) {
-                Admission::Ready(hint) => hint,
-                Admission::Held => return Ok(()),
-            },
-        };
-        self.deliver(dest, sniffed, &[data]);
-        Ok(())
-    }
-
-    /// First datagram towards a destination: decide whether to hold it for QUIC sniffing.
-    fn admit(&mut self, dest: &Target, data: &[u8]) -> Admission {
-        let sniffable = self
-            .planner
-            .restore(dest.clone())
-            .is_ok_and(|restored| flow::sniffable(&restored));
-        if !sniffable || self.pending.len() >= MAX_PENDING {
-            return Admission::Ready(None);
-        }
-        let mut sniffer = QuicSniffer::default();
-        match sniffer.push(data) {
-            Progress::NeedMore => {
-                self.pending.push(Pending {
-                    original: dest.clone(),
-                    sniffer,
-                    queued: vec![data.to_vec()],
-                    deadline: Instant::now() + flow::SNIFF_WAIT,
-                });
-                Admission::Held
-            }
-            decided => Admission::Ready(found(decided)),
-        }
-    }
-
-    fn release(&mut self, pending: Pending, sniffed: Option<Sniffed>) {
-        let queued: Vec<&[u8]> = pending.queued.iter().map(Vec::as_slice).collect();
-        self.deliver(pending.original.clone(), sniffed, &queued);
-    }
-
-    /// Sniffing that runs out of time routes with whatever is known.
-    fn expire_pending(&mut self, now: Instant) {
-        while let Some(i) = self.pending.iter().position(|p| p.deadline <= now) {
-            let pending = self.pending.swap_remove(i);
-            self.release(pending, None);
-        }
-    }
-
-    fn deliver(&mut self, dest: Target, sniffed: Option<Sniffed>, datagrams: &[&[u8]]) {
-        let hints = FlowHints {
-            process: self.process.as_ref(),
-            sniffed: sniffed.as_ref(),
-        };
-        let Ok(planned) = self.planner.plan(dest.clone(), hints) else {
-            return;
-        };
-        let (planned, dial) = planned.into_parts();
-        // Equal route IDs, addresses and even listener ports can survive a core swap.
-        // Weak identity cannot be recycled while this association remembers it.
-        let generation = std::sync::Arc::downgrade(&dial);
-        if !self.generation.ptr_eq(&generation) {
-            self.flows.clear();
-            self.generation = generation;
-        }
-        let existing = self.flows.iter().position(|f| {
-            f.route == planned.route && f.flow.target == planned.dial_target && f.original == dest
-        });
-        let index = match existing {
-            Some(i) => i,
-            None => {
-                if self.flows.len() >= MAX_FLOWS {
-                    return;
-                }
-                let Ok(flow) = Flow::open(&planned.route, planned.dial_target.clone(), &dial, dial.endpoint())
-                else {
-                    return;
-                };
-                let traffic = TrafficConn::start(
-                    planned.label(),
-                    format_route(&planned.route),
-                    self.source.socks5_udp_label(),
-                    self.process.as_ref(),
-                );
-                self.flows.push(Entry {
-                    route: planned.route,
-                    original: dest,
-                    sniffed,
-                    flow,
-                    used: Instant::now(),
-                    traffic,
-                });
-                self.flows.len() - 1
-            }
-        };
-        let entry = &mut self.flows[index];
-        for data in datagrams {
-            entry.used = Instant::now();
-            if entry.flow.send(data).is_err() {
-                entry.traffic.mark_error();
-                entry.used = Instant::now() - IDLE_FLOW - Duration::from_secs(1);
-                return;
-            }
-            let len = data.len() as u64;
-            entry
-                .traffic
-                .up_counter()
-                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-            super::diagnostics::record_up(len);
-        }
-    }
-
-    /// Relays upstream replies back to the client; returns whether anything arrived.
-    fn pump_replies(&mut self) -> bool {
-        let (socket, endpoint) = (&self.socket, self.endpoint);
-        let mut active = false;
-        self.flows.retain_mut(|entry| {
-            if entry.used.elapsed() > IDLE_FLOW {
-                return false;
-            }
-            match entry.flow.recv() {
-                Ok(Some(data)) => {
-                    entry.used = Instant::now();
-                    active = true;
-                    let sent = endpoint.zip(packet(&entry.original, &data).ok()).map(
-                        |(peer, packet)| socket.send_to(&packet, peer).is_ok(),
-                    );
-                    match sent {
-                        Some(true) => {
-                            let len = data.len() as u64;
-                            entry
-                                .traffic
-                                .down_counter()
-                                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                            super::diagnostics::record_down(len);
-                            true
-                        }
-                        Some(false) => {
-                            entry.traffic.mark_error();
-                            false
-                        }
-                        None => false,
-                    }
-                }
-                Ok(None) => true,
-                Err(_) => {
-                    entry.traffic.mark_error();
-                    false
-                }
-            }
-        });
-        active
-    }
-}
-
-fn found(progress: Progress) -> Option<Sniffed> {
-    match progress {
-        Progress::Found(sniffed) => Some(sniffed),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn associate(
-    mut control: TcpStream,
-    requested: Target,
-    source: IngressSource,
-    process: Option<ProcessName>,
-    planner: &impl Planner,
-    stop: &std::sync::atomic::AtomicBool,
-) -> io::Result<()> {
-    let peer = control.peer_addr()?.ip();
-    if !peer.is_loopback()
-        || !matches!(requested.host,Host::Ip(ip) if ip.is_unspecified()||ip==peer)
-    {
-        return Err(invalid());
-    }
-    let socket = UdpSocket::bind(SocketAddr::new(control.local_addr()?.ip(), 0))?;
-    let bound = socket.local_addr()?;
-    let mut reply = packet(
-        &Target {
-            host: Host::Ip(bound.ip()),
-            port: bound.port(),
-        },
-        &[],
-    )?;
-    reply[0] = 5;
-    control.write_all(&reply)?;
-    control.set_nonblocking(true)?;
-    socket.set_read_timeout(Some(Duration::from_millis(10)))?;
-    let mut association = Association {
-        socket,
-        peer,
-        endpoint: None,
-        flows: Vec::new(),
-        pending: Vec::new(),
-        source,
-        process,
-        planner,
-        generation: std::sync::Weak::new(),
-    };
-    let mut last = Instant::now();
-    let mut buffer = vec![0; 65535];
-    while last.elapsed() < Duration::from_secs(300)
-        && !stop.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        let mut byte = [0];
-        match control.read(&mut byte) {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-            Err(e) => return Err(e),
-        };
-        match association.socket.recv_from(&mut buffer) {
-            Ok((n, from)) => {
-                if from.ip() != association.peer
-                    || (requested.port != 0 && requested.port != from.port())
-                    || association.endpoint.is_some_and(|e| e != from)
-                {
-                    continue;
-                }
-                let Ok((dest, data)) = unpack(&buffer[..n]) else {
-                    continue;
-                };
-                association.endpoint = Some(from);
-                last = Instant::now();
-                association.on_datagram(dest, data)?;
-            }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => (),
-            Err(e) => return Err(e),
-        }
-        association.expire_pending(Instant::now());
-        if association.pump_replies() {
-            last = Instant::now();
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,4 +236,367 @@ mod tests {
         assert!(unpack(&fragment).is_err());
         assert!(packet(&target, &vec![0; 65507]).is_err());
     }
+}
+
+const CONTROL: Token = Token(0);
+const INGRESS: Token = Token(1);
+const WAKE: Token = Token(2);
+const MAX_FLOWS: usize = 32;
+const MAX_PENDING: usize = 8;
+const IDLE_FLOW: Duration = Duration::from_secs(60);
+const IDLE_ASSOC: Duration = Duration::from_secs(300);
+const BURST: usize = 32;
+
+pub(super) fn reject(control: &mut TcpStream, code: u8, err: io::Error) -> io::Result<()> {
+    control.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    Err(err)
+}
+
+struct Association {
+    control: mio::net::TcpStream,
+    socket: mio::net::UdpSocket,
+    jobs: Jobs,
+    peer: IpAddr,
+    port: u16,
+    endpoint: Option<SocketAddr>,
+    slots: Vec<Slot>,
+    dns: VecDeque<Datagram>,
+    source: IngressSource,
+    process: Option<ProcessName>,
+    planner: PlannerRef,
+    epoch: Epoch,
+    next: usize,
+    last: Instant,
+    writable: bool,
+    ready: VecDeque<Token>,
+}
+
+pub(super) fn associate(
+    mut control: TcpStream,
+    requested: Target,
+    source: IngressSource,
+    process: Option<ProcessName>,
+    planner: impl Planner + Send + Sync + 'static,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let peer = control.peer_addr()?.ip();
+    if !peer.is_loopback()
+        || !matches!(requested.host,Host::Ip(ip) if ip.is_unspecified()||ip==peer)
+    {
+        return reject(&mut control, 2, invalid());
+    }
+    let prepare = || {
+        let socket = UdpSocket::bind(SocketAddr::new(control.local_addr()?.ip(), 0))?;
+        let bound = socket.local_addr()?;
+        socket.set_nonblocking(true)?;
+        let mut socket = mio::net::UdpSocket::from_std(socket);
+        let poll = mio::Poll::new()?;
+        let jobs = Jobs::new(poll.registry())?;
+        poll.registry()
+            .register(&mut socket, INGRESS, Interest::READABLE)?;
+        let epoch = planner.udp_epoch()?;
+        let mut reply = packet(
+            &Target {
+                host: Host::Ip(bound.ip()),
+                port: bound.port(),
+            },
+            &[],
+        )?;
+        reply[0] = 5;
+        Ok((poll, jobs, socket, epoch, reply))
+    };
+    let (mut poll, jobs, socket, epoch, reply) = match prepare() {
+        Ok(ready) => ready,
+        Err(e) => return reject(&mut control, 1, e),
+    };
+    control.write_all(&reply)?;
+    control.set_nonblocking(true)?;
+    let mut control = mio::net::TcpStream::from_std(control);
+    poll.registry()
+        .register(&mut control, CONTROL, Interest::READABLE)?;
+    let mut session = Association {
+        control,
+        socket,
+        jobs,
+        peer,
+        port: requested.port,
+        endpoint: None,
+        slots: Vec::new(),
+        dns: VecDeque::new(),
+        source,
+        process,
+        planner: Arc::new(planner),
+        epoch,
+        next: 4,
+        last: Instant::now(),
+        writable: false,
+        ready: VecDeque::new(),
+    };
+    session.run(&mut poll, stop)
+}
+
+impl Epoch {
+    fn same_lease(&self, other: &Self) -> bool {
+        match (&self.lease, &other.lease) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.policy, &other.policy) && self.same_lease(other)
+    }
+}
+
+fn found(progress: Progress) -> Option<Sniffed> {
+    match progress {
+        Progress::Found(h) => Some(h),
+        _ => None,
+    }
+}
+
+impl Association {
+    fn ingest(&mut self, from: SocketAddr, b: &[u8]) {
+        if from.ip() != self.peer
+            || (self.port != 0 && from.port() != self.port)
+            || self.endpoint.is_some_and(|e| e != from)
+        {
+            count(Event::UdpInvalid);
+            return;
+        }
+        let Ok((original, data)) = unpack(b) else {
+            count(Event::UdpInvalid);
+            return;
+        };
+        self.endpoint = Some(from);
+        let now = Instant::now();
+        let i = match self.slots.iter().position(|s| s.original == original) {
+            Some(i) => i,
+            None => {
+                if self.slots.len() >= MAX_FLOWS {
+                    count(Event::UdpUpFull);
+                    return;
+                }
+                let sniff = original.port != 53
+                    && self
+                        .slots
+                        .iter()
+                        .filter(|s| matches!(s.stage, Stage::Sniffing { .. }))
+                        .count()
+                        < MAX_PENDING
+                    && self
+                        .planner
+                        .restore(original.clone())
+                        .is_ok_and(|t| flow::sniffable(&t));
+                let stage = if sniff {
+                    Stage::Sniffing {
+                        sniffer: Box::default(),
+                        deadline: now + flow::SNIFF_WAIT,
+                    }
+                } else {
+                    Stage::Ready
+                };
+                self.slots.push(Slot {
+                    original,
+                    hint: None,
+                    stage,
+                    queued: VecDeque::new(),
+                    live: None,
+                });
+                self.slots.len() - 1
+            }
+        };
+        let slot = &mut self.slots[i];
+        if !enqueue(&mut slot.queued, data, data.len(), Event::UdpUpFull) {
+            return;
+        }
+        self.last = now;
+        if let Stage::Sniffing { sniffer, .. } = &mut slot.stage {
+            let progress = sniffer.push(data);
+            if !matches!(progress, Progress::NeedMore) || slot.queued.len() >= 4 {
+                slot.hint = found(progress);
+                slot.stage = Stage::Ready;
+            }
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.planner.udp_epoch().is_ok_and(|p| p.same(&self.epoch))
+    }
+
+    fn maintain(&mut self, registry: &mio::Registry) -> io::Result<Instant> {
+        let now = Instant::now();
+        let mut deadline = self.last + IDLE_ASSOC;
+        let epoch = self.planner.udp_epoch()?;
+        let changed = !self.epoch.same(&epoch);
+        if changed {
+            self.epoch = epoch;
+            self.dns.clear();
+        }
+        for s in &mut self.slots {
+            if changed {
+                s.stage = Stage::Ready;
+                s.queued.clear();
+                if let Some(f) = &mut s.live {
+                    f.up.clear();
+                    f.down.clear();
+                }
+            }
+            match &s.stage {
+                Stage::Sniffing { deadline: at, .. } if *at <= now => s.stage = Stage::Ready,
+                Stage::Planning { deadline: at, .. } if *at <= now => {
+                    count(Event::Plan);
+                    s.stage = Stage::Ready;
+                    s.queued.clear();
+                    s.retire(registry);
+                }
+                _ => (),
+            }
+            if let Some(f) = &s.live {
+                if now >= f.used + IDLE_FLOW
+                    || !f.lease_valid()
+                    || (f.uses_wg() && !f.epoch.same_lease(&self.epoch))
+                {
+                    s.retire(registry);
+                } else {
+                    deadline = deadline.min(f.used + IDLE_FLOW);
+                }
+            }
+            if matches!(s.stage, Stage::Ready)
+                && (!s.queued.is_empty()
+                    || s.live.as_ref().is_some_and(|f| !f.epoch.same(&self.epoch)))
+            {
+                match self
+                    .jobs
+                    .submit(s, &self.epoch, &self.planner, self.process.as_ref())
+                {
+                    Some(stage) => s.stage = stage,
+                    None => {
+                        count(Event::UdpUpFull);
+                        s.queued.clear();
+                        if changed {
+                            s.retire(registry)
+                        }
+                    }
+                }
+            }
+            if let Stage::Sniffing { deadline: at, .. } | Stage::Planning { deadline: at, .. } =
+                s.stage
+            {
+                deadline = deadline.min(at)
+            }
+        }
+        self.slots.retain(|s| {
+            s.live.is_some() || !matches!(s.stage, Stage::Ready) || !s.queued.is_empty()
+        });
+        Ok(deadline)
+    }
+
+    fn complete(&mut self, job: jobs::Completed, reg: &mio::Registry) -> io::Result<()> {
+        let Some(s) = self.slots.iter_mut().find(|s| {
+            matches!(&s.stage, Stage::Planning{ticket, ..} if job.ticket.ptr_eq(&Arc::downgrade(ticket)))
+        }) else {
+            count(Event::UdpStale);
+            return Ok(());
+        };
+        let recheck = matches!(s.stage, Stage::Planning { recheck: true, .. });
+        s.stage = Stage::Ready;
+
+        let data = if recheck { None } else { s.queued.pop_front() };
+        match job.result {
+            Ok(Outcome::Dns(answer)) => {
+                if let Ok(reply) = packet(&s.original, &answer) {
+                    enqueue(&mut self.dns, &reply, answer.len(), Event::UdpDownFull);
+                }
+                return Ok(());
+            }
+            Ok(Outcome::Reuse(token)) => {
+                let Some(f) = s.live.as_mut().filter(|f| f.token == token) else {
+                    count(Event::UdpStale);
+                    return Ok(());
+                };
+                f.epoch = self.epoch.clone();
+                if recheck {
+                    self.ready.push_back(token);
+                }
+            }
+            Ok(Outcome::Opened(plan, dial, mut flow)) => {
+                s.retire(reg);
+                let token = Token(self.next);
+                self.next = self.next.checked_add(2).ok_or_else(invalid)?;
+                if flow.register(reg, token).is_err() {
+                    count(Event::Connect);
+                    return Ok(());
+                }
+                let traffic = TrafficConn::start(
+                    plan.label(),
+                    format_route(&plan.route),
+                    self.source.socks5_udp_label(),
+                    self.process.as_ref(),
+                );
+                s.live = Some(Entry {
+                    token,
+                    writable: false,
+                    flow,
+                    route: Arc::new(plan.route),
+                    dial,
+                    traffic,
+                    used: Instant::now(),
+                    epoch: self.epoch.clone(),
+                    up: VecDeque::new(),
+                    down: VecDeque::new(),
+                });
+            }
+            Err(_) => {
+                count(Event::Plan);
+                if s.live.as_ref().is_some_and(|f| !self.epoch.same(&f.epoch)) {
+                    s.retire(reg)
+                }
+                return Ok(());
+            }
+        }
+        if let (Some(f), Some(data)) = (&mut s.live, data) {
+            if !f.lease_valid() {
+                s.retire(reg);
+                return Ok(());
+            }
+            if let Ok(frame) = f.flow.wire(&data.bytes) {
+                if enqueue(&mut f.up, &frame, data.payload, Event::UdpUpFull)
+                    && f.flush_up(reg).is_err()
+                {
+                    f.traffic.mark_error();
+                    s.retire(reg);
+                }
+            } else {
+                count(Event::UdpInvalid)
+            }
+        }
+        Ok(())
+    }
+}
+
+// Bound both data directions locally and globally. Accounting follows
+// ownership even when a queue is dropped during a generation change.
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        contract::QUEUED.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
+fn enqueue(q: &mut VecDeque<Datagram>, bytes: &[u8], payload: usize, event: Event) -> bool {
+    if q.len() >= 64
+        || q.iter().map(|d| d.bytes.len()).sum::<usize>() + bytes.len() > 256 * 1024
+        || contract::QUEUED
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n + bytes.len() <= 64 * 1024 * 1024).then_some(n + bytes.len())
+            })
+            .is_err()
+    {
+        count(event);
+        return false;
+    }
+    q.push_back(Datagram {
+        bytes: bytes.to_vec(),
+        payload,
+    });
+    true
 }

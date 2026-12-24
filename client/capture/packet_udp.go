@@ -86,52 +86,13 @@ func installUDP(ctx context.Context, st *stack.Stack, ingress netip.AddrPort, au
 			if err != nil {
 				return
 			}
-			defer uplink.Close()
-			stop := context.AfterFunc(ctx, func() { client.Close(); uplink.Close() })
-			defer stop()
-			done := make(chan struct{})
-			target := M.SocksaddrFromNetIP(netip.AddrPortFrom(dest, id.LocalPort))
-			go func() {
-				defer close(done)
-				defer client.Close()
-				defer uplink.Close()
-				b := make([]byte, 65535)
-				for {
-					client.SetReadDeadline(time.Now().Add(60 * time.Second))
-					n, e := client.Read(b)
-					if e != nil {
-						return
-					}
-					uplink.SetWriteDeadline(time.Now().Add(3 * time.Second))
-					if _, e = uplink.WriteTo(b[:n], target.UDPAddr()); e != nil {
-						return
-					}
-				}
-			}()
-			b := make([]byte, 65535)
-			for {
-				uplink.SetReadDeadline(time.Now().Add(60 * time.Second))
-				n, from, e := uplink.ReadFrom(b)
-				if e != nil {
-					break
-				}
-				if M.SocksaddrFromNet(from) != target {
-					break
-				}
-				client.SetWriteDeadline(time.Now().Add(3 * time.Second))
-				if _, e = client.Write(b[:n]); e != nil {
-					break
-				}
-			}
-			client.Close()
-			uplink.Close()
-			<-done
+			uplink.run(ctx, client, 60*time.Second)
 		}()
 		return true
 	})
 }
 
-func udpAssociation(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth, target netip.AddrPort) (*socks.AssociatePacketConn, error) {
+func udpAssociation(ctx context.Context, ingress netip.AddrPort, auth *proxy.Auth, target netip.AddrPort) (*udpBridge, error) {
 	tcp, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", ingress.String())
 	if err != nil {
 		return nil, err
@@ -162,7 +123,7 @@ func udpAssociation(ctx context.Context, ingress netip.AddrPort, auth *proxy.Aut
 	}
 	tcp.SetDeadline(time.Time{})
 	success = true
-	return socks.NewAssociatePacketConn(socket, M.SocksaddrFromNetIP(target), tcp), nil
+	return &udpBridge{control: tcp, relay: socket, target: target}, nil
 }
 
 // This DNS address belongs only to the newly created capture interface.

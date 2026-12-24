@@ -402,7 +402,7 @@ fn handle(
     stream: TcpStream,
     dial: Arc<Dial>,
     auth: Option<&IngressAuth>,
-    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
+    choose: impl Fn(Target) -> io::Result<(Route, Target)> + Send + Sync + 'static,
 ) -> io::Result<()> {
     handle_with_dns(stream, dial, auth, choose, |_| {
         Err(io::ErrorKind::PermissionDenied.into())
@@ -434,12 +434,12 @@ pub(super) fn handle_with_dns(
     stream: TcpStream,
     dial: Arc<Dial>,
     auth: Option<&IngressAuth>,
-    choose: impl Fn(Target) -> io::Result<(Route, Target)>,
-    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    choose: impl Fn(Target) -> io::Result<(Route, Target)> + Send + Sync + 'static,
+    answer: impl Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync + 'static,
 ) -> io::Result<()> {
     let planner = super::flow::FnPlanner::new(
         dial,
-        |dest, _| {
+        move |dest, _| {
             let (route, target) = choose(dest)?;
             Ok(PlannedRoute::same(route, target))
         },
@@ -459,7 +459,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     mut stream: TcpStream,
     source: IngressSource,
     auth: Option<&IngressAuth>,
-    planner: &impl Planner,
+    planner: &(impl Planner + Clone + Send + Sync + 'static),
     promote: impl FnOnce() -> io::Result<G>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
@@ -512,14 +512,25 @@ pub(super) fn handle_with_dns_cancel<G>(
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    let [5, command @ (1 | 3), 0, kind] = read_n(&mut stream)? else {
-        stream.write_all(&FAILURE)?;
-        return Err(invalid());
+    let [5, command, 0, kind] = read_n(&mut stream)? else {
+        return super::udp::reject(&mut stream, 1, invalid());
     };
-    let dest = target(&mut stream, kind)?;
+    if !matches!(command, 1 | 3) {
+        return super::udp::reject(&mut stream, 7, invalid());
+    }
+    if !matches!(kind, 1 | 3 | 4) {
+        return super::udp::reject(&mut stream, 8, invalid());
+    }
+    let dest = match target(&mut stream, kind) {
+        Ok(dest) => dest,
+        Err(e) => return super::udp::reject(&mut stream, 1, e),
+    };
     if command == 3 {
-        let _session = promote()?;
-        return super::udp::associate(stream, dest, source, tun_process, planner, stop);
+        let _session = match promote() {
+            Ok(permit) => permit,
+            Err(e) => return super::udp::reject(&mut stream, 1, e),
+        };
+        return super::udp::associate(stream, dest, source, tun_process, planner.clone(), stop);
     }
     if dest.port == 0 {
         return Err(invalid());
@@ -865,7 +876,8 @@ pub(super) fn supervise_bound_with_options(
     struct StopOnExit(Arc<AtomicBool>);
     impl Drop for StopOnExit {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store(true, Ordering::Release);
+            super::udp::wake_all();
         }
     }
     let _shutdown = StopOnExit(Arc::clone(&stop));
@@ -1136,7 +1148,7 @@ pub(super) fn supervise_bound_with_options(
                 dns_count.fetch_add(1, Ordering::Relaxed);
                 if std::thread::Builder::new()
                     .spawn(move || {
-                        let router = super::flow::Router { selection: &state, dns: &dns };
+                        let router = super::flow::Router { selection: state, dns };
                         let response = router.answer(&query[..n]).or_else(|_| {
                             super::dns_wire::Question::request(&query[..n])
                                 .map(|q| q.response(&query[..n], &[], 2))
@@ -1178,8 +1190,8 @@ pub(super) fn supervise_bound_with_options(
                                 IngressSource::Tun => tun_auth.as_deref(),
                             };
                             let router = super::flow::Router {
-                                selection: &state,
-                                dns: &dns,
+                                selection: state,
+                                dns,
                             };
                             let result = handle_with_dns_cancel(
                                 stream,
@@ -1457,10 +1469,10 @@ mod tests {
         });
     }
     fn http_connect(
-        stream: TcpStream, auth: Option<&IngressAuth>, check: impl Fn(Target),
+        stream: TcpStream, auth: Option<&IngressAuth>, check: impl Fn(Target) + Send + Sync + 'static,
     ) -> io::Result<()> {
         let dial = fixture(None).0.prepare_dial(12345.try_into().unwrap()).unwrap();
-        handle(stream, Arc::new(dial), auth, |dest| {
+        handle(stream, Arc::new(dial), auth, move |dest| {
             check(dest.clone());
             Ok((Route::Direct, dest))
         })
@@ -1568,7 +1580,7 @@ mod tests {
                 http_connect(stream, Some(&auth), |_| panic!("unauthenticated dial")).unwrap();
                 let (stream, _) = ingress.accept().unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
-                http_connect(stream, Some(&auth), |target| {
+                http_connect(stream, Some(&auth), move |target| {
                     assert!(matches!(target.host, Host::Ip(a) if a == destination.ip()));
                     assert_eq!(target.port, destination.port());
                 })
@@ -1830,7 +1842,8 @@ mod tests {
             scope.spawn(|| {
                 let (stream, _) = client_side.accept().unwrap();
                 stream.set_nonblocking(true).unwrap();
-                handle(stream, dial.clone(), None, |dest| {
+                let pair = pair.clone();
+                handle(stream, dial.clone(), None, move |dest| {
                     plan(pair.policy(), dest)
                 })
                 .unwrap();
@@ -2164,8 +2177,8 @@ mod tests {
     /// Planner that records the sniffed name and routes everything direct.
     fn recording_planner(
         dial: Dial,
-        seen: &std::sync::Mutex<Vec<Option<String>>>,
-    ) -> impl Planner + '_ {
+        seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) -> impl Planner + Clone + Send + Sync + 'static {
         super::super::flow::FnPlanner::new(
             Arc::new(dial),
             move |dest, hints: FlowHints<'_>| {
@@ -2194,10 +2207,10 @@ mod tests {
 
     #[test]
     fn tcp_ip_flow_is_sniffed_and_prelude_replayed_unchanged() {
-        let seen = std::sync::Mutex::new(Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
-        let planner = recording_planner(dial, &seen);
+        let planner = recording_planner(dial, seen.clone());
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let destination = upstream.local_addr().unwrap();
         let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2236,10 +2249,10 @@ mod tests {
 
     #[test]
     fn silent_client_falls_back_to_ip_routing_after_the_sniff_wait() {
-        let seen = std::sync::Mutex::new(Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
-        let planner = recording_planner(dial, &seen);
+        let planner = recording_planner(dial, seen.clone());
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let destination = upstream.local_addr().unwrap();
         let ingress = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2272,10 +2285,10 @@ mod tests {
     #[test]
     fn quic_hello_split_across_datagrams_is_held_then_delivered_in_order() {
         use super::super::sniff::quic_tests::{crypto, protect_v1};
-        let seen = std::sync::Mutex::new(Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (pair, _) = fixture(None);
         let dial = pair.prepare_dial(NonZeroU16::new(1).unwrap()).unwrap();
-        let planner = recording_planner(dial, &seen);
+        let planner = recording_planner(dial, seen.clone());
         let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         echo.set_read_timeout(Some(WAIT)).unwrap();
         let echo_addr = echo.local_addr().unwrap();
@@ -2540,3 +2553,6 @@ mod tests {
         assert!(detail.contains("uplink-bound refresh unavailable"), "{detail}");
     }
 }
+
+#[cfg(test)]
+mod udp_tests;

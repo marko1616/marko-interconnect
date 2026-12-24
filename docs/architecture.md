@@ -73,7 +73,20 @@ tests/formal/                Python inputs, Rust observations and Lean contract 
 - TLS ClientHellos carrying Encrypted Client Hello (`0xfe0d`) yield no sniffed name: the visible SNI is a public front, not the target.
 - DoH replies are cached per (endpoint, exit, name, type) for their TTL (positive answers capped at 1 h, negative answers at 5 min); served copies get the new transaction ID and aged TTLs. Uplink path probes stay uncached.
 
-### 4. Python Server (`server/`)
+### 4. UDP ownership (Windows portable)
+
+[Mixed and TUN](../client/src/v1/forward.rs) use the same [association](../client/src/v1/udp.rs). A successful loopback-only SOCKS5 request owns a TCP lifetime and a relay port, not a destination. Bind the first valid datagram to the expected source IP and optional port. Bad frames (including nonzero FRAG), mismatched sources or individual rejects are not control failures. A port is not a credential: a request with port zero still trusts local first use. No LAN UDP, relaxed remote endpoint matching, or cross-process isolation is implied.
+
+| Owner and input | Transition and release |
+| --- | --- |
+| Go [bridge](../client/capture/udp_bridge.go) | gVisor endpoint → dedicated SOCKS association. The two pumps refresh one monotonic idle deadline (60 s). A separate control reader, cancellation, terminal failure or shared idle closes both and joins the pumps. The adapter DNS relay and WG packet path are separate. |
+| Rust [event loop](../client/src/v1/udp/relay.rs) | Wait for any ready source or the nearest deadline. Check cancellation and TCP first; ingress EOF ends all destinations, core EOF retires just its transport. Process up to 32 packets per ready source, keeping undrained sources runnable. Flow idle is 60 s; association idle is 300 s. |
+| [Target slot](../client/src/v1/udp/contract.rs) | Optional bounded sniff → ready → one outstanding plan → ready. Live replies are independent of additional planning. Each registration has a non-recycled token pair. Each queued direction is bounded by 64 packets and 256 KiB; queued bytes also have a process limit. Overload drops whole datagrams. |
+| [Blocking executor](../client/src/v1/udp/jobs.rs) | Plan against the live selection, resolve or answer DNS, open a transport if needed. Never send queued application data in a worker. Only the original live ticket and policy epoch can accept completion. A stale job may finish synchronous I/O; its result cannot reopen a retired association. Publication rechecks even receive-only flows. |
+
+The [Mixed tests](../client/src/v1/forward/udp_tests.rs) exercise one-way bursts while DNS stalls, invalid frames, control EOF and Stop. For a real-time bridge idle test, run `INTERCONN_UDP_SOAK=1 go test -race -count=1 -tags with_gvisor ./...` from `client/capture` on a Go race-supported host. These tests do not reproduce Windows driver failures.
+
+### 5. Python Server (`server/`)
 - Uses explicit module imports with an acyclic dependency graph.
 - Immutable published artifacts hold JSON bytes; every candidate batch is checked against the real pinned `sing-box 1.14.2` binary before replacing the active generation.
 

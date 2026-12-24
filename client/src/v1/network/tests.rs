@@ -54,7 +54,9 @@ fn either_role_can_come_first_or_leave_first_on_one_process() {
         assert_eq!(w.name(), c.name());
         assert!(n.capture(&exe, json!({})).is_err());
         assert!(n.wireguard(&exe, &json!({}), UP, vec![]).is_err());
+        let epoch = n.wg_epoch();
         w.reconfigure(&json!({}), UP).unwrap();
+        assert!(Arc::ptr_eq(&epoch, &n.wg_epoch()));
         let expected = if wg_first {
             drop(c);
             assert!(!w.exited() && n.wireguard_ready());
@@ -67,6 +69,7 @@ fn either_role_can_come_first_or_leave_first_on_one_process() {
             drop(w);
             assert!(!c.exited() && !n.wireguard_ready());
             let second = wg();
+            assert!(!Arc::ptr_eq(&epoch, &n.wg_epoch()));
             assert_eq!(second.pid(), c.pid());
             drop(second);
             drop(c);

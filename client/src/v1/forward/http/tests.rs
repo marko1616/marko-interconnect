@@ -60,7 +60,7 @@ fn connect_through_proxy(dest: SocketAddr) -> (TcpStream, thread::JoinHandle<()>
             .0
             .prepare_dial(12345.try_into().unwrap())
             .unwrap();
-        handle(s, Arc::new(dial), None, |t| {
+        handle(s, Arc::new(dial), None, move |t| {
             assert_eq!(t.port, dest.port());
             assert_eq!(t.host, Host::Ip(dest.ip()));
             Ok((Route::Direct, t))
@@ -90,8 +90,8 @@ fn absolute_get_uses_owned_wg_then_live_receipt_is_revoked_on_same_socket() {
     let (mut c, s) = pair();
     let worker = thread::spawn(move || {
         let router = Router {
-            selection: &state,
-            dns: &DnsRuntime::new(),
+            selection: Arc::new(state),
+            dns: Arc::new(DnsRuntime::new()),
         };
         handle_with_dns_cancel(
             s,
@@ -252,7 +252,7 @@ fn invalid_messages_do_not_reach_planner() {
             .0
             .prepare_dial(1.try_into().unwrap())
             .unwrap();
-        let _ = handle(s, Arc::new(dial), None, |_| {
+        let _ = handle(s, Arc::new(dial), None, move |_| {
             panic!("invalid request planned: {request}")
         });
         assert!(header(&mut c).starts_with("http/1.1 400"), "{request}");

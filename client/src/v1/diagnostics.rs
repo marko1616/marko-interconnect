@@ -306,14 +306,14 @@ pub(super) fn path_snapshot() -> String {
 
 // Fixed counters only: no destination, payload, credentials or unbounded event queue.
 #[derive(Clone, Copy)]
-pub(super) enum ForwardEvent { Capacity, MissingFakeIp, Plan, Rejected, Connect, Handshake, Spawn }
-static EVENTS: [std::sync::atomic::AtomicU64; 7] = [const {std::sync::atomic::AtomicU64::new(0)}; 7];
+pub(super) enum ForwardEvent { Capacity, MissingFakeIp, Plan, Rejected, Connect, Handshake, Spawn, UdpUpFull, UdpDownFull, UdpInvalid, UdpStale, UdpControl }
+static EVENTS: [std::sync::atomic::AtomicU64; 12] = [const {std::sync::atomic::AtomicU64::new(0)}; 12];
 pub(super) fn forward_event(event: ForwardEvent) {
     if matches!(event,ForwardEvent::Capacity){self::event("WARN","forward","tcp.capacity","Connection limit reached; new connections remain queued".into());}
     EVENTS[event as usize].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
 }
 pub(super) fn forward_summary() -> String {
-    let names = ["tcp_capacity_episodes","fakeip_lookup_miss","route_plan_errors","policy_rejections","outbound_connect_errors","handler_errors_total","worker_spawn_errors"];
+    let names = ["tcp_capacity_episodes","fakeip_lookup_miss","route_plan_errors","policy_rejections","outbound_connect_errors","handler_errors_total","worker_spawn_errors","udp_up_full","udp_down_full","udp_invalid","udp_stale","udp_control_closed"];
     names.iter().zip(EVENTS.iter()).map(|(k,n)|format!("{k}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
 }
 

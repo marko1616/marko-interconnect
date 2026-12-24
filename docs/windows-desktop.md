@@ -35,11 +35,13 @@ The local proxy, system capture and WireGuard have separate controls. The last t
   - HTTP/1.0 and 1.1: plain HTTP uses an absolute URL, HTTPS uses CONNECT. Each new request on a reused HTTP connection is authenticated and routed separately. WebSocket upgrades, streamed bodies and chunked uploads are supported. Do not send proxy credentials as origin credentials.
   - Default listen address: `127.0.0.1:10808` with no authentication on loopback.
   - Configurable Listen IP, Port (`0` = auto), Username (`interconn`), and Password in **Settings**.
-  - **Allow LAN sharing (non-loopback)** is off by default and requires proxy authentication.
+  - **Allow LAN sharing (non-loopback)** is off by default and requires proxy authentication. LAN sharing does not enable UDP ASSOCIATE for remote clients (reply 0x02).
+  - **SOCKS5 UDP**: keep the TCP control connection open and use the returned relay address, not the proxy port. Send unfragmented datagrams from one local endpoint. Multiple targets can share the association. Only matching replies are delivered.
   - Use **Copy Proxy URL** to copy active `http://` and `socks5://` endpoints.
 - **TUN System Capture (optional, requires UAC)**
   - When **OFF**: use the local HTTP/SOCKS5 listener for Forward. WireGuard still routes configured intranet addresses when running.
   - When **ON**: system traffic is captured through an instance-owned Wintun adapter (`Interconn-<nonce>`) while the local HTTP/SOCKS5 proxy stays active at the same time.
+  - Voice and streaming: ordinary TUN UDP stays active with traffic in either direction. For a smoke check, listen without transmitting for over a minute and then speak again. Compare with local SOCKS5 UDP with capture off if your app supports it.
   - Stopping capture removes its general routes and DNS. This is not a system-wide kill switch.
 - **WireGuard Intranet (independent, requires UAC)**
   - The first of WireGuard or capture creates a single `Interconn-<nonce>` Wintun adapter. Starting the other reuses it. WireGuard alone still needs this adapter for the Windows intranet address and inbound traffic. Neither running means no adapter is required. `wg0` remains a profile name; portable mode no longer creates a second adapter under that name.

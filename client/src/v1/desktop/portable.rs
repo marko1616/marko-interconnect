@@ -1084,7 +1084,8 @@ impl Owned {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
     fn stop(&mut self) -> Result<(), String> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        crate::v1::udp::wake_all();
         if let Some(t) = self.thread.take() {
             t.join().map_err(|_| "owned runtime panic".to_string())??;
         }

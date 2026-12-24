@@ -4,6 +4,7 @@ use super::{Arc, Mutex, Transport};
 pub(in crate::v1) struct Network {
     pub(super) name: String,
     pub(super) process: Mutex<Option<Process>>,
+    pub(super) wg_epoch: Mutex<Arc<()>>,
     pub(super) ready: std::sync::atomic::AtomicBool,
 }
 pub(super) struct Process {

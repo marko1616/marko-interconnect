@@ -88,6 +88,7 @@ impl BoundPlan {
 
 /// What the ingress handlers need from the routing layer.
 pub(super) trait Planner {
+    fn udp_epoch(&self) -> io::Result<super::udp::Epoch>;
     /// FakeIP -> domain; refuses stale FakeIPs; real addresses pass through.
     fn restore(&self, dest: Target) -> io::Result<Target>;
     fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<BoundPlan>;
@@ -96,19 +97,23 @@ pub(super) trait Planner {
 }
 
 /// The live planner: current selector state, dial credentials and the DNS runtime.
-pub(super) struct Router<'a> {
-    pub selection: &'a Selection,
-    pub dns: &'a DnsRuntime,
+#[derive(Clone)]
+pub(super) struct Router {
+    pub selection: Arc<Selection>,
+    pub dns: Arc<DnsRuntime>,
 }
 
-impl Planner for Router<'_> {
+impl Planner for Router {
+    fn udp_epoch(&self) -> io::Result<super::udp::Epoch> {
+        self.selection.udp_epoch()
+    }
     fn restore(&self, dest: Target) -> io::Result<Target> {
         self.selection
             .inspect(|policy| self.dns.restore(policy, dest))?
     }
     fn plan(&self, dest: Target, hints: FlowHints<'_>) -> io::Result<BoundPlan> {
         let (policy, dial) = self.selection.acquire()?;
-        let route = plan_resolved(&policy, &dial, dial.endpoint(), self.dns, dest, hints)?;
+        let route = plan_resolved(&policy, &dial, dial.endpoint(), &self.dns, dest, hints)?;
         Ok(BoundPlan { route, dial })
     }
     fn answer(&self, query: &[u8]) -> io::Result<Vec<u8>> {
@@ -203,7 +208,11 @@ pub(super) fn plan_resolved(
             policy.hosts(d).and_then(|v| v.first()).copied(),
         ),
     };
-    let owned = || dial.wg_check.as_ref().is_some_and(|check| (check.owns)(policy));
+    let owned = || {
+        dial.wg_check
+            .as_ref()
+            .is_some_and(|check| (check.owns)(policy))
+    };
     let decision = policy.decide(
         Context {
             domain,
@@ -294,8 +303,9 @@ pub(super) fn plan_resolved(
 #[cfg(test)]
 pub(super) struct FnPlanner<P, A> {
     dial: Arc<Dial>,
-    plan: P,
-    answer: A,
+    epoch: Arc<()>,
+    plan: Arc<P>,
+    answer: Arc<A>,
 }
 
 #[cfg(test)]
@@ -305,7 +315,24 @@ where
     A: Fn(&[u8]) -> io::Result<Vec<u8>>,
 {
     pub(super) fn new(dial: Arc<Dial>, plan: P, answer: A) -> Self {
-        Self { dial, plan, answer }
+        Self {
+            dial,
+            epoch: Arc::new(()),
+            plan: Arc::new(plan),
+            answer: Arc::new(answer),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<P, A> Clone for FnPlanner<P, A> {
+    fn clone(&self) -> Self {
+        Self {
+            dial: self.dial.clone(),
+            epoch: self.epoch.clone(),
+            plan: self.plan.clone(),
+            answer: self.answer.clone(),
+        }
     }
 }
 
@@ -315,6 +342,12 @@ where
     P: Fn(Target, FlowHints<'_>) -> io::Result<PlannedRoute>,
     A: Fn(&[u8]) -> io::Result<Vec<u8>>,
 {
+    fn udp_epoch(&self) -> io::Result<super::udp::Epoch> {
+        Ok(super::udp::Epoch {
+            policy: self.epoch.clone(),
+            lease: None,
+        })
+    }
     fn restore(&self, dest: Target) -> io::Result<Target> {
         Ok(dest)
     }

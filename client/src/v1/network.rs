@@ -31,9 +31,22 @@ impl Network {
         Ok(Arc::new(Self {
             name: format!("Interconn-{:032x}", u128::from_be_bytes(nonce)),
             process: Mutex::new(None),
+            wg_epoch: Mutex::new(Arc::new(())),
             ready: AtomicBool::new(false),
         }))
     }
+    // A fresh role on the same helper PID must not revive UDP authority.
+    pub(super) fn wg_epoch(&self) -> Arc<()> {
+        self.wg_epoch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn revoke_wg(&self) {
+        if self.ready.swap(false, Ordering::AcqRel) {
+            *self.wg_epoch.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(());
+            super::udp::wake_all();
+        }
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }
@@ -50,7 +63,7 @@ impl Network {
                         && !p.io.exited()
                 });
                 if !live {
-                    self.ready.store(false, Ordering::Release);
+                    self.revoke_wg();
                 }
                 live
             }
@@ -69,7 +82,7 @@ impl Network {
             .lock()
             .map_err(|_| "network owner unavailable")?;
         if slot.as_mut().is_some_and(|p| p.io.exited()) {
-            self.ready.store(false, Ordering::Release);
+            self.revoke_wg();
             slot.take();
         }
         let result = if let Some(p) = slot.as_mut() {
@@ -173,7 +186,7 @@ impl Lease<Capture> {
             if !self.matches(p) || !p.io.exited() {
                 return Err("adapter has another live owner; skipped cleanup".into());
             }
-            self.network.ready.store(false, Ordering::Release);
+            self.network.revoke_wg();
             slot.take();
         }
         super::capture::Capture::remove_adapter(helper, self.name())
@@ -197,7 +210,12 @@ impl Lease<WireGuard> {
         self.network.ready.store(false, Ordering::Release);
         let result =
             p.io.call(&json!({"op":"reconfigure","spec":spec,"uplink":up}), CALL);
-        self.network.ready.store(!p.io.exited(), Ordering::Release);
+        if p.io.exited() {
+            *self.network.wg_epoch.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(());
+            super::udp::wake_all();
+        } else {
+            self.network.ready.store(true, Ordering::Release);
+        }
         result
     }
 }
@@ -210,7 +228,7 @@ impl<R: Kind> Drop for Lease<R> {
             return;
         };
         if R::ROLE == Role::WireGuard {
-            self.network.ready.store(false, Ordering::Release);
+            self.network.revoke_wg();
         }
         if matches!(p.owners, Owners::Both) && !p.io.exited() {
             let (op, remaining) = match R::ROLE {
@@ -231,7 +249,7 @@ impl<R: Kind> Drop for Lease<R> {
             }
         }
         // Final detach or uncertainty about detach: close before a new attach.
-        self.network.ready.store(false, Ordering::Release);
+        self.network.revoke_wg();
         slot.take();
     }
 }

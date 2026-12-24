@@ -95,7 +95,7 @@ $$
 
 **定理 A3。** 在有解析資格、Hosts 落空的前提下，地址存在當且僅當是再判且回覆同流、已可用、值相符。由地址的三種構造逐項排除即可。換成真 IP，只有原地址構造可用。因此只改提示，兩次若都有業務計畫地址，它們必相同；出口仍可能不同。
 
-> 對照：`Origin.Grant`、`Exact`、`Valid`、`reflectCheck`、`absent`、`pinned`、`answer_source`、`app_pair`、`obs_unique`、`hint_isolation`。相同輸出、不同資格的反例是 `Joint.differentUses` 和 `noPermissionDecoder`。Rust 邊界：[還原](../../client/src/v1/dns.rs#L80)、[規劃](../../client/src/v1/flow.rs#L181)、[進程](../../client/src/v1/diagnostics.rs#L370)。
+> 對照：`Origin.Grant`、`Exact`、`Valid`、`reflectCheck`、`absent`、`pinned`、`answer_source`、`app_pair`、`obs_unique`、`hint_isolation`。相同輸出、不同資格的反例是 `Joint.differentUses` 和 `noPermissionDecoder`。Rust 邊界：[還原](../../client/src/v1/dns.rs#L80)、[規劃](../../client/src/v1/flow.rs#L186)、[進程](../../client/src/v1/diagnostics.rs#L370)。
 
 ## C　先寫進日誌，就是先收到嗎？
 

@@ -92,6 +92,8 @@ func TestPacketUDPAssociationRoundTrips(t *testing.T) {
 	}
 	defer relay.Close()
 	done := make(chan error, 1)
+	received := make(chan struct{})
+	defer close(received)
 	go func() {
 		c, e := l.Accept()
 		if e != nil {
@@ -106,12 +108,25 @@ func TestPacketUDPAssociationRoundTrips(t *testing.T) {
 			return
 		}
 		c.Write([]byte{5, 0})
-		b = make([]byte, 10)
+		b = make([]byte, 4)
 		if _, e = io.ReadFull(c, b); e != nil {
 			done <- e
 			return
 		}
-		if b[1] != 3 {
+		if b[0] != 5 || b[1] != 3 || b[2] != 0 || (b[3] != 1 && b[3] != 4) {
+			done <- io.ErrUnexpectedEOF
+			return
+		}
+		size := 6
+		if b[3] == 4 {
+			size = 18
+		}
+		b = make([]byte, size)
+		if _, e = io.ReadFull(c, b); e != nil {
+			done <- e
+			return
+		}
+		if string(b) != string(make([]byte, size)) {
 			done <- io.ErrUnexpectedEOF
 			return
 		}
@@ -143,6 +158,8 @@ func TestPacketUDPAssociationRoundTrips(t *testing.T) {
 			}
 		}
 		done <- nil
+		// EOF now revokes the relay, including a response still in flight.
+		<-received
 	}()
 	c, err := udpSession(t, l.Addr().(*net.TCPAddr).AddrPort(), netip.MustParseAddrPort("192.0.2.10:443"))
 	if err != nil {

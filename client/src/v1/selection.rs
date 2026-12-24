@@ -8,6 +8,7 @@ use std::{
 };
 
 struct Active {
+    udp_epoch: Arc<()>,
     policy: Policy,
     dial: Arc<Dial>,
 }
@@ -27,6 +28,7 @@ impl Active {
             return Err("dial changed; restart required");
         }
         Ok(Self {
+            udp_epoch: Arc::new(()),
             policy: pair.into_policy(),
             dial,
         })
@@ -36,6 +38,18 @@ impl Active {
 impl Selection {
     pub(super) fn new(pair: Pair, dial: Arc<Dial>) -> Result<Self, &'static str> {
         Ok(Self(RwLock::new(Active::checked(pair, dial)?)))
+    }
+
+    pub(super) fn udp_epoch(&self) -> io::Result<super::udp::Epoch> {
+        let active = self.0.read().map_err(|_| io::ErrorKind::Other)?;
+        Ok(super::udp::Epoch {
+            policy: active.udp_epoch.clone(),
+            lease: active
+                .dial
+                .wg_check
+                .as_ref()
+                .map(|wg| wg.network.wg_epoch()),
+        })
     }
 
     pub(super) fn inspect<T>(&self, decide: impl FnOnce(&Policy) -> T) -> io::Result<T> {
@@ -60,6 +74,8 @@ impl Selection {
         let mut active = self.0.write().map_err(|_| "selector unavailable")?;
         next.policy.retain_selection(&active.policy);
         *active = next;
+        drop(active);
+        super::udp::wake_all();
         Ok(())
     }
 
@@ -68,6 +84,8 @@ impl Selection {
         let mut next = Active::checked(pair, Arc::clone(&active.dial))?;
         next.policy.retain_selection(&active.policy);
         *active = next;
+        drop(active);
+        super::udp::wake_all();
         Ok(())
     }
 
@@ -88,13 +106,14 @@ impl Selection {
                 }
                 Ok(bytes)
             }
-            Request::Select { group, member } => self
-                .0
-                .write()
-                .map_err(|_| "selector unavailable")?
-                .policy
-                .select(&group, member)
-                .map(|_| b"ok".to_vec()),
+            Request::Select { group, member } => {
+                let mut active = self.0.write().map_err(|_| "selector unavailable")?;
+                active.policy.select(&group, member)?;
+                active.udp_epoch = Arc::new(());
+                drop(active);
+                super::udp::wake_all();
+                Ok(b"ok".to_vec())
+            }
         }
     }
 }
