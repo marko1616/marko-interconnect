@@ -1166,7 +1166,9 @@ impl InterconnApp {
                 self.pending_confirm = Some((
                     ConfirmAction::Recover,
                     "Run Folder Recovery?".into(),
-                    summary.to_owned(),
+                    if self.service_mode { summary.to_owned() } else {
+                        format!("Windows may ask for administrator approval to recheck a leftover adapter. Only verified devices can be removed.\n{summary}")
+                    },
                 ));
                 Task::none()
             }
@@ -1719,6 +1721,7 @@ impl InterconnApp {
             "recover" => {
                 let ready = v["ready_to_start"].as_bool().unwrap_or(false);
                 self.recovery_needed = !ready;
+                if !ready { self.forward_state = ForwardState::Unknown; }
                 self.push_local_log(if ready {LogLevel::Info}else{LogLevel::Warn},
                     "gui","recover.result",format!("ready={ready} cleaned={} remaining={} reboot={}",
                         v["cleaned"],v["remaining"],v["need_reboot"]));

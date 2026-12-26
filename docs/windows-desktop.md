@@ -98,6 +98,7 @@ The broker records owned PIDs, creation times, executable paths, and the owned W
 - If a running Broker exits unexpectedly, the session Guardian reaps its Job, checks the adapter and attempts one online rebuild of the confirmed roles and manual selections. If verification or startup fails, inspect the log and use **Recover**. No timed retries are scheduled.
 - On a new GUI launch, a matching abandoned receipt triggers cleanup; a still-live owner, identity conflict or missing permission requires attention. A rescan never initiates cleanup. New receipts bind the random name to the requested Wintun device GUID. Old installations use the existing product and device checks.
 - **Recover** cleans only processes and adapters verified to belong to this folder and preserves `data/preferences.json`, `data/draft.json`, and `data/session.json`.
+- If a leftover is visible but device inspection fails, use **Settings → Recover**. Windows may request administrator approval for a second inspection. A missing ordinary-user match alone does not authorize removal. Without a previously pinned ID this retry is diagnostic only. A still-unverified adapter stays blocked; see Details and the **recover.pre_uac** and **recover.post_uac** events in `data/logs/guardian.jsonl`. If necessary exit and restart Windows; do not delete a device by name.
 - If another window or broker is actively using the same folder, close that running session instead of deleting `data/runtime.lock`.
 
 ### Portable supervision and recovery contract

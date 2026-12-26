@@ -11,6 +11,7 @@ pub(super) use guardian::guardian;
 #[path = "portable_files.rs"]
 mod files;
 use files::RuntimeFiles;
+use super::super::recovery::Inspection;
 use marko_windows_selector_pipe::UserFiles;
 use std::sync::{mpsc, Mutex};
 use crate::v1::diagnostics;
@@ -221,11 +222,14 @@ fn remove_wintun_adapter(name: &str) -> Result<(), String> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ElevatedRecoverRequest {
+    inspect_only: Vec<String>,
+    binding: Option<(u32, String)>,
     targets: Vec<super::super::OrphanTarget>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ElevatedRecoverResponse {
+    inspections: Vec<Inspection>,
     ok: bool,
     stage: String,
     error: String,
@@ -244,35 +248,25 @@ fn recover_ipc_paths(nonce: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-fn inspect_orphan_via_helper(name: &str, owned_record: &str) -> Result<String, String> {
+fn inspect_orphan_via_helper(name: &str, owned_record: &str) -> Result<Inspection, String> {
     let mut cmd = Command::new(payload("marko-capture.exe")?);
     cmd.arg("--inspect-orphan").arg(name);
     if !owned_record.is_empty() {
         cmd.arg(owned_record);
     }
-    let out = cmd
+    let child = cmd
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("[inspect_orphan] Failed to run marko-capture.exe: {e}"))?;
-    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-        if v["ok"].as_bool() == Some(true) {
-            let id = v["instance_id"].as_str().unwrap_or("").trim();
-            if !id.is_empty() {
-                return Ok(id.to_owned());
-            }
-            return Err(format!(
-                "[inspect_orphan] Verified {name} returned empty PnP Instance ID"
-            ));
+    let out = super::super::probe::collect(child, Duration::from_secs(15))?;
+    if let Ok(report) = serde_json::from_slice::<Inspection>(&out.stdout) {
+        if report.ok != out.status.success() || report.name != name {
+            return Err("Inconsistent orphan inspection result; nothing removed".into());
         }
-        let stage = v["stage"].as_str().unwrap_or("verify");
-        let detail = v["error"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("orphan verification failed");
-        return Err(format!("[{stage}] {detail}"));
+        return Ok(report);
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     Err(format!(
@@ -392,26 +386,17 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
             }
         }
 
-        // 2. Load exact pre-UAC verified orphan targets if provided via nonce.
-        let targets: Vec<super::super::OrphanTarget> = if let Some((ref req_path, _)) = res_path {
-            if req_path.exists() {
-                let raw = std::fs::read(req_path).map_err(|e| {
-                    response.stage = "read_request".into();
-                    format!("Failed to read recovery target list: {e}")
-                })?;
-                let req: ElevatedRecoverRequest = serde_json::from_slice(&raw).map_err(|e| {
-                    response.stage = "parse_request".into();
-                    format!("Invalid recovery target list: {e}")
-                })?;
-                req.targets
-            } else {
-                Vec::new()
+        // These are untrusted inspection requests, not permission to uninstall.
+        if let Some((ref req_path, _)) = res_path {
+            response.stage = "read_request".into();
+            let raw = std::fs::read(req_path).map_err(error)?;
+            let req: ElevatedRecoverRequest = serde_json::from_slice(&raw).map_err(error)?;
+            let targets = req.targets;
+            if (targets.is_empty() && req.inspect_only.is_empty()) || plan.foreign_ignored || plan.items.iter()
+                .any(|i| i.kind == RecoveryItemKind::TerminateOwnedProcess)
+            {
+                return Err("Session not ready for device recovery; inspect and retry".into());
             }
-        } else {
-            Vec::new()
-        };
-
-        if !targets.is_empty() {
             // 3. Re-verify no live marko-capture.exe is holding a capture adapter after UAC.
             let active_caps = active_captures()?;
             if !active_caps.is_empty() {
@@ -441,17 +426,43 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
                 ));
             }
 
-            // 4. Re-verify identity/state and remove each uniquely matched orphan via native API.
-            let receipt=files::read(&home()?.join("data/runtime-state.json")).map_err(error)?;
-            for target in &targets {
-                if let Some(state)=receipt.as_ref(){
-                    if plan.foreign_ignored || state.capture_adapter.as_deref().is_some_and(|n|n!=target.name)
-                        || !matches_device(state.schema,&target.name,&target.instance_id) {
-                        return Err("Runtime receipt or target changed during elevation; inspect and retry".into());
-                    }
+            response.stage = "post_uac_inspect".into();
+            let root = home()?;
+            let path = root.join("data/runtime-state.json");
+            // Missing/legacy receipts cannot pin a previously unseen device.
+            // Report visibility under the administrator token, never uninstall it.
+            for name in req.inspect_only {
+                if !super::super::is_owned_capture_adapter_name(&name) {
+                    return Err("Invalid diagnostic target".into());
                 }
-                let outcome = remove_orphan_via_helper(target);
-                response.outcomes.push(outcome);
+                response.inspections.push(inspect_orphan_via_helper(&name, "")?);
+            }
+            for target in &targets {
+                if !super::super::is_owned_capture_adapter_name(&target.name) {
+                    return Err("Invalid capture adapter name; refusing inspection".into());
+                }
+                let receipt = files::read(&path).map_err(error)?;
+                let owned = receipt.as_ref()
+                    .filter(|s| !s.clean_exit && super::super::norm_path(&s.root_dir)
+                        == super::super::norm_path(&root.to_string_lossy()))
+                    .and_then(|s| s.capture_adapter.as_deref()).unwrap_or_default();
+                let report = inspect_orphan_via_helper(&target.name, owned)?;
+                let current = files::read(&path).map_err(error)?;
+                let decision = report.verify(target, current.as_ref(), &root.to_string_lossy(), req.binding.as_ref());
+                response.inspections.push(report);
+                match decision {
+                    Ok(verified) => response.outcomes.push(remove_orphan_via_helper(verified.target())),
+                    Err(reason) => response.outcomes.push(super::super::OrphanOutcome {
+                        name: target.name.clone(),
+                        instance_id: target.instance_id.clone(),
+                        ok: false,
+                        stage: "post_uac_inspect".into(),
+                        code: "unverified".into(),
+                        error: reason,
+                        need_reboot: false,
+                        still_in_stale: true,
+                    }),
+                }
             }
         }
 
@@ -472,7 +483,9 @@ pub(super) fn recover_elevated(nonce: Option<&str>, manifest: &str) -> Result<()
         response.error = e.clone();
     }
     if let Some((_, ref out_path)) = res_path {
-        let _ = std::fs::write(out_path, serde_json::to_vec(&response).unwrap_or_default());
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(out_path).map_err(|e| format!("Cannot create recovery result: {e}"))?;
+        serde_json::to_writer(&mut file, &response).map_err(error)?;
     }
     run_result
 }
@@ -553,7 +566,8 @@ fn reconcile_dead(nonce: &str, adapter: &str, user: &UserFiles) -> Result<(), St
             {
                 return Err("Cannot prove the old adapter is unused; run Recover".into());
             }
-            let id = inspect_orphan_via_helper(name, name)?;
+            let report = inspect_orphan_via_helper(name, name)?;
+            let id = report.observed(name)?.to_owned();
             if !matches_device(2, name, &id) {
                 return Err(
                     "Shared adapter GUID changed; refusing to uninstall a replacement".into(),
@@ -590,7 +604,7 @@ fn recover_inner(manifest: &str, startup: bool) -> Result<Value, String> {
     let user = UserFiles::from_parent(std::process::id()).map_err(error)?;
     let _session = session_lock(&user)?;
     guardian::record(&user, "recover.begin", Value::Null);
-    let result = recover_locked(manifest, startup);
+    let result = recover_locked(manifest, startup, &user);
     match &result {
         Ok(v) => guardian::record(&user, "recover.result", v.clone()),
         Err(e) => guardian::record(&user, "recover.error", json!(e)),
@@ -598,7 +612,7 @@ fn recover_inner(manifest: &str, startup: bool) -> Result<Value, String> {
     result
 }
 
-fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
+fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Value, String> {
     let _payload = verify_payload(manifest)?;
     let root = home()?;
     let root_str = root.to_string_lossy().into_owned();
@@ -633,6 +647,7 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
         return Err("Live or unverified previous session; use manual Recover".into());
     }
     let schema = receipt.as_ref().map_or(1, |r| r.schema);
+    let binding = receipt.as_ref().map(|s| (s.schema, s.run_id.clone()));
     let trusted_owned_adapter = receipt
         .filter(|st| {
             super::super::norm_path(&st.root_dir) == super::super::norm_path(&root_str)
@@ -699,9 +714,10 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
     let stale_candidates = super::super::extract_stale_capture_candidates(&t);
     let mut orphan_targets: Vec<super::super::OrphanTarget> = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
+    let mut inspect_only = Vec::new();
 
     for (name, _) in &stale_candidates {
-        if (startup && trusted_owned_adapter != *name)
+        if plan.foreign_ignored || (startup && trusted_owned_adapter != *name)
             || !super::super::is_owned_capture_adapter_name(name)
         {
             refusals.push(format!(
@@ -720,15 +736,20 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
             ));
             continue;
         }
-        match inspect_orphan_via_helper(name, &trusted_owned_adapter) {
-            Ok(id) if !matches_device(schema, name, &id) => refusals.push(format!(
-                "Device identity changed for {name}; nothing removed"
-            )),
-            Ok(instance_id) => orphan_targets.push(super::super::OrphanTarget {
-                name: name.clone(),
-                instance_id,
-                owned_record: trusted_owned_adapter.clone(),
-            }),
+        let candidate = inspect_orphan_via_helper(name, &trusted_owned_adapter).and_then(|report| {
+            let result = report.candidate(name, &trusted_owned_adapter, schema, !startup);
+            let diagnostic = !startup && report.inconclusive() && result.is_err()
+                && (trusted_owned_adapter.is_empty() || trusted_owned_adapter == *name);
+            if diagnostic {
+                inspect_only.push(name.clone());
+            }
+            guardian::record(user, "recover.pre_uac", json!({
+                "startup": startup, "request_admin": result.is_ok() || diagnostic, "inspect_only": diagnostic, "inspection": report
+            }));
+            result
+        });
+        match candidate {
+            Ok(target) => orphan_targets.push(target),
             Err(reason) => refusals.push(reason),
         }
     }
@@ -742,7 +763,7 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
             "summary": plan.summary,
         }));
     }
-    if !plan.needed && orphan_targets.is_empty() {
+    if !plan.needed && orphan_targets.is_empty() && inspect_only.is_empty() {
         if !refusals.is_empty() {
             return Ok(json!({
                 "cleaned": [],
@@ -767,13 +788,15 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
     let mut elevated_outcomes: Vec<super::super::OrphanOutcome> = Vec::new();
     let mut elevated_error: Option<String> = None;
 
-    if !orphan_targets.is_empty() {
-        eprintln!("MARKO_STAGE:Requesting UAC to remove verified orphaned capture device or stop elevated process");
+    if !orphan_targets.is_empty() || !inspect_only.is_empty() {
+        eprintln!("MARKO_STAGE:Requesting UAC to inspect the adapter again and remove it only if independently verified");
         let mut nonce_bytes = [0u8; 16];
         getrandom::getrandom(&mut nonce_bytes).map_err(error)?;
         let nonce: String = nonce_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let (req_path, res_path) = recover_ipc_paths(&nonce);
         let req_body = serde_json::to_vec(&ElevatedRecoverRequest {
+            binding,
+            inspect_only: inspect_only.clone(),
             targets: orphan_targets.clone(),
         })
         .map_err(error)?;
@@ -799,6 +822,18 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
         })?;
 
         if let Some(resp) = parsed_res {
+            guardian::record(user, "recover.post_uac", json!({
+                "exit_code": code, "stage": resp.stage, "inspections": resp.inspections
+            }));
+            for name in &inspect_only {
+                let detail = match resp.inspections.iter().find(|r| r.name == *name) {
+                    Some(r) if r.elevated && r.observed(name).is_ok() =>
+                        "Visible to administrator, but no prior device pin. Nothing removed.".to_owned(),
+                    Some(r) => r.detail(),
+                    None => "Administrator did not return inspection evidence".to_owned(),
+                };
+                refusals.push(format!("[post_uac_diagnostic] {name}: {detail}"));
+            }
             elevated_outcomes = resp.outcomes;
             if !resp.ok || code != 0 {
                 elevated_error = Some(format!(
@@ -806,7 +841,7 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
                     resp.stage, resp.error
                 ));
             }
-        } else if code != 0 {
+        } else {
             elevated_error = Some(format!(
                 "[elevated_recover] Elevated recovery helper exited with code {code} without structured result"
             ));
@@ -853,7 +888,7 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
         }
     }
     if let Some(err_msg) = elevated_error {
-        if remaining.is_empty() {
+        if !remaining.iter().any(|r| err_msg.contains(r)) {
             remaining.push(err_msg);
         }
     }
@@ -864,6 +899,8 @@ fn recover_locked(manifest: &str, startup: bool) -> Result<Value, String> {
                 "Orphaned TUN device was uninstalled, but Windows requires a reboot before TUN can start (not auto-rebooted). Details: {}",
                 remaining.join("; ")
             )
+        } else if remaining.iter().any(|line| line.contains("[post_uac_inspect]") || line.contains("[post_uac_diagnostic]")) {
+            format!("Administrator recheck could not verify every adapter for removal. See Details. If still blocked, exit and restart Windows.\n{}", remaining.join("; "))
         } else {
             format!(
                 "Recovery did not clear all blocking items; crash marker was kept. {}",

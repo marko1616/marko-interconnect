@@ -3,6 +3,8 @@ mod contract;
 #[cfg(any(windows, test))]
 mod supervision;
 #[cfg(any(windows, test))]
+mod recovery;
+#[cfg(any(windows, test))]
 mod json_boundary;
 #[cfg(any(windows, test))]
 pub(super) mod probe;

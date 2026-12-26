@@ -116,16 +116,15 @@ impl Intent {
 /// Schema 2 pre-commits the adapter GUID before Wintun creation. Never
 /// silently apply a legacy name-only check to an unknown receipt version.
 pub(super) fn matches_device(schema: u32, name: &str, id: &str) -> bool {
-    if schema == 1 {
-        return true;
+    schema == 1 || (schema == 2 && pinned_device(name).is_some_and(|pin| pin.eq_ignore_ascii_case(id)))
+}
+
+pub(super) fn pinned_device(name: &str) -> Option<String> {
+    let h = name.strip_prefix("Interconn-")?;
+    if h.len() != 32 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
     }
-    let Some(h) = name.strip_prefix("Interconn-") else {
-        return false;
-    };
-    if schema != 2 || h.len() != 32 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return false;
-    }
-    id.eq_ignore_ascii_case(&format!(
+    Some(format!(
         r"SWD\WINTUN\{{{}-{}-{}-{}-{}}}",
         &h[..8],
         &h[8..12],

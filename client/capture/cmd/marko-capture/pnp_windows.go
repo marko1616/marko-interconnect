@@ -52,6 +52,9 @@ var (
 )
 
 type orphanInspectReport struct {
+	Elevated    bool   `json:"elevated"`
+	WintunCount int    `json:"wintun_count"`
+	ExactLookup string `json:"exact_lookup"`
 	OK          bool   `json:"ok"`
 	Stage       string `json:"stage"`
 	Code        string `json:"code,omitempty"`
@@ -126,12 +129,54 @@ func readDeviceDesc(devInfo windows.DevInfo, devData *windows.DevInfoData) (stri
 	return strings.TrimSpace(text), nil
 }
 
-// enumerateWintunPnPDevices enumerates all Net-class SWD\WINTUN\* devices,
-// explicitly INCLUDING non-present / disconnected devices (flags=0, no DIGCF_PRESENT).
-func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
-	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "SWD", 0, 0, 0, "")
+// Use Wintun's software-device enumerator, including non-present nodes.
+// Open the pinned instance into the SAME Net-class set as well. SetupAPI
+// reuses the element if present; listing twice must not manufacture a match.
+var openDeviceInfo = windows.NewLazySystemDLL("setupapi.dll").NewProc("SetupDiOpenDeviceInfoW")
+
+func wintunSet(id string) (windows.DevInfo, string, error) {
+	set, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, `SWD\Wintun`, 0, 0, 0, "")
 	if err != nil {
-		return nil, fmt.Errorf("SetupDiGetClassDevsEx(Net, SWD, all): %w", err)
+		return 0, "enum_failed", fmt.Errorf("SetupDiGetClassDevsEx(Net, SWD/Wintun): %w", err)
+	}
+	if id == "" {
+		return set, "not_requested", nil
+	}
+	if !topology.IsSWDWintunInstanceID(id) {
+		windows.SetupDiDestroyDeviceInfoList(set)
+		return 0, "invalid_id", errors.New("not a Wintun instance ID")
+	}
+	ptr, err := windows.UTF16PtrFromString(id)
+	if err == nil {
+		err = openDeviceInfo.Find()
+	}
+	if err == nil {
+		ok, _, callErr := openDeviceInfo.Call(uintptr(set), uintptr(unsafe.Pointer(ptr)), 0, 0, 0)
+		runtime.KeepAlive(ptr)
+		if ok != 0 {
+			return set, "opened", nil
+		}
+		// SetupAPI ERROR_NO_SUCH_DEVINST (Win32 form, not HRESULT).
+		if errors.Is(callErr, syscall.Errno(0xe000020b)) || errors.Is(callErr, windows.ERROR_NOT_FOUND) {
+			return set, "not_found", nil
+		}
+		err = callErr
+	}
+	windows.SetupDiDestroyDeviceInfoList(set)
+	return 0, "open_failed", fmt.Errorf("SetupDiOpenDeviceInfoW(%s): %w", id, err)
+}
+
+func pinnedWintunID(name string) string {
+	if guid, err := topology.SharedGUID(name); err == nil {
+		return `SWD\WINTUN\` + guid
+	}
+	return ""
+}
+
+func enumerateWintunPnPDevices(id string) ([]topology.PnPDevice, string, error) {
+	devInfo, exact, err := wintunSet(id)
+	if err != nil {
+		return nil, exact, err
 	}
 	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
 
@@ -142,11 +187,11 @@ func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
 			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
 				break
 			}
-			return nil, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
+			return nil, exact, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
 		}
 		instanceID, err := windows.SetupDiGetDeviceInstanceId(devInfo, devData)
 		if err != nil {
-			return nil, fmt.Errorf("SetupDiGetDeviceInstanceId (Net/SWD entry %d): %w", i, err)
+			return nil, exact, fmt.Errorf("SetupDiGetDeviceInstanceId (Net/SWD entry %d): %w", i, err)
 		}
 		if !topology.IsSWDWintunInstanceID(instanceID) {
 			continue
@@ -164,7 +209,7 @@ func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
 			DevNodeError: cr,
 		})
 	}
-	return out, nil
+	return out, exact, nil
 }
 
 func topologyFlagsFor(inv *topologyReport, name string) (inStale bool, isUp bool) {
@@ -183,12 +228,19 @@ func topologyFlagsFor(inv *topologyReport, name string) (inStale bool, isUp bool
 	return inStale, isUp
 }
 
-func inspectOrphanCapture(name, ownedRecord string) orphanInspectReport {
+func inspectOrphanCapture(name, ownedRecord string) (report orphanInspectReport) {
+	var devices []topology.PnPDevice
+	var exact string
+	defer func() {
+		report.Elevated = windows.GetCurrentProcessToken().IsElevated()
+		report.WintunCount = len(devices)
+		report.ExactLookup = exact
+	}()
 	inv, err := collectNativeInventory()
 	if err != nil {
 		return orphanInspectReport{OK: false, Stage: "topology", Code: "inventory_failed", Error: err.Error(), Name: name}
 	}
-	devices, err := enumerateWintunPnPDevices()
+	devices, exact, err = enumerateWintunPnPDevices(pinnedWintunID(name))
 	if err != nil {
 		return orphanInspectReport{OK: false, Stage: "pnp_enum", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
 	}
@@ -226,9 +278,9 @@ func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
 	if err := procDiUninstallDevice.Find(); err != nil {
 		return false, fmt.Errorf("newdev.dll DiUninstallDevice unavailable: %w", err)
 	}
-	devInfo, err := windows.SetupDiGetClassDevsEx(&guidDevClassNet, "SWD", 0, 0, 0, "")
+	devInfo, _, err := wintunSet(expected.InstanceID)
 	if err != nil {
-		return false, fmt.Errorf("SetupDiGetClassDevsEx(Net, SWD, all): %w", err)
+		return false, err
 	}
 	defer windows.SetupDiDestroyDeviceInfoList(devInfo)
 
@@ -309,7 +361,11 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 	if err != nil {
 		return orphanRemoveReport{OK: false, Stage: "post_uac_topology", Code: "inventory_failed", Error: err.Error(), Name: name}
 	}
-	devices, err := enumerateWintunPnPDevices()
+	pin := expectedInstanceID
+	if pin == "" {
+		pin = pinnedWintunID(name)
+	}
+	devices, _, err := enumerateWintunPnPDevices(pin)
 	if err != nil {
 		return orphanRemoveReport{OK: false, Stage: "post_uac_pnp_enum", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
 	}
@@ -374,7 +430,7 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 	deadline := time.Now().Add(4 * time.Second)
 	present := true
 	for {
-		rows, err := enumerateWintunPnPDevices()
+		rows, _, err := enumerateWintunPnPDevices(selected.InstanceID)
 		if err != nil {
 			return orphanRemoveReport{Stage: "post_remove_verify", Code: "pnp_enum_failed", Error: err.Error(), Name: name}
 		}
@@ -435,7 +491,7 @@ func verifyRelease(name string) error {
 		if err != nil {
 			return err
 		}
-		devices, err := enumerateWintunPnPDevices()
+		devices, _, err := enumerateWintunPnPDevices(pinnedWintunID(name))
 		if err != nil {
 			return err
 		}
