@@ -163,6 +163,17 @@ fn path_under_root(image: &str, root: &str) -> bool {
         && img.as_bytes().get(rt.len()) == Some(&b'\\')
 }
 
+// A runtime filename is inspection evidence only. The recovery backend
+// rechecks the full identity on the same handle before signalling it.
+fn matches_receipt(rec: &ProcessReceipt, observed: &ObservedProcess, root: &str) -> bool {
+    rec.pid != 0
+        && rec.create_time != 0
+        && observed.alive
+        && observed.create_time == rec.create_time
+        && path_under_root(&rec.image, root)
+        && norm_path(&observed.image) == norm_path(&rec.image)
+}
+
 pub fn is_owned_capture_adapter_name(name: &str) -> bool {
     let suffix = name
         .strip_prefix("Interconn-")
@@ -208,10 +219,7 @@ impl RuntimeState {
                 continue;
             }
             let obs = observe_process(rec.pid);
-            if obs.alive
-                && obs.create_time == rec.create_time
-                && norm_path(&obs.image) == norm_path(&rec.image)
-            {
+            if matches_receipt(rec, &obs, current_root) {
                 if obs.access_denied {
                     requires_elevation = true;
                 }
@@ -1040,4 +1048,62 @@ fn preferences_refresh_route_defaults_and_reload_request_parses() {
 
     assert!(matches!(parse_request(br#"{"op":"reload"}"#), Ok(Request::Reload)));
     assert!(parse_request(br#"{"op":"reload","extra":1}"#).is_err());
+}
+
+#[test]
+fn foreign_wg_and_identically_named_process_are_not_recovery_targets() {
+    let root = r"C:\Tools\Interconn";
+    let image = r"C:\Tools\Interconn\bin\sing-box.exe";
+    let mut state = RuntimeState {
+        schema: 2,
+        root_dir: root.into(),
+        run_id: "0123456789abcdef0123456789abcdef".into(),
+        clean_exit: true,
+        broker: None,
+        children: vec![ProcessReceipt {
+            role: "sing-box".into(),
+            pid: 123,
+            create_time: 987,
+            image: image.into(),
+        }],
+        capture_adapter: Some("wg0".into()),
+    };
+    for (receipt, observed, saved, live, expected) in [
+        (image, r"C:\SFA\sing-box.exe", 987, 987, false),
+        (image, image, 987, 988, false),
+        (image, image, 0, 0, false),
+        (
+            r"C:\Tools\Interconn-B\sing-box.exe",
+            r"C:\Tools\Interconn-B\sing-box.exe",
+            987,
+            987,
+            false,
+        ),
+        (image, image, 987, 987, true),
+    ] {
+        state.children[0].image = receipt.into();
+        state.children[0].create_time = saved;
+        let plan = RuntimeState::plan_recovery(
+            Some(&state),
+            root,
+            |_| ObservedProcess {
+                alive: true,
+                create_time: live,
+                image: observed.into(),
+                access_denied: false,
+            },
+            &["wg0".into()],
+        );
+        assert_eq!(plan.needed, expected);
+        assert!(!plan
+            .items
+            .iter()
+            .any(|i| i.kind == RecoveryItemKind::RemoveOwnedAdapter));
+        assert_eq!(
+            plan.items
+                .iter()
+                .any(|i| i.kind == RecoveryItemKind::TerminateOwnedProcess),
+            expected
+        );
+    }
 }

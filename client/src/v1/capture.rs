@@ -169,16 +169,27 @@ impl Capture {
             Self::Shared(lease) => Some(lease.name()),
         }
     }
-    pub(super) fn reap(self, helper: &Path, name: &str) -> Result<(), String> {
+    pub(super) fn reap(self, helper: &Path) -> Result<(), String> {
         match self {
             Self::Shared(lease) => lease.reap(helper),
             Self::Independent(owner) => {
+                let name = owner.adapter_name.clone().ok_or("missing capture identity")?;
                 drop(owner);
-                Self::remove_adapter(helper, name)
+                Self::remove_adapter(helper, &name)
             }
         }
     }
-    pub(super) fn remove_adapter(exe: &Path, adapter: &str) -> Result<(), String> {
+    // A profile string or a WireGuard lease cannot select a cleanup target.
+    pub(super) fn remove_shared(
+        exe: &Path,
+        lease: &super::network::Lease<super::network::Capture>,
+    ) -> Result<(), String> {
+        Self::remove_adapter(exe, lease.name())
+    }
+    fn remove_adapter(exe: &Path, adapter: &str) -> Result<(), String> {
+        if !super::desktop::is_owned_capture_adapter_name(adapter) {
+            return Err("Not an Interconn capture identity; no device was touched".into());
+        }
         let mut cmd = Command::new(exe);
         cmd.args(["--remove-adapter", adapter])
             .stdin(Stdio::null())
@@ -381,6 +392,10 @@ fn startup_failure_and_graceful_eof_both_reap_helper() {
     c.check().unwrap();
     drop(c);
     assert_eq!(fs::read(dir.path().join("good.done")).unwrap(), b"done");
+    let foreign = prepare("foreign", "ready wg0");
+    let c = Capture::start(&foreign, 1234, "synthetic", vec![]).unwrap();
+    let err = c.reap(&dir.path().join("must-not-spawn")).unwrap_err();
+    assert!(err.contains("no device was touched"));
     let bad = prepare("bad", "wrong");
     assert!(Capture::start(&bad, 1234, "synthetic", vec![]).is_err());
     assert_eq!(fs::read(dir.path().join("bad.done")).unwrap(), b"done");

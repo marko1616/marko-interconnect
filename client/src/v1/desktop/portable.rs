@@ -198,30 +198,6 @@ fn verify_payload(manifest: &str) -> Result<Vec<std::fs::File>, String> {
     Ok(guards)
 }
 
-fn is_wg_adapter_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("wg") else {
-        return false;
-    };
-    !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn stray_runtime_pids(exe: &str, ignore_pids: &[u32]) -> Vec<u32> {
-    marko_windows_selector_pipe::system::list_runtime_processes()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| p.exe_name.eq_ignore_ascii_case(exe) && !ignore_pids.contains(&p.pid))
-        .map(|p| p.pid)
-        .collect()
-}
-
-fn stray_sing_box_pids(ignore_pids: &[u32]) -> Vec<u32> {
-    stray_runtime_pids("sing-box.exe", ignore_pids)
-}
-
-fn remove_wintun_adapter(name: &str) -> Result<(), String> {
-    crate::v1::capture::Capture::remove_adapter(&payload("marko-capture.exe")?, name)
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ElevatedRecoverRequest {
     inspect_only: Vec<String>,
@@ -955,74 +931,57 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
 pub(super) fn debug_inspect(payload_in: &Value, manifest: &str) -> Result<Value, String> {
     let _ = verify_payload(manifest)?;
     let root = home()?;
-    let root_norm = super::super::norm_path(&root.to_string_lossy());
+    let root_dir = root.to_string_lossy();
     let self_pid = std::process::id();
-    let active_broker_pid = payload_in["broker_pid"].as_u64().map(|v| v as u32);
-    let launcher_pid = payload_in["launcher_pid"].as_u64().map(|v| v as u32);
-    let tracked_state = files::read(&root.join("data/runtime-state.json"))
-        .ok()
-        .flatten();
-    let mut tracked_pids: Vec<u32> = Vec::new();
-    if let Some(st) = &tracked_state {
-        if let Some(b) = &st.broker {
-            tracked_pids.push(b.pid);
-        }
-        for child in &st.children {
-            tracked_pids.push(child.pid);
-        }
-    }
+    let active_broker_pid = payload_in["broker_pid"].as_u64();
+    let state = files::read(&root.join("data/runtime-state.json"))
+        .map_err(error)?
+        .filter(|st| super::super::norm_path(&st.root_dir) == super::super::norm_path(&root_dir));
 
     let raw_procs = marko_windows_selector_pipe::system::list_runtime_processes().map_err(error)?;
     let mut processes = Vec::new();
     for p in raw_procs {
-        if p.pid == self_pid || Some(p.pid) == launcher_pid {
+        if p.pid == self_pid {
             continue;
         }
-        let owned_folder = p
-            .image_path
-            .as_deref()
-            .is_some_and(|img| super::super::norm_path(img).starts_with(&root_norm));
-        let is_active_broker = Some(p.pid) == active_broker_pid;
-        let is_tracked = is_active_broker || tracked_pids.contains(&p.pid);
-        // A top-level interconn-client.exe outside active broker/tracked might be our own launcher
-        // if launcher_pid was not supplied; still show it, but mark `stray` conservatively.
-        let is_launcher = p.exe_name.eq_ignore_ascii_case("interconn-client.exe")
-            && !is_active_broker
-            && !is_tracked
-            && p.parent_pid != self_pid
-            && launcher_pid.is_none();
-        let stray = !is_active_broker && !is_tracked && !is_launcher;
+        // Display only. A matching basename, or even a file under this root,
+        // doesn't imply that this instance started the process.
+        let local = p.image_path.as_deref()
+            .is_some_and(|img| super::super::path_under_root(img, &root_dir));
+        let tracked = local && state.as_ref().is_some_and(|st| {
+            st.broker.iter().chain(&st.children).any(|rec| {
+                rec.pid == p.pid && super::super::matches_receipt(
+                    rec, &observe_live_process(p.pid), &root_dir,
+                )
+            })
+        });
         processes.push(json!({
             "pid": p.pid,
             "name": p.exe_name,
-            "path": p.image_path.unwrap_or_default(),
-            "owned_folder": owned_folder,
-            "elevated": p.access_denied,
-            "tracked": is_tracked,
-            "active_broker": is_active_broker,
-            "stray": stray,
+            "owned_folder": local,
+            "path_unknown": p.image_path.is_none(),
+            "tracked": tracked,
+            "active_broker": local && Some(u64::from(p.pid)) == active_broker_pid
+                && p.exe_name.eq_ignore_ascii_case("interconn-client.exe"),
         }));
     }
 
     let mut adapters = Vec::new();
-    if let Ok(t) = topology(&payload("marko-capture.exe")?) {
-        if let Some(arr) = t["adapters"].as_array() {
-            for a in arr {
-                let name = a["name"].as_str().unwrap_or("");
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("wg")
-                    || lower.starts_with("interconn-")
-                    || lower.starts_with("marko-")
-                    || name == "MarkoV1ForwardTun"
-                {
-                    adapters.push(json!({
-                        "name": name,
-                        "index": a["index"].as_u64().unwrap_or(0),
-                        "up": a["up"].as_bool().unwrap_or(false),
-                        "reason": a["association_reason"].as_str().unwrap_or(""),
-                    }));
-                }
-            }
+    let t = topology(&payload("marko-capture.exe")?)?;
+    for a in t["adapters"].as_array().ok_or("Incomplete adapter inventory")? {
+        let name = a["name"].as_str().unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("wg")
+            || lower.starts_with("interconn-")
+            || lower.starts_with("marko-")
+            || name == "MarkoV1ForwardTun"
+        {
+            adapters.push(json!({
+                "name": name,
+                "index": a["index"].as_u64().unwrap_or(0),
+                "up": a["up"].as_bool().unwrap_or(false),
+                "reason": a["association_reason"].as_str().unwrap_or(""),
+            }));
         }
     }
 
@@ -1030,103 +989,6 @@ pub(super) fn debug_inspect(payload_in: &Value, manifest: &str) -> Result<Value,
         "processes": processes,
         "adapters": adapters,
     }))
-}
-
-pub(super) fn debug_kill(payload_in: &Value, manifest: &str) -> Result<Value, String> {
-    let _ = verify_payload(manifest)?;
-    let mut pids: Vec<u32> = Vec::new();
-    if let Some(pid) = payload_in["pid"].as_u64() {
-        if pid > 0 && pid <= u32::MAX as u64 {
-            pids.push(pid as u32);
-        }
-    }
-    if let Some(arr) = payload_in["pids"].as_array() {
-        for v in arr {
-            if let Some(pid) = v.as_u64() {
-                if pid > 0 && pid <= u32::MAX as u64 && !pids.contains(&(pid as u32)) {
-                    pids.push(pid as u32);
-                }
-            }
-        }
-    }
-    if pids.is_empty() {
-        return Err("No target PIDs specified".into());
-    }
-    let mut killed = Vec::new();
-    let mut already_exited = Vec::new();
-    let mut need_uac = Vec::new();
-    for pid in pids {
-        match marko_windows_selector_pipe::system::terminate_runtime_process(pid) {
-            Ok(true) => killed.push(pid),
-            Ok(false) => already_exited.push(pid),
-            Err(e) if e.raw_os_error() == Some(5) => need_uac.push(pid),
-            Err(e) => return Err(format!("Failed to terminate PID {pid}: {e}")),
-        }
-    }
-    if !need_uac.is_empty() {
-        eprintln!("MARKO_STAGE:Requesting UAC to terminate elevated runtime process(es)");
-        let exe = std::env::current_exe().map_err(error)?;
-        let csv = need_uac
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let arg = format!("--portable-kill {csv}");
-        let code = marko_windows_selector_pipe::elevate(&exe, &arg).map_err(|e| {
-            if e.raw_os_error() == Some(1223) {
-                "Administrator approval was canceled; elevated process was not terminated.".into()
-            } else {
-                format!("Failed to launch elevated kill helper: {e}")
-            }
-        })?;
-        if code != 0 {
-            return Err(format!(
-                "Elevated kill helper exited with code {code}; target process may still be running."
-            ));
-        }
-        killed.extend(need_uac);
-    }
-    let summary = if killed.is_empty() {
-        "Selected process(es) had already exited.".to_owned()
-    } else {
-        format!(
-            "Terminated {} runtime process(es): {}.",
-            killed.len(),
-            killed
-                .iter()
-                .map(|p| format!("PID {p}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    Ok(json!({
-        "killed": killed,
-        "already_exited": already_exited,
-        "summary": summary,
-    }))
-}
-
-pub(super) fn debug_kill_elevated(csv: &str, manifest: &str) -> Result<(), String> {
-    let _ = verify_payload(manifest)?;
-    let mut pids = Vec::new();
-    for part in csv.split(',') {
-        let p: u32 = part
-            .trim()
-            .parse()
-            .map_err(|_| "invalid PID in --portable-kill".to_owned())?;
-        if p == 0 {
-            return Err("invalid PID 0".into());
-        }
-        pids.push(p);
-    }
-    if pids.is_empty() || pids.len() > 32 {
-        return Err("invalid PID count in --portable-kill".into());
-    }
-    for pid in pids {
-        marko_windows_selector_pipe::system::terminate_runtime_process(pid)
-            .map_err(|e| format!("Failed to terminate PID {pid}: {e}"))?;
-    }
-    Ok(())
 }
 
 struct Owned {
@@ -1365,79 +1227,11 @@ impl Broker {
         crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
         // WireGuard is isolated from Forward profiles; never block WG startup on
         // Forward policy/dial validation or Forward DoH probes.
-        let spec_check = crate::v1::wg::WgSpec::from_projection(&config).map_err(|e| format!("validate WG profile: {e}"))?;
-        drop(spec_check);
-        let mut t = topology(&payload("marko-capture.exe")?).map_err(|e| format!("inspect adapters: {e}"))?;
-        // Legacy wg0 collision / verified orphan migration only. New sessions use the shared NIC.
-        let own_pids: Vec<u32> = self
-            .live
-            .lock()
-            .ok()
-            .map(|l| [&l.core, &l.capture].into_iter().flatten().map(|r| r.pid).collect())
-            .unwrap_or_default();
-        for ep in config["endpoints"]
-            .as_array()
-            .ok_or("WG endpoints missing")?
-        {
-            if let Some(existing) = t["adapters"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|a| a["name"] == ep["name"]))
-            {
-                let name = existing["name"].as_str().unwrap_or("wg0").to_owned();
-                let idx = existing["index"].as_u64().unwrap_or(0);
-                let is_up = existing["up"].as_bool().unwrap_or(false);
-                if is_up {
-                    return Err(format!(
-                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, up); left untouched. Stop its owning VPN before retrying Start."
-                    ));
-                }
-                let mut stray = stray_sing_box_pids(&own_pids);
-                stray.extend(stray_runtime_pids("marko-capture.exe", &own_pids));
-                if !stray.is_empty() {
-                    let pids = stray
-                        .iter()
-                        .map(|p| format!("PID {p}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down) and a stray engine ({pids}) is still running. Use Settings -> Debug to kill it or run Recover."
-                    ));
-                }
-                if is_wg_adapter_name(&name) {
-                    diagnostics::event(
-                        "INFO",
-                        "wg",
-                        "adapter.orphan_cleanup",
-                        format!("Checking ownership of down WireGuard adapter '{name}' (ifIndex={idx}) before startup"),
-                    );
-                    if let Err(e) = remove_wintun_adapter(&name) {
-                        diagnostics::event(
-                            "WARN",
-                            "wg",
-                            "adapter.cleanup_failed",
-                            format!("WireGuard adapter '{name}' cleanup returned: {e}"),
-                        );
-                        return Err(format!(
-                            "WireGuard adapter '{name}' (ifIndex={idx}): {e}"
-                        ));
-                    }
-                    t = topology(&payload("marko-capture.exe")?).map_err(|e| format!("inspect adapters: {e}"))?;
-                    if let Some(still) = t["adapters"]
-                        .as_array()
-                        .and_then(|arr| arr.iter().find(|a| a["name"] == name))
-                    {
-                        let still_idx = still["index"].as_u64().unwrap_or(idx);
-                        return Err(format!(
-                            "WireGuard adapter '{name}' reappeared after cleanup (ifIndex={still_idx}); left untouched. Check other VPN instances before retrying Start."
-                        ));
-                    }
-                } else {
-                    return Err(format!(
-                        "WireGuard adapter '{name}' already exists (ifIndex={idx}, down); use Settings -> Debug to inspect/kill stray processes or run Recover."
-                    ));
-                }
-            }
-        }
+        crate::v1::wg::WgSpec::from_projection(&config)
+            .map_err(|e| format!("validate WG profile: {e}"))?;
+        // The profile name selects a logical port, not a Windows device.
+        // Only the shared helper checks the actual NIC and overlay resources,
+        // including on reattach. Never migrate another application's wgN.
         let receipt = b.wg_status(&config).map_err(error)?;
         let shared = self.wg_receipt.clone();
         let live = self.live.clone();

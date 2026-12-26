@@ -32,7 +32,7 @@ pub fn is_trusted_install_owner(sid: &str) -> bool {
 /// Access mask bits that allow modifying files, directories, ACLs, or ownership.
 pub const UNTRUSTED_WRITE_RIGHTS: u32 = 0x000D_0156;
 
-/// Executables that portable debug inspect/kill is permitted to target.
+/// Basenames for read-only inventory. They do not establish ownership.
 pub fn is_debug_runtime_exe(name: &str) -> bool {
     let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
     base.eq_ignore_ascii_case("sing-box.exe")
@@ -128,8 +128,6 @@ mod win {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
-        fn TerminateProcess(process: Handle, code: u32) -> i32;
-        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
         fn CreateJobObjectW(attrs: Handle, name: *const u16) -> Handle;
         fn SetInformationJobObject(
             job: Handle,
@@ -882,47 +880,13 @@ mod win {
         }
         Ok(out)
     }
-
-    /// Terminates a single allowlisted runtime process by PID.
-    /// Returns `Ok(true)` if terminated, `Ok(false)` if already exited, or `Err` (including PermissionDenied).
-    pub fn terminate_runtime_process(pid: u32) -> io::Result<bool> {
-        if pid == 0 || pid == std::process::id() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Refusing to terminate PID 0 or self",
-            ));
-        }
-        let listed = list_runtime_processes()?;
-        if !listed.iter().any(|p| p.pid == pid) {
-            return Ok(false);
-        }
-        // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x00100000)
-        let h = unsafe { OpenProcess(0x0010_0001, 0, pid) };
-        if h.is_null() {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(87) {
-                return Ok(false);
-            }
-            return Err(err);
-        }
-        let h = unsafe { OwnedHandle::from_raw_handle(h) };
-        if unsafe { TerminateProcess(h.as_raw_handle(), 1) } == 0 {
-            let err = io::Error::last_os_error();
-            if unsafe { WaitForSingleObject(h.as_raw_handle(), 500) } == 0 {
-                return Ok(false);
-            }
-            return Err(err);
-        }
-        let _ = unsafe { WaitForSingleObject(h.as_raw_handle(), 5000) };
-        Ok(true)
-    }
 }
 
 #[cfg(windows)]
 pub use win::{
     current_user_sid, dpapi_protect, dpapi_unprotect, grant_service_operator_acl,
     is_administrator, list_runtime_processes, machine_guid, prepare_protected_root,
-    program_data_root, terminate_runtime_process, verify_protected_dir, verify_protected_root,
+    program_data_root, verify_protected_dir, verify_protected_root,
     KillOnCloseJob,
 };
 
@@ -949,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_runtime_exe_allowlist_blocks_unrelated_binaries() {
+    fn debug_runtime_exe_filters_inventory_only() {
         assert!(is_debug_runtime_exe("sing-box.exe"));
         assert!(is_debug_runtime_exe(r"C:\Interconn\bin\SING-BOX.EXE"));
         assert!(is_debug_runtime_exe("marko-capture.exe"));

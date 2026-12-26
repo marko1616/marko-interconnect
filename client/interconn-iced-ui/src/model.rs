@@ -333,10 +333,9 @@ pub struct DebugProcessItem {
     pub pid: u32,
     pub name: String,
     pub owned_folder: bool,
-    pub elevated: bool,
+    pub path_unknown: bool,
     pub tracked: bool,
     pub active_broker: bool,
-    pub stray: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -362,10 +361,9 @@ impl DebugInspectReport {
                         pid: p["pid"].as_u64().unwrap_or(0) as u32,
                         name: p["name"].as_str().unwrap_or("").to_owned(),
                         owned_folder: p["owned_folder"].as_bool().unwrap_or(false),
-                        elevated: p["elevated"].as_bool().unwrap_or(false),
+                        path_unknown: p["path_unknown"].as_bool().unwrap_or(true),
                         tracked: p["tracked"].as_bool().unwrap_or(false),
                         active_broker: p["active_broker"].as_bool().unwrap_or(false),
-                        stray: p["stray"].as_bool().unwrap_or(false),
                     })
                     .collect()
             })

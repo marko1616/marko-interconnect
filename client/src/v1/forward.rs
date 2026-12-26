@@ -1064,7 +1064,7 @@ pub(super) fn supervise_bound_with_options(
                     if let (Some(helper), Some(adapter), Some(old)) =
                         (capture_exe, stale_adapter, capture.take())
                     {
-                        match old.reap(helper, &adapter) {
+                        match old.reap(helper) {
                             Ok(()) => super::diagnostics::event(
                                 "INFO",
                                 "capture",

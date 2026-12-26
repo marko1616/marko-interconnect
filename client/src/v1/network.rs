@@ -209,7 +209,7 @@ impl Lease<Capture> {
             return Err("helper generation already retired; skipped cleanup".into());
         }
         if matches!(*slot, Slot::Pending(_)) {
-            super::capture::Capture::remove_adapter(helper, self.name())?;
+            super::capture::Capture::remove_shared(helper, &self)?;
             slot.check_release(helper, self.name())?;
         }
         Ok(())

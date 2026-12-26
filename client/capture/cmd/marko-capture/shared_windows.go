@@ -85,6 +85,54 @@ type sharedSession struct {
 	name string
 }
 
+// The engine invokes this before both init and reconfigure. The fabric
+// checks our own layout; external interfaces compete by IP, not by alias.
+func (s *sharedSession) CheckOverlay(n wgengine.Network) error {
+	if err := s.Fabric.CheckOverlay(n); err != nil {
+		return err
+	}
+	return s.checkPrivate(n.Addresses, n.Routes)
+}
+
+func (s *sharedSession) checkPrivate(addresses, routes []netip.Prefix) error {
+	if len(addresses)+len(routes) == 0 {
+		return nil
+	}
+	claims := topology.NewPrivateClaims(uint64(s.luid), addresses, routes)
+	table, err := winipcfg.GetIfTable2Ex(winipcfg.MibIfEntryNormal)
+	if err != nil {
+		return fmt.Errorf("inspect private network interfaces: %w", err)
+	}
+	rows := make(map[uint64]topology.InterfaceRow, len(table))
+	for _, r := range table {
+		luid := uint64(r.InterfaceLUID)
+		rows[luid] = topology.InterfaceRow{LUID: luid, Index: r.InterfaceIndex, Down: r.OperStatus == 2}
+	}
+	if len(addresses) != 0 {
+		addrs, err := winipcfg.GetUnicastIPAddressTable(windows.AF_UNSPEC)
+		if err != nil {
+			return fmt.Errorf("inspect private addresses: %w", err)
+		}
+		for _, r := range addrs {
+			if err := claims.CheckAddress(rows, uint64(r.InterfaceLUID), r.InterfaceIndex, r.Address.Addr()); err != nil {
+				return err
+			}
+		}
+	}
+	if len(routes) != 0 {
+		entries, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
+		if err != nil {
+			return fmt.Errorf("inspect private routes: %w", err)
+		}
+		for _, r := range entries {
+			if err := claims.CheckRoute(rows, uint64(r.InterfaceLUID), r.InterfaceIndex, r.DestinationPrefix.Prefix()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *sharedSession) Start(ctx context.Context, raw json.RawMessage) error {
 	var cfg struct {
 		Ingress                    netip.AddrPort
@@ -109,6 +157,9 @@ func (s *sharedSession) Start(ctx context.Context, raw json.RawMessage) error {
 	}
 	if len(inv.Collision) != 0 {
 		return fmt.Errorf("capture address collision on %v", inv.Collision)
+	}
+	if err := s.checkPrivate(nil, cfg.Private); err != nil {
+		return err
 	}
 	data, err := probe(cfg.Egress)
 	if err != nil {
@@ -152,14 +203,8 @@ func openShared(name string) (*ring, error) {
 	if len(inv.Collision) > 0 {
 		return nil, errors.New("capture address collision; verify uplink and existing tunnels")
 	}
-	guid, err := topology.SharedGUID(name)
-	if err != nil {
+	if err := topology.CheckSharedSlot(name, inv.Adapters); err != nil {
 		return nil, err
-	}
-	for _, a := range inv.Adapters {
-		if strings.EqualFold(a.Name, name) || strings.EqualFold(a.Guid, guid) {
-			return nil, errors.New("shared adapter name is in use; recover the previous session first")
-		}
 	}
 	if len(inv.Stale) > 0 {
 		return nil, fmt.Errorf("unresolved capture adapter %s; stop both roles and run Recover", inv.Stale[0])

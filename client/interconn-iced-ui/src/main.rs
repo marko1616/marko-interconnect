@@ -123,8 +123,6 @@ enum Message {
     SetCaptureRetries(u8),
     DebugInspectClicked,
     DebugOpenAndInspect,
-    DebugKillPid(u32),
-    DebugKillAllStray,
     ViewportChanged(ListKind, f32, f32),
     // Async backend results & lifecycle
     TaskFinished {
@@ -1317,39 +1315,6 @@ impl InterconnApp {
                 self.start_debug_inspect()
             }
             Message::DebugInspectClicked => self.start_debug_inspect(),
-            Message::DebugKillPid(pid) => {
-                if self.busy_label.is_some() || self.service_mode {
-                    return Task::none();
-                }
-                self.busy_label = Some(format!("Terminating PID {pid}..."));
-                self.spawn_oneshot("debug-kill", json!({"pid": pid}), "debug-kill")
-            }
-            Message::DebugKillAllStray => {
-                if self.busy_label.is_some() || self.service_mode {
-                    return Task::none();
-                }
-                let pids: Vec<u32> = self
-                    .debug_report
-                    .as_ref()
-                    .map(|r| {
-                        r.processes
-                            .iter()
-                            .filter(|p| p.stray || (!p.active_broker && !p.tracked))
-                            .map(|p| p.pid)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if pids.is_empty() {
-                    self.banner = Some((
-                        BannerKind::Info,
-                        "No Stray Processes".into(),
-                        "Run Inspect first or there are no stray processes to terminate.".into(),
-                    ));
-                    return Task::none();
-                }
-                self.busy_label = Some(format!("Terminating {} stray process(es)...", pids.len()));
-                self.spawn_oneshot("debug-kill", json!({"pids": pids}), "debug-kill")
-            }
             Message::PollTick => {
                 if self.status_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
                     self.forward_state = ForwardState::Unknown;
@@ -1818,24 +1783,14 @@ impl InterconnApp {
             "debug-inspect" => {
                 let report = DebugInspectReport::parse(&v);
                 let proc_n = report.processes.len();
-                let stray_n = report.processes.iter().filter(|p| p.stray).count();
                 let ad_n = report.adapters.len();
                 self.debug_report = Some(report);
                 self.push_local_log(
                     LogLevel::Info,
                     "debug",
                     "debug.inspect",
-                    format!("processes={proc_n} stray={stray_n} adapters={ad_n}"),
+                    format!("processes={proc_n} adapters={ad_n}"),
                 );
-            }
-            "debug-kill" => {
-                let summary = v["summary"]
-                    .as_str()
-                    .unwrap_or("Runtime process termination finished.")
-                    .to_owned();
-                self.banner = Some((BannerKind::Success, "Process Cleanup".into(), summary.clone()));
-                self.push_local_log(LogLevel::Info, "debug", "debug.kill", summary);
-                return self.start_debug_inspect();
             }
             "nodes" | "select" => {
                 let parsed = SelectorNodes::parse(&v);
@@ -4084,44 +4039,28 @@ impl InterconnApp {
             text("Debug — Processes, Recovery & TUN")
                 .size(14)
                 .font(font_ui(Weight::Semibold)),
-            text("Inspect stray sing-box / capture processes or WireGuard/TUN adapters, kill stuck instances, or run Recover.")
+            text("Read-only list. Other VPNs may use the same names. Stop All controls this session; Recover checks this folder’s leftovers.")
                 .size(12)
                 .color(p.text_secondary),
-            {
-                let stray_count = self
-                    .debug_report
-                    .as_ref()
-                    .map(|r| r.processes.iter().filter(|x| x.stray).count())
-                    .unwrap_or(0);
-                let mut btns = row![
-                    button(text("Inspect Processes").size(12))
-                        .padding(Padding::from([7, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::DebugInspectClicked),
-                    button(text("Recover Leftover State").size(12))
-                        .padding(Padding::from([7, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::RecoverClicked),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
-                if stray_count > 0 {
-                    btns = btns.push(
-                        button(text(format!("Kill Stray ({stray_count})")).size(12))
-                            .padding(Padding::from([7, 12]))
-                            .style(theme::danger_btn(p, false))
-                            .on_press(Message::DebugKillAllStray),
-                    );
-                }
-                btns
-            },
+            row![
+                button(text("Inspect Processes").size(12))
+                    .padding(Padding::from([7, 12]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::DebugInspectClicked),
+                button(text("Recover Leftover State").size(12))
+                    .padding(Padding::from([7, 12]))
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::RecoverClicked),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(8);
 
         if let Some(report) = &self.debug_report {
             if report.processes.is_empty() && report.adapters.is_empty() {
                 debug = debug.push(
-                    text("Clean: no sing-box / capture processes or WireGuard/TUN adapters detected.")
+                    text("No matching processes or adapters found.")
                         .size(12)
                         .color(p.success),
                 );
@@ -4133,37 +4072,20 @@ impl InterconnApp {
                         tags.push("active broker");
                     } else if proc_item.tracked {
                         tags.push("tracked");
-                    } else if proc_item.stray {
-                        tags.push("stray");
                     }
-                    if proc_item.elevated {
-                        tags.push("elevated");
+                    tags.push(if proc_item.path_unknown {
+                        "path unavailable"
                     } else if proc_item.owned_folder {
-                        tags.push("this folder");
-                    }
-                    let tag_str = if tags.is_empty() {
-                        String::new()
+                        "this folder"
                     } else {
-                        format!("  [{}]", tags.join(", "))
-                    };
-                    let mut line = row![
-                        text(format!("PID {}  {}{}", proc_item.pid, proc_item.name, tag_str))
+                        "other folder"
+                    });
+                    list = list.push(
+                        text(format!("PID {}  {}  [{}]", proc_item.pid, proc_item.name, tags.join(", ")))
                             .size(12)
                             .font(self.mono_font.font())
-                            .color(if proc_item.stray { p.danger } else { p.text_primary })
-                            .width(Length::Fill),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-                    if !proc_item.active_broker {
-                        line = line.push(
-                            button(text("Kill").size(11))
-                                .padding(Padding::from([4, 10]))
-                                .style(theme::danger_btn(p, false))
-                                .on_press(Message::DebugKillPid(proc_item.pid)),
-                        );
-                    }
-                    list = list.push(line);
+                            .color(p.text_primary),
+                    );
                 }
                 for ad in &report.adapters {
                     let st = if ad.up { "up" } else { "down" };

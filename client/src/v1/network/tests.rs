@@ -46,7 +46,8 @@ fn either_role_can_come_first_or_leave_first_on_one_process() {
         let n = Network::new().unwrap();
         let d = helper();
         let exe = d.path().join("helper");
-        let wg = || n.wireguard(&exe, &json!({}), UP, vec![]).unwrap().0;
+        let spec = json!({"interface":{"name":"wg0"}});
+        let wg = || n.wireguard(&exe, &spec, UP, vec![]).unwrap().0;
         let capture = || n.capture(&exe, json!({})).unwrap();
         assert!(!n.wireguard_ready());
         let (mut w, c) = if wg_first {
@@ -59,10 +60,13 @@ fn either_role_can_come_first_or_leave_first_on_one_process() {
         assert!(n.wireguard_ready());
         assert_eq!(w.pid(), c.pid());
         assert_eq!(w.name(), c.name());
+        assert_eq!(w.name(), n.name());
+        assert!(w.name().starts_with("Interconn-"));
+        assert_ne!(w.name(), spec["interface"]["name"]);
         assert!(n.capture(&exe, json!({})).is_err());
         assert!(n.wireguard(&exe, &json!({}), UP, vec![]).is_err());
         let epoch = n.wg_epoch();
-        w.reconfigure(&json!({}), UP).unwrap();
+        w.reconfigure(&spec, UP).unwrap();
         assert!(Arc::ptr_eq(&epoch, &n.wg_epoch()));
         let expected = if wg_first {
             drop(c);
@@ -83,6 +87,8 @@ fn either_role_can_come_first_or_leave_first_on_one_process() {
             "capture-start init reconfigure wg-stop init wg-stop close"
         };
         assert!(!n.wireguard_ready());
+        let probes = fs::read_to_string(d.path().join("helper.probes")).unwrap();
+        assert_eq!(probes.lines().collect::<Vec<_>>(), [n.name()]);
         assert_eq!(
             fs::read_to_string(d.path().join("helper.events"))
                 .unwrap()
