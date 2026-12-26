@@ -12,6 +12,12 @@ const UP: Uplink = Uplink {
 fn helper() -> TempDir {
     let d = tempdir().unwrap();
     fs::write(d.path().join("helper"),r#"set -eu
+if test "$1" = --verify-release; then
+  echo "$2" >> "$0.probes"
+  if test -f "$0.pending"; then echo "ifIndex=42 still present" >&2; exit 1; fi
+  if test -f "$0.unknown"; then exit 0; fi
+  echo released; exit 0
+fi
 test "$1" = --shared
 case "$2" in Interconn-*) ;; *) exit 20;; esac
 while IFS= read -r line; do
@@ -129,4 +135,36 @@ fn lost_reply_invalidates_both_roles_and_stale_leases_cannot_reap_a_replacement(
     assert!(w.reconfigure(&json!({}), UP).is_err());
     drop(w);
     assert!(n.wireguard_ready() && !replacement.exited());
+}
+
+#[test]
+fn only_final_owner_probes_and_reuse_waits_for_positive_evidence() {
+    let d = helper();
+    let exe = d.path().join("helper");
+    let n = Network::new().unwrap();
+    let c = n.capture(&exe, json!({})).unwrap();
+    let (w, _) = n.wireguard(&exe, &json!({}), UP, vec![]).unwrap();
+    fs::write(exe.with_extension("pending"), "").unwrap();
+    drop(c);
+    assert!(!exe.with_extension("probes").exists());
+    drop(w);
+    assert!(n.release_error().unwrap().contains("ifIndex=42"));
+    assert!(n.capture(&exe, json!({})).is_err());
+    fs::rename(exe.with_extension("pending"), exe.with_extension("unknown")).unwrap();
+    assert!(n.wireguard(&exe, &json!({}), UP, vec![]).is_err());
+    assert!(n.release_error().is_some());
+    assert_eq!(
+        fs::read_to_string(exe.with_extension("events"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    fs::remove_file(exe.with_extension("unknown")).unwrap();
+    let _new = n.capture(&exe, json!({})).unwrap();
+    assert!(n.release_error().is_none());
+    assert!(fs::read_to_string(exe.with_extension("probes"))
+        .unwrap()
+        .lines()
+        .all(|s| s == n.name()));
 }

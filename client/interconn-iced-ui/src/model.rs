@@ -926,3 +926,18 @@ fn unreferenced_groups_keep_their_id_and_follow_existing_groups() {
     assert_eq!(labels, ["z", "a · Unreferenced"]);
     assert_eq!(nodes.groups["a"].members.len(), 1);
 }
+
+/// Runtime evidence only. Unsaved settings and command acknowledgements are not observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardState {
+    Checking,
+    Unknown,
+    Stopped,
+    ProxyOnly,
+    Capturing,
+    Attaching,
+    CaptureFailed,
+    CaptureUnknown,
+    CaptureBlocked,
+    ReleasePending,
+}

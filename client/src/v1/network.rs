@@ -1,11 +1,12 @@
 //! Portable broker's adapter owner. Control is serialized; data never passes
 //! through this lock. The pipe is inherited (no public control listener).
 mod contract;
+mod release;
 #[cfg(all(test, unix))]
 mod tests;
 use super::wg::Transport;
 pub(super) use contract::{Capture, Lease, Network, WireGuard};
-use contract::{Kind, Owners, Process, Role};
+use contract::{Kind, Owners, Process, Role, Slot};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -30,7 +31,7 @@ impl Network {
         getrandom::getrandom(&mut nonce).map_err(|_| "adapter randomness unavailable")?;
         Ok(Arc::new(Self {
             name: format!("Interconn-{:032x}", u128::from_be_bytes(nonce)),
-            process: Mutex::new(None),
+            process: Mutex::new(Slot::Vacant),
             wg_epoch: Mutex::new(Arc::new(())),
             ready: AtomicBool::new(false),
         }))
@@ -58,7 +59,7 @@ impl Network {
         }
         match self.process.try_lock() {
             Ok(mut slot) => {
-                let live = slot.as_mut().is_some_and(|p| {
+                let live = slot.active().is_some_and(|p| {
                     matches!(p.owners, Owners::Both | Owners::One(Role::WireGuard))
                         && !p.io.exited()
                 });
@@ -81,11 +82,16 @@ impl Network {
             .process
             .lock()
             .map_err(|_| "network owner unavailable")?;
-        if slot.as_mut().is_some_and(|p| p.io.exited()) {
+        if slot.active().is_some_and(|p| p.io.exited()) {
             self.revoke_wg();
-            slot.take();
+            slot.retire(self.name());
+        } else if matches!(*slot, Slot::Pending(_)) {
+            slot.check_release(exe, self.name())?;
         }
-        let result = if let Some(p) = slot.as_mut() {
+        if let Slot::Pending(reason) = &*slot {
+            return Err(reason.clone());
+        }
+        let result = if let Some(p) = slot.active() {
             match p.owners {
                 Owners::One(other) if other != R::ROLE => (),
                 _ => return Err("adapter role already active".into()),
@@ -110,15 +116,23 @@ impl Network {
                 cmd.creation_flags(0x08000000);
             }
             let mut io = Transport::spawn(cmd, secrets, "network")?;
-            let reply = io.call(&request, CALL)?;
-            *slot = Some(Process {
+            let reply = match io.call(&request, CALL) {
+                Ok(reply) => reply,
+                Err(detail) => {
+                    drop(io);
+                    let _ = slot.check_release(exe, self.name());
+                    return Err(detail);
+                }
+            };
+            *slot = Slot::Active(Process {
+                helper: exe.to_owned(),
                 io,
                 owners: Owners::One(R::ROLE),
                 generation: Arc::new(()),
             });
             reply
         };
-        let p = slot.as_ref().ok_or("network process not started")?;
+        let p = slot.active().ok_or("network process not started")?;
         if R::ROLE == Role::WireGuard {
             self.ready.store(true, Ordering::Release);
         }
@@ -165,7 +179,7 @@ impl<R: Kind> Lease<R> {
     pub(super) fn exited(&self) -> bool {
         match self.network.process.try_lock() {
             Ok(mut slot) => slot
-                .as_mut()
+                .active()
                 .is_none_or(|p| !self.matches(p) || p.io.exited()),
             // Never block Forward's accept loop on an endpoint lookup.
             Err(TryLockError::WouldBlock) => false,
@@ -182,14 +196,20 @@ impl Lease<Capture> {
             .process
             .lock()
             .map_err(|_| "network owner unavailable")?;
-        if let Some(p) = slot.as_mut() {
+        if let Some(p) = slot.active() {
             if !self.matches(p) || !p.io.exited() {
                 return Err("adapter has another live owner; skipped cleanup".into());
             }
             self.network.revoke_wg();
-            slot.take();
+            slot.retire(self.name());
+        } else {
+            return Err("helper generation already retired; skipped cleanup".into());
         }
-        super::capture::Capture::remove_adapter(helper, self.name())
+        if matches!(*slot, Slot::Pending(_)) {
+            super::capture::Capture::remove_adapter(helper, self.name())?;
+            slot.check_release(helper, self.name())?;
+        }
+        Ok(())
     }
 }
 impl Lease<WireGuard> {
@@ -204,7 +224,7 @@ impl Lease<WireGuard> {
             .lock()
             .map_err(|_| "network owner unavailable")?;
         let p = slot
-            .as_mut()
+            .active()
             .filter(|p| self.matches(p))
             .ok_or("WG helper has stopped")?;
         self.network.ready.store(false, Ordering::Release);
@@ -224,7 +244,7 @@ impl<R: Kind> Drop for Lease<R> {
         let Ok(mut slot) = self.network.process.lock() else {
             return;
         };
-        let Some(p) = slot.as_mut().filter(|p| self.matches(p)) else {
+        let Some(p) = slot.active().filter(|p| self.matches(p)) else {
             return;
         };
         if R::ROLE == Role::WireGuard {
@@ -250,6 +270,6 @@ impl<R: Kind> Drop for Lease<R> {
         }
         // Final detach or uncertainty about detach: close before a new attach.
         self.network.revoke_wg();
-        slot.take();
+        slot.retire(self.name());
     }
 }

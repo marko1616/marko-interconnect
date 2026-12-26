@@ -1745,8 +1745,32 @@ impl Broker {
                 Err(r) => format!("Failed to start with new configuration: {e}; kept previous preferences, but restore failed: {r}"),
             });
         }
-        Ok(json!("Portable interconn-client is running (no Windows service installed)"))
+        self.forward_reply()
     }
+    // A live Forward thread proves neither a capture lease nor TUN readiness.
+    fn forward_reply(&self) -> Result<Value, String> {
+        if !self.forward.as_ref().is_some_and(Owned::running) {
+            return Err("Forward stopped during startup. Check Logs.".into());
+        }
+        let message = if !self.i()?.preferences.tun_enabled() {
+            "Local proxy only; TUN disabled in settings"
+        } else if self.live.lock().map_err(error)?.capture.is_some()
+            && self.capture_control.status()["phase"] == "running"
+        {
+            "Forward started with TUN capture and local proxy"
+        } else {
+            "Local proxy only; TUN not confirmed. Traffic may bypass the proxy. Check Logs."
+        };
+        Ok(json!(message))
+    }
+
+    fn stop_reply(&self, message: &str) -> Result<Value, String> {
+        if let Some(detail) = self.network.release_error() {
+            return Err(format!("{message}. {detail}"));
+        }
+        Ok(json!(message))
+    }
+
     fn control(&mut self, raw: Value) -> Result<Value, String> {
         let req = super::super::parse_request(&serde_json::to_vec(&raw).map_err(error)?)
             .map_err(error)?;
@@ -1756,13 +1780,14 @@ impl Broker {
                 let f_running = self.forward.as_ref().is_some_and(Owned::running);
                 let w_running = self.wg.as_ref().is_some_and(Owned::running);
                 let tun_enabled = i.preferences.tun_enabled();
+                let capture_status = self.capture_control.status();
                 let (tun_running, capture_adapter) = self
                     .live
                     .lock()
                     .ok()
                     .map(|l| {
                         (
-                            f_running && tun_enabled && l.capture.is_some(),
+                            f_running && tun_enabled && l.capture.is_some() && capture_status["phase"] == "running",
                             l.capture_adapter.clone().or_else(|| l.wg_adapter.clone()),
                         )
                     })
@@ -1787,7 +1812,8 @@ impl Broker {
                     "tun_enabled": tun_enabled,
                     "tun_running": tun_running,
                     "capture_adapter": capture_adapter,
-                    "capture_status": self.capture_control.status(),
+                    "capture_status": capture_status,
+                    "adapter_release_error": self.network.release_error(),
                     "refresh": self.refresh.snapshot(),
                     "wg_refresh": self.wg_refresh.snapshot(),
                     "portable": true,
@@ -1810,7 +1836,7 @@ impl Broker {
                     return Err("Start Forward with TUN enabled first".into());
                 }
                 self.capture_control.request_retry().map_err(error)?;
-                Ok(json!("TUN restart requested; mixed proxy and WireGuard stay running"))
+                Ok(json!("TUN restart requested; waiting for confirmation"))
             }
             Request::SetCaptureRetries { retries } => {
                 let limit = crate::v1::capture::RetryLimit::new(retries).ok_or("Capture retry limit must be 0-10")?;
@@ -1840,7 +1866,7 @@ impl Broker {
             Request::Topology => topology(&payload("marko-capture.exe")?),
             Request::Start => {
                 self.start()?;
-                Ok(json!("Portable interconn-client started"))
+                self.forward_reply()
             }
             Request::StartWg => {
                 self.start_wg()?;
@@ -1848,15 +1874,15 @@ impl Broker {
             }
             Request::StopForward => {
                 self.stop_forward()?;
-                Ok(json!("Forward stopped; portable WireGuard kept running"))
+                self.stop_reply("Forward stopped")
             }
             Request::StopWg => {
                 self.stop_wg()?;
-                Ok(json!("WireGuard stopped; Forward state unchanged"))
+                self.stop_reply("WireGuard stopped")
             }
             Request::StopAll => {
                 self.stop_all()?;
-                Ok(json!("Portable instance stopped; no Windows services or other folders were modified"))
+                self.stop_reply("Portable instance stopped")
             }
             Request::Configure {
                 preferences,
@@ -1985,6 +2011,9 @@ impl Broker {
                     return Err(format!(
                         "Candidate configuration failed: {e}; restored previous settings, restart result: {restored:?}"
                     ));
+                }
+                if was_f {
+                    return self.forward_reply();
                 }
                 let msg = if changed && was_w {
                     "Applied settings; WireGuard outer UDP was re-pinned in place without dropping the shared adapter"

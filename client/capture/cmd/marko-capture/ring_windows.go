@@ -249,8 +249,11 @@ func createRing(name string) (*ring, error) {
 	kind, _ := windows.UTF16PtrFromString("InterconnForward")
 	// Pin the SWD instance to the broker's random pre-creation receipt.
 	// WinTun 0.14.1 uses RequestedGUID as the software device instance ID.
-	h := strings.TrimPrefix(name, "Interconn-")
-	guid, err := windows.GUIDFromString(fmt.Sprintf("{%s-%s-%s-%s-%s}", h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+	requested, err := topology.SharedGUID(name)
+	if err != nil {
+		return nil, err
+	}
+	guid, err := windows.GUIDFromString(requested)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +379,15 @@ func uninstallWG(target topology.Adapter) error {
 	if err != nil {
 		return fmt.Errorf("read PnP identity: %w", err)
 	}
-	device := topology.PnPDevice{InstanceID: instance, WintunName: readDeviceStringProp(devInfo, match, &devpkeyWintunName), Description: readDeviceDesc(devInfo, match)}
+	wName, err := readDeviceStringProp(devInfo, match, &devpkeyWintunName)
+	if err != nil {
+		return fmt.Errorf("read DEVPKEY_Wintun_Name: %w", err)
+	}
+	desc, err := readDeviceDesc(devInfo, match)
+	if err != nil {
+		return err
+	}
+	device := topology.PnPDevice{InstanceID: instance, WintunName: wName, Description: desc}
 	if err := topology.CheckWGDevice(current, device, target.Guid); err != nil {
 		return err
 	}

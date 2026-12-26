@@ -48,6 +48,9 @@ tests/formal/                Python inputs, Rust observations and Lean contract 
 - On the Windows v1 TUN ingress (`client/src/v1/forward.rs`), `ProcessName` is an opaque validated type constructed only on the authenticated loopback `IngressSource::Tun` bridge (never on the public `Mixed` proxy listener).
 
 ### 2. Windows Portable Runtime Isolation (`client/src/v1/`)
+
+- **Shared adapter lifecycle** (portable): a vacant slot admits one process generation. A second role joins that generation. Detaching one of two roles keeps the owner; final detach serializes transport close and a bounded read-only release check. Two clean IP Helper / PnP observations return the slot to vacant. Timeouts, incomplete replies, a visible alias or requested GUID, or a present target devnode leave it pending. The next acquisition rechecks pending release before spawning. These checks do not authorize deletion. Recovery still requires independent evidence and re-verification.
+- **Desktop status**: command completion is not a capture assertion. Only a positive runtime capture flag with a running phase and enabled TUN permits the active TUN label. Unknown, interrupted, retrying and failed observations use a non-dismissible indicator independent of ordinary notifications and unsaved edits. This confirms runtime state, not packet delivery or fail-closed routing.
 - **Self-contained folder**: Everything lives relative to `interconn-client.exe` (`bin/` for binaries, `data/` for preferences, encrypted DPAPI session, `runtime.lock`, `runtime-state.json`, and rolling JSONL logs under `data/logs/`).
 - **Portable client: independent controls, one adapter**:
   - Forward runs a Rust policy forwarder, a local HTTP/SOCKS5 listener and an isolated `sing-box` core. None of these needs a virtual adapter by itself. The broker allocates a random `Interconn-<nonce>` name, not a device, before building the core configuration.

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn collect(mut child: Child, budget: Duration) -> Result<Output, String> {
+pub(in crate::v1) fn collect(mut child: Child, budget: Duration) -> Result<Output, String> {
     let (tx, rx) = mpsc::channel();
     let stdout = child.stdout.take().ok_or("probe stdout missing")?;
     let stderr = child.stderr.take().ok_or("probe stderr missing")?;

@@ -1,6 +1,10 @@
 package topology
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 const (
 	validInterconnName = "Interconn-9425bbf9d7cdceace9f8f6fba561e9ca"
@@ -215,5 +219,29 @@ func TestJournaledBrokenSharedDeviceAndNegativeControls(t *testing.T) {
 		if _, err := SelectOrphanForRemoval([]PnPDevice{x}, y); err == nil {
 			t.Fatalf("unsafe target accepted: %+v %+v", x, y)
 		}
+	}
+}
+
+func TestOrphanReadErrorsAreNotAbsenceOrPermissionToDelete(t *testing.T) {
+	check := OrphanCheck{TargetName: validInterconnName, InTopologyStale: true, OwnedRecordAdapter: validInterconnName}
+	const pinned = `SWD\WINTUN\{9425BBF9-D7CD-CEAC-E9F8-F6FBA561E9CA}`
+	good := PnPDevice{InstanceID: pinned, WintunName: validInterconnName, Description: "InterconnForward Tunnel"}
+	denied := errors.New("Access denied (5)")
+	for _, test := range []struct {
+		device PnPDevice
+		code   string
+	}{
+		{PnPDevice{InstanceID: pinned, NameError: denied}, "name_unreadable"},
+		{PnPDevice{InstanceID: wg0ID, NameError: denied}, "name_unreadable"},
+		{PnPDevice{InstanceID: pinned, WintunName: "different"}, "identity_changed"},
+		{PnPDevice{InstanceID: pinned, WintunName: validInterconnName, DescriptionError: denied}, "description_unreadable"},
+	} {
+		_, err := SelectOrphanForRemoval([]PnPDevice{test.device}, check)
+		if OrphanErrorCode(err) != test.code || (test.code != "identity_changed" && !strings.Contains(err.Error(), denied.Error())) {
+			t.Fatalf("expected %s with reason, got %v", test.code, err)
+		}
+	}
+	if _, err := SelectOrphanForRemoval([]PnPDevice{{InstanceID: wg0ID, NameError: denied}, good}, check); err != nil {
+		t.Fatalf("unrelated Wintun blocked verified device: %v", err)
 	}
 }

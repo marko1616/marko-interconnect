@@ -5,7 +5,7 @@ mod supervision;
 #[cfg(any(windows, test))]
 mod json_boundary;
 #[cfg(any(windows, test))]
-mod probe;
+pub(super) mod probe;
 pub use contract::{
     Credentials, MixedListenerConfig, Mode, ObservedProcess, PortableBrokerStage, Preferences,
     ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, RefreshRoute, Request, RuntimeState,

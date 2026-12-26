@@ -13,13 +13,15 @@ const CRNoSuchDevNode uint32 = 0x0000000D
 // PnPDevice represents read-only Windows SetupAPI + Configuration Manager
 // evidence for a Net-class SWD\WINTUN\* PnP device instance.
 type PnPDevice struct {
-	InstanceID   string `json:"instance_id"`
-	WintunName   string `json:"wintun_name"`
-	Description  string `json:"description"`
-	Present      bool   `json:"present"`
-	Started      bool   `json:"started"`
-	Problem      bool   `json:"problem"`
-	DevNodeError uint32 `json:"devnode_error,omitempty"`
+	NameError        error  `json:"-"`
+	DescriptionError error  `json:"-"`
+	InstanceID       string `json:"instance_id"`
+	WintunName       string `json:"wintun_name"`
+	Description      string `json:"description"`
+	Present          bool   `json:"present"`
+	Started          bool   `json:"started"`
+	Problem          bool   `json:"problem"`
+	DevNodeError     uint32 `json:"devnode_error,omitempty"`
 }
 
 // OrphanCheck bundles topology, process, ownership, and post-UAC pinning inputs
@@ -116,6 +118,13 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 		}
 	}
 
+	// Prefer the pinned instance for diagnostics only. Never authorize
+	// removal by GUID without the existing product and name checks.
+	pinned := check.ExpectedInstanceID
+	if guid, err := SharedGUID(check.TargetName); err == nil && pinned == "" && check.OwnedRecordAdapter == check.TargetName {
+		pinned = `SWD\WINTUN\` + guid
+	}
+	var unreadable error
 	var (
 		matches           []PnPDevice
 		nonProductMatches []string
@@ -125,8 +134,21 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 		if !IsSWDWintunInstanceID(d.InstanceID) {
 			continue
 		}
-		if d.WintunName != check.TargetName {
+		if d.NameError != nil {
+			unreadable = &OrphanError{Code: "name_unreadable", Message: fmt.Sprintf("incomplete PnP inventory: DEVPKEY_Wintun_Name: %v", d.NameError)}
+			if strings.EqualFold(d.InstanceID, pinned) {
+				return PnPDevice{}, &OrphanError{Code: "name_unreadable", Message: fmt.Sprintf("cannot verify DEVPKEY_Wintun_Name on %s: %v", pinned, d.NameError)}
+			}
 			continue
+		}
+		if d.WintunName != check.TargetName {
+			if strings.EqualFold(d.InstanceID, pinned) {
+				return PnPDevice{}, &OrphanError{Code: "identity_changed", Message: fmt.Sprintf("DEVPKEY_Wintun_Name mismatch on %s; refusing deletion", pinned)}
+			}
+			continue
+		}
+		if d.DescriptionError != nil {
+			return PnPDevice{}, &OrphanError{Code: "description_unreadable", Message: fmt.Sprintf("cannot verify description for %s: %v", d.InstanceID, d.DescriptionError)}
 		}
 		if strings.TrimSpace(d.Description) != expectedDesc {
 			nonProductMatches = append(nonProductMatches, fmt.Sprintf("%s (desc=%q)", d.InstanceID, d.Description))
@@ -161,6 +183,9 @@ func SelectOrphanForRemoval(devices []PnPDevice, check OrphanCheck) (PnPDevice, 
 				Code:    "non_product_device",
 				Message: fmt.Sprintf("device(s) matching %q do not have product description %q: %s; refusing deletion", check.TargetName, expectedDesc, strings.Join(nonProductMatches, ", ")),
 			}
+		}
+		if unreadable != nil {
+			return PnPDevice{}, unreadable
 		}
 		return PnPDevice{}, &OrphanError{
 			Code:    "zero_match",

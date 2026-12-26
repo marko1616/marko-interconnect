@@ -3,11 +3,12 @@
 use super::{Arc, Mutex, Transport};
 pub(in crate::v1) struct Network {
     pub(super) name: String,
-    pub(super) process: Mutex<Option<Process>>,
+    pub(super) process: Mutex<Slot>,
     pub(super) wg_epoch: Mutex<Arc<()>>,
     pub(super) ready: std::sync::atomic::AtomicBool,
 }
 pub(super) struct Process {
+    pub(super) helper: std::path::PathBuf,
     pub(super) io: Transport,
     pub(super) owners: Owners,
     pub(super) generation: Arc<()>,
@@ -33,3 +34,10 @@ pub(in crate::v1) struct Lease<R: Kind> {
 }
 pub(in crate::v1) enum WireGuard {}
 pub(in crate::v1) enum Capture {}
+
+/// Only Vacant allows spawning a new generation. Pending holds no live transport.
+pub(super) enum Slot {
+    Vacant,
+    Active(Process),
+    Pending(String),
+}

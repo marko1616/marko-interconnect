@@ -3,6 +3,8 @@
 
 mod backend;
 mod chart;
+mod forward_state;
+use model::ForwardState;
 mod model;
 mod overlay_scrollable;
 mod theme;
@@ -115,6 +117,7 @@ enum Message {
     ToggleServiceMode(bool),
     DismissBanner,
     ToggleDetails,
+    ToggleForwardDetails,
     CopyDetails,
     RestartCapture,
     SetCaptureRetries(u8),
@@ -211,7 +214,8 @@ struct InterconnApp {
     wg_configured: bool,
     forward_running: bool,
     wg_running: bool,
-    tun_running: bool,
+    forward_state: ForwardState,
+    discard_status: bool,
     mixed_running: bool,
     active_listen_addr: String,
     active_port: u16,
@@ -292,10 +296,11 @@ struct InterconnApp {
     next_poll: Option<Instant>,
     lock_failures: u32,
     capture_phase: String,
-    capture_detail: String,
     capture_retries: u8,
     capture_attempts: u64,
     details_open: bool,
+    forward_details_open: bool,
+    forward_detail: String,
     log_viewport: ListViewport,
     log_rows: Vec<usize>,
     traffic_rows: Vec<(usize, String)>,
@@ -333,7 +338,8 @@ impl InterconnApp {
             wg_configured: false,
             forward_running: false,
             wg_running: false,
-            tun_running: false,
+            forward_state: ForwardState::Checking,
+            discard_status: false,
             mixed_running: false,
             active_listen_addr: draft.mixed.listen_addr.clone(),
             active_port: draft.mixed.port,
@@ -411,10 +417,11 @@ impl InterconnApp {
             next_poll: None,
             lock_failures: 0,
             capture_phase: String::new(),
-            capture_detail: String::new(),
             capture_retries: 3,
             capture_attempts: 0,
             details_open: false,
+            forward_details_open: false,
+            forward_detail: String::new(),
             log_viewport: ListViewport::default(),
             log_rows: Vec::new(),
             traffic_rows: Vec::new(),
@@ -536,7 +543,14 @@ impl InterconnApp {
         )
     }
 
+    fn invalidate_forward(&mut self) {
+        // Single-flight status requests made before a mutation cannot certify its result.
+        self.discard_status = self.status_started.is_some();
+        self.forward_state = ForwardState::Checking;
+    }
+
     fn start_recover(&mut self) -> Task<Message> {
+        self.invalidate_forward();
         let slot = Arc::clone(&self.broker);
         self.busy_label = Some("Running crash & leftover recovery...".into());
         self.last_action = Some(("recover".into(), json!({}), "recover".into()));
@@ -601,6 +615,9 @@ impl InterconnApp {
         kind: &str,
         elevate: bool,
     ) -> Task<Message> {
+        if matches!(kind, "changed" | "install" | "capture-debug") {
+            self.invalidate_forward();
+        }
         if kind == "status" {
             if self.status_started.is_some() || self.switching_mode || self.closing ||
                 self.next_poll.is_some_and(|t| Instant::now() < t)
@@ -644,10 +661,11 @@ impl InterconnApp {
     }
 
     fn title(&self) -> String {
-        if self.service_mode {
-            "Interconn — Windows Service".into()
+        let mode = if self.service_mode { "Windows Service" } else { "Portable" };
+        if self.installed {
+            format!("Interconn — {} — {mode}", self.forward_label(self.palette()).0)
         } else {
-            "Interconn — Portable".into()
+            format!("Interconn — {mode}")
         }
     }
 
@@ -657,7 +675,7 @@ impl InterconnApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let close = iced::window::close_requests().map(Message::CloseRequested);
-        if (self.installed && !self.editing_credentials || self.lock_notice.is_some()) && !self.closing {
+        if (self.installed || self.lock_notice.is_some()) && !self.closing {
             let interval = if self.forward_running {
                 Duration::from_secs(1)
             } else {
@@ -1263,6 +1281,10 @@ impl InterconnApp {
                 self.details_open = false;
                 Task::none()
             }
+            Message::ToggleForwardDetails => {
+                self.forward_details_open = !self.forward_details_open;
+                Task::none()
+            }
             Message::ToggleDetails => { self.details_open = !self.details_open; Task::none() }
             Message::CopyDetails => iced::clipboard::write(self.details_text().to_owned()),
             Message::ViewportChanged(kind, y, height) => {
@@ -1327,6 +1349,9 @@ impl InterconnApp {
                 self.spawn_oneshot("debug-kill", json!({"pids": pids}), "debug-kill")
             }
             Message::PollTick => {
+                if self.status_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    self.forward_state = ForwardState::Unknown;
+                }
                 if self.busy_label.is_some() || self.closing {
                     return Task::none();
                 }
@@ -1393,6 +1418,16 @@ impl InterconnApp {
         result: Result<BackendReply, String>,
     ) -> Task<Message> {
         let status_elapsed = if kind == "status" { self.status_started.take().map(|t| t.elapsed()) } else { None };
+        if kind == "status" && std::mem::take(&mut self.discard_status) {
+            if self.busy_label.is_none() {
+                return self.update(Message::PollTick);
+            }
+            return Task::none();
+        }
+        if matches!(kind.as_str(), "status" | "changed" | "install" | "capture-debug" | "recover")
+            && !matches!(&result, Ok(reply) if reply.ok) {
+            self.forward_state = ForwardState::Unknown;
+        }
         if kind == "switch-service" {
             self.switching_mode = false;
             if result.is_err() { self.broker.suspend(false); }
@@ -1402,6 +1437,7 @@ impl InterconnApp {
                 self.connected_preview = false;
                 self.editing_credentials = false;
                 self.forward_running = false;
+                self.forward_state = ForwardState::Checking;
                 self.clear_throughput();
                 self.wg_running = false;
                 self.lock_notice = None;
@@ -1485,6 +1521,9 @@ impl InterconnApp {
                 self.installed = v["installed"].as_bool().unwrap_or(false);
                 self.recovery_json = v["recovery"].clone();
                 self.recovery_needed = self.recovery_json["needed"].as_bool().unwrap_or(false);
+                if self.recovery_needed {
+                    self.forward_state = ForwardState::Unknown;
+                }
                 let top = &v["topology"];
                 self.elevated_probe_done = top["probe"]["elevated"].as_bool().unwrap_or(false);
                 self.candidates = parse_candidates(top);
@@ -1668,11 +1707,8 @@ impl InterconnApp {
                 self.proxy_pass.clear();
                 self.dirty = false;
                 self.recovery_needed = false;
-                self.banner = Some((
-                    BannerKind::Success,
-                    "Interconn Started".into(),
-                    "Runtime initialized and active.".into(),
-                ));
+                self.invalidate_forward();
+                self.banner = None;
                 return self.spawn_portable_or_service(
                     "control",
                     json!({"op": "status"}),
@@ -1714,6 +1750,7 @@ impl InterconnApp {
                 self.connected_preview = false;
                 self.editing_credentials = false;
                 self.forward_running = false;
+                self.forward_state = ForwardState::Checking;
                 self.clear_throughput();
                 self.wg_running = false;
                 self.nodes = None;
@@ -1729,7 +1766,7 @@ impl InterconnApp {
             "status" => {
                 if v["auto_restored"]==true {
                     self.push_local_log(LogLevel::Info,"gui","runtime.restored","Session Guardian restored the previous network roles");
-                    self.banner=Some((BannerKind::Info,"Recovered".into(),"Previous network roles restored. Existing connections may need to reconnect.".into()));
+                    self.banner = Some((BannerKind::Info, "Runtime restarted".into(), "Existing connections may need to reconnect.".into()));
                 }
                 if self.status_failure.take().is_some() {
                     self.push_local_log(LogLevel::Info, "gui", "status.recovered", "Status queries are responding again");
@@ -1844,7 +1881,9 @@ impl InterconnApp {
                 self.nodes = None;
                 if let Some(msg) = v.as_str() {
                     self.push_local_log(LogLevel::Info, "gui", &action, msg);
-                    self.banner = Some((BannerKind::Success, "Applied".into(), msg.to_owned()));
+                    if kind != "changed" {
+                        self.banner = Some((BannerKind::Info, "Command reply".into(), msg.to_owned()));
+                    }
                 }
                 if self.resume_after_configure {
                     self.resume_after_configure = false;
@@ -1887,9 +1926,18 @@ impl InterconnApp {
                     .as_bool()
                     .unwrap_or_else(|| prefs["mode"].as_str() == Some("capture"))
             });
-        self.tun_running = v["tun_running"]
-            .as_bool()
-            .unwrap_or(self.forward_running && tun_enabled);
+        self.forward_state = ForwardState::observe(v);
+        self.forward_detail = match self.forward_state {
+            ForwardState::CaptureBlocked | ForwardState::ReleasePending =>
+                v["adapter_release_error"].as_str().unwrap_or_default().to_owned(),
+            ForwardState::CaptureFailed | ForwardState::Attaching =>
+                [v["capture_status"]["detail"].as_str(), v["capture_diagnostic"].as_str()]
+                    .into_iter().flatten().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        if self.forward_detail.is_empty() {
+            self.forward_details_open = false;
+        }
         self.mixed_running = v["mixed_running"].as_bool().unwrap_or(self.forward_running);
         self.capture_adapter = v["capture_adapter"].as_str().unwrap_or("").to_owned();
         self.forward_refresh = RefreshState::parse(&v["refresh"]);
@@ -1900,22 +1948,9 @@ impl InterconnApp {
             }
         }
         let capture = &v["capture_status"];
-        let previous_capture_phase = std::mem::replace(&mut self.capture_phase, capture["phase"].as_str().unwrap_or("").to_owned());
-        self.capture_detail = capture["detail"].as_str().unwrap_or("").to_owned();
+        self.capture_phase = capture["phase"].as_str().unwrap_or("").to_owned();
         self.capture_retries = capture["retries"].as_u64().unwrap_or(3) as u8;
         self.capture_attempts = capture["attempts"].as_u64().unwrap_or(0);
-        if self.capture_phase == "running" && self.banner.as_ref().is_some_and(|(_, t, _)| t == "TUN Capture Stopped") {
-            self.banner = None;
-            self.details_open = false;
-        }
-        if self.capture_phase == "stopped" && previous_capture_phase != "stopped" && !self.capture_detail.is_empty()
-            && self.banner.as_ref().is_none_or(|(_, t, _)| t == "TUN Capture Stopped")
-        {
-            let detail = v["capture_diagnostic"].as_str().unwrap_or("See data/logs/proc for capture stderr.");
-            self.banner = Some((BannerKind::Warning, "TUN Capture Stopped".into(),
-                format!("{}\n{detail}", self.capture_detail)));
-
-        }
         let addr = v["listen_addr"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1939,7 +1974,7 @@ impl InterconnApp {
         self.active_allow_lan = lan;
         self.active_auth_req = auth;
 
-        if !self.dirty {
+        if !self.dirty && !self.editing_credentials {
             if let Some(prof) = prefs["profile"].as_str() {
                 if !prof.is_empty() {
                     self.selected_profile = prof.to_owned();
@@ -2204,14 +2239,7 @@ impl InterconnApp {
     }
 
     fn view_sidebar(&self, p: Palette) -> Element<'_, Message> {
-        let dot_color = if self.forward_running {
-            p.success
-        } else if self.busy_label.is_some() {
-            p.warning
-        } else {
-            p.text_muted
-        };
-
+        let (_, dot_color) = self.forward_label(p);
         let header = column![
             row![
                 container(Space::new(10, 10)).style(theme::status_dot(dot_color)),
@@ -2310,6 +2338,11 @@ impl InterconnApp {
     fn view_dynamic_banners(&self, p: Palette) -> Option<Element<'_, Message>> {
         let mut stack = column![].spacing(8);
         let mut any = false;
+
+        if let Some(notice) = self.forward_warning(p) {
+            stack = stack.push(notice);
+            any = true;
+        }
 
         if let Some(ref busy) = self.busy_label {
             any = true;
@@ -2438,10 +2471,7 @@ impl InterconnApp {
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
             let summary = summarize(body);
             if matches!(kind, BannerKind::Danger | BannerKind::Warning) {
-                if title == "TUN Capture Stopped" {
-                    actions = actions.push(button(text("Restart TUN").size(12))
-                        .style(theme::secondary_btn(p)).on_press(Message::RestartCapture));
-                } else if self.last_action.is_some() {
+                if self.last_action.is_some() {
                     actions = actions.push(button(text("Retry").size(12))
                         .padding(Padding::from([5, 10])).style(theme::secondary_btn(p)).on_press(Message::RetryLast));
                 }
@@ -2801,21 +2831,7 @@ impl InterconnApp {
     // PAGE 1: DASHBOARD (Clean Happy Path Control Center)
     // -------------------------------------------------------------------------
     fn view_dashboard(&self, p: Palette) -> Element<'_, Message> {
-        let state_label = if self.forward_running {
-            if self.tun_running {
-                "Running · TUN Capture + Local Proxy"
-            } else {
-                "Running · Local HTTP/SOCKS5 Proxy"
-            }
-        } else {
-            "Stopped"
-        };
-        let state_color = if self.forward_running {
-            p.success
-        } else {
-            p.text_muted
-        };
-
+        let (state_label, state_color) = self.forward_label(p);
         // State-driven primary CTA (never mix Start with 3 Stops!)
         let mut primary_controls = row![].spacing(8).align_y(Alignment::Center);
         let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress)

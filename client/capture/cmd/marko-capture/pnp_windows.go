@@ -95,25 +95,35 @@ func queryDevNodeState(devInst windows.DEVINST) (present bool, started bool, pro
 	return false, false, false, code
 }
 
-func readDeviceStringProp(devInfo windows.DevInfo, devData *windows.DevInfoData, key *windows.DEVPROPKEY) string {
+func readDeviceStringProp(devInfo windows.DevInfo, devData *windows.DevInfoData, key *windows.DEVPROPKEY) (string, error) {
 	val, err := windows.SetupDiGetDeviceProperty(devInfo, devData, key)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	s, _ := val.(string)
-	return strings.TrimSpace(s)
+	text, ok := val.(string)
+	if !ok {
+		return "", fmt.Errorf("expected string, got %T", val)
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("empty property")
+	}
+	return strings.TrimSpace(text), nil
 }
 
-func readDeviceDesc(devInfo windows.DevInfo, devData *windows.DevInfoData) string {
-	if s := readDeviceStringProp(devInfo, devData, &devpkeyDeviceDesc); s != "" {
-		return s
+func readDeviceDesc(devInfo windows.DevInfo, devData *windows.DevInfoData) (string, error) {
+	s, primary := readDeviceStringProp(devInfo, devData, &devpkeyDeviceDesc)
+	if primary == nil {
+		return s, nil
 	}
 	val, err := windows.SetupDiGetDeviceRegistryProperty(devInfo, devData, windows.SPDRP_DEVICEDESC)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("DEVPKEY_Device_DeviceDesc: %v; SPDRP_DEVICEDESC: %w", primary, err)
 	}
-	s, _ := val.(string)
-	return strings.TrimSpace(s)
+	text, ok := val.(string)
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("DEVPKEY_Device_DeviceDesc: %v; invalid SPDRP_DEVICEDESC (%T)", primary, val)
+	}
+	return strings.TrimSpace(text), nil
 }
 
 // enumerateWintunPnPDevices enumerates all Net-class SWD\WINTUN\* devices,
@@ -135,14 +145,19 @@ func enumerateWintunPnPDevices() ([]topology.PnPDevice, error) {
 			return nil, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
 		}
 		instanceID, err := windows.SetupDiGetDeviceInstanceId(devInfo, devData)
-		if err != nil || !topology.IsSWDWintunInstanceID(instanceID) {
+		if err != nil {
+			return nil, fmt.Errorf("SetupDiGetDeviceInstanceId (Net/SWD entry %d): %w", i, err)
+		}
+		if !topology.IsSWDWintunInstanceID(instanceID) {
 			continue
 		}
 		present, started, problem, cr := queryDevNodeState(devData.DevInst)
+		wName, nameErr := readDeviceStringProp(devInfo, devData, &devpkeyWintunName)
+		desc, descErr := readDeviceDesc(devInfo, devData)
 		out = append(out, topology.PnPDevice{
-			InstanceID:   instanceID,
-			WintunName:   readDeviceStringProp(devInfo, devData, &devpkeyWintunName),
-			Description:  readDeviceDesc(devInfo, devData),
+			InstanceID: instanceID,
+			WintunName: wName, NameError: nameErr,
+			Description: desc, DescriptionError: descErr,
 			Present:      present,
 			Started:      started,
 			Problem:      problem,
@@ -228,12 +243,21 @@ func uninstallSinglePnPDevice(expected topology.PnPDevice) (bool, error) {
 			return false, fmt.Errorf("SetupDiEnumDeviceInfo(%d): %w", i, err)
 		}
 		instanceID, err := windows.SetupDiGetDeviceInstanceId(devInfo, devData)
-		if err != nil || !strings.EqualFold(instanceID, expected.InstanceID) {
+		if err != nil {
+			return false, fmt.Errorf("verify SetupDiGetDeviceInstanceId (Net/SWD entry %d): %w", i, err)
+		}
+		if !strings.EqualFold(instanceID, expected.InstanceID) {
 			continue
 		}
 		// Final pre-uninstall re-verification on the exact devData handle.
-		wName := readDeviceStringProp(devInfo, devData, &devpkeyWintunName)
-		desc := readDeviceDesc(devInfo, devData)
+		wName, err := readDeviceStringProp(devInfo, devData, &devpkeyWintunName)
+		if err != nil {
+			return false, fmt.Errorf("verify DEVPKEY_Wintun_Name for %s: %w", instanceID, err)
+		}
+		desc, err := readDeviceDesc(devInfo, devData)
+		if err != nil {
+			return false, fmt.Errorf("verify description for %s: %w", instanceID, err)
+		}
 		_, started, problem, cr := queryDevNodeState(devData.DevInst)
 		if wName != expected.WintunName || desc != expected.Description || started != expected.Started || cr != expected.DevNodeError || problem != expected.Problem {
 			return false, fmt.Errorf("device %s state/identity changed immediately before uninstall (name=%q desc=%q started=%v)", instanceID, wName, desc, started)
@@ -389,5 +413,43 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 		RemovedInstanceID: selected.InstanceID,
 		NeedReboot:        false,
 		StillInStale:      false,
+	}
+}
+
+// Bounded observation only. The broker also imposes a hard child deadline.
+// Two consecutive clean samples prevent a single empty observation from
+// releasing the barrier during a PnP transition.
+func verifyRelease(name string) error {
+	if _, err := topology.SharedGUID(name); err != nil {
+		return err
+	}
+	lease, err := reserveWG(name)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(lease)
+	deadline := time.Now().Add(2 * time.Second)
+	clean := false
+	for {
+		rows, err := adapterRows()
+		if err != nil {
+			return err
+		}
+		devices, err := enumerateWintunPnPDevices()
+		if err != nil {
+			return err
+		}
+		err = topology.CheckRelease(name, rows, devices)
+		if err == nil && clean {
+			return nil
+		}
+		clean = err == nil
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			return errors.New("adapter disappearance not yet stable")
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
 }

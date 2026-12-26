@@ -102,6 +102,14 @@ func run(input *bufio.Reader) error {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--verify-release" {
+		if err := verifyRelease(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("released")
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--topology" {
 		r, e := discover()
 		if e != nil {
