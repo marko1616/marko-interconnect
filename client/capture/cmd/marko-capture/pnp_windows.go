@@ -450,6 +450,11 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 		}
 		stillStale, _ = topologyFlagsFor(inv, name)
 	}
+	// We already own the reservation. Never try to uninstall an empty
+	// interface row again after a verified, completed PnP removal.
+	if stillStale && !present && strings.EqualFold(selected.InstanceID, pinnedWintunID(name)) && shadowWhileReserved(name) {
+		stillStale = false
+	}
 	if stillStale || present {
 		return orphanRemoveReport{
 			OK:                false,
@@ -475,36 +480,28 @@ func removeOrphanCapture(name, expectedInstanceID, ownedRecord string) orphanRem
 // Bounded observation only. The broker also imposes a hard child deadline.
 // Two consecutive clean samples prevent a single empty observation from
 // releasing the barrier during a PnP transition.
-func verifyRelease(name string) error {
+func verifyRelease(name string) (string, error) {
 	if _, err := topology.SharedGUID(name); err != nil {
-		return err
+		return "", err
 	}
 	lease, err := reserveWG(name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer windows.CloseHandle(lease)
 	deadline := time.Now().Add(2 * time.Second)
-	clean := false
+	var window topology.ReleaseWindow
 	for {
-		rows, err := adapterRows()
-		if err != nil {
-			return err
+		proof, err := releaseSample(name)
+		expired := time.Now().After(deadline)
+		if state := window.Observe(proof, err, expired); state != "" {
+			return state, nil
 		}
-		devices, _, err := enumerateWintunPnPDevices(pinnedWintunID(name))
-		if err != nil {
-			return err
-		}
-		err = topology.CheckRelease(name, rows, devices)
-		if err == nil && clean {
-			return nil
-		}
-		clean = err == nil
-		if time.Now().After(deadline) {
+		if expired {
 			if err != nil {
-				return err
+				return "", err
 			}
-			return errors.New("adapter disappearance not yet stable")
+			return "", errors.New("adapter disappearance not yet stable")
 		}
 		time.Sleep(150 * time.Millisecond)
 	}

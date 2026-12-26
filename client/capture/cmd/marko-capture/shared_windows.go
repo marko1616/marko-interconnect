@@ -17,6 +17,7 @@ import (
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"marko.local/capture"
 	"marko.local/capture/shared"
+	"marko.local/capture/topology"
 	"marko.local/capture/wgengine"
 )
 
@@ -100,6 +101,7 @@ func (s *sharedSession) Start(ctx context.Context, raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("inspect capture addresses: %w", err)
 	}
+	inv.classifyShadows(s.name)
 	for _, n := range inv.Stale {
 		if !strings.EqualFold(n, s.name) {
 			return fmt.Errorf("another capture adapter %s exists; run Recover before starting", n)
@@ -143,10 +145,24 @@ func openShared(name string) (*ring, error) {
 	if err != nil {
 		return nil, err
 	}
+	inv.classifyShadows(name)
+	if len(inv.Detached) >= shadowLimit {
+		return nil, fmt.Errorf("Windows still lists %d detached interfaces; restart Windows before creating more", len(inv.Detached))
+	}
+	if len(inv.Collision) > 0 {
+		return nil, errors.New("capture address collision; verify uplink and existing tunnels")
+	}
+	guid, err := topology.SharedGUID(name)
+	if err != nil {
+		return nil, err
+	}
 	for _, a := range inv.Adapters {
-		if strings.EqualFold(a.Name, name) {
+		if strings.EqualFold(a.Name, name) || strings.EqualFold(a.Guid, guid) {
 			return nil, errors.New("shared adapter name is in use; recover the previous session first")
 		}
+	}
+	if len(inv.Stale) > 0 {
+		return nil, fmt.Errorf("unresolved capture adapter %s; stop both roles and run Recover", inv.Stale[0])
 	}
 	ring, err := createRing(name)
 	if err != nil {

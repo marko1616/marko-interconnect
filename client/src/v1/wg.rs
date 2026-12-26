@@ -320,15 +320,17 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         // Graceful close removes the adapter; `Running` kills the process if it hangs.
-        if !self.exited()
-            && self
-                .call(&json!({"op": "close"}), Duration::from_secs(10))
-                .is_ok()
-        {
-            let until = Instant::now() + Duration::from_secs(5);
-            while !self.exited() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        if self.exited() {
+            return;
+        }
+        if let Err(reason) = self.call(&json!({"op": "close"}), Duration::from_secs(10)) {
+            super::diagnostics::event("WARN", "network", "close.failed", reason);
+        }
+        // Even a negative reply may precede WintunCloseAdapter. Give the
+        // helper time to return rather than immediately terminating it.
+        let until = Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.0.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

@@ -94,7 +94,9 @@ fn live_adapter_names(t: &Value) -> Vec<String> {
     if let Some(arr) = t["adapters"].as_array() {
         for a in arr {
             if let Some(n) = a["name"].as_str() {
-                names.push(n.to_owned());
+                if !super::super::supervision::detached_row(t, a) {
+                    names.push(n.to_owned());
+                }
             }
         }
     }
@@ -558,6 +560,10 @@ fn reconcile_dead(nonce: &str, adapter: &str, user: &UserFiles) -> Result<(), St
     }
     if let Some(name) = st.capture_adapter.as_deref() {
         let t = settled_inventory(Some(name))?;
+        if t["adapters"].as_array().is_some_and(|rows| rows.iter().any(|a|
+            a["name"] == name && super::super::supervision::detached_row(&t, a))) {
+            guardian::record(user, "adapter.detached", json!({"generation":nonce,"adapter":name}));
+        }
         if live_adapter_names(&t)
             .iter()
             .any(|a| a.eq_ignore_ascii_case(name))
@@ -764,6 +770,9 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
         }));
     }
     if !plan.needed && orphan_targets.is_empty() && inspect_only.is_empty() {
+        if t["detached"].as_array().is_some_and(|rows| rows.len() >= 4) {
+            refusals.push("Windows retains four inactive interfaces. Restart Windows before starting TUN.".into());
+        }
         if !refusals.is_empty() {
             return Ok(json!({
                 "cleaned": [],
@@ -781,7 +790,10 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
             "remaining": [],
             "preserved": plan.preserves,
             "ready_to_start": true,
-            "summary": "Instance is already clean; nothing to recover. Ready to start.",
+            "detached": t["detached"],
+            "summary": if t["detached"].is_array() {
+                "Windows still lists an inactive interface without a device or network configuration. Left it in place; a new adapter will be used."
+            } else { "Instance is already clean; nothing to recover. Ready to start." },
         }));
     }
 
@@ -874,6 +886,9 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
         })
         .map(|x| x.label.clone())
         .collect();
+    if t_after["detached"].as_array().is_some_and(|rows| rows.len() >= 4) {
+        remaining.push("Windows retains four inactive interfaces. Restart Windows before starting TUN.".into());
+    }
     for stale in post_stale {
         remaining.push(format!("Still present in startup inventory: {stale}"));
     }
@@ -930,7 +945,10 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
         "preserved": plan.preserves,
         "need_reboot": false,
         "ready_to_start": true,
-        "summary": "Recovery succeeded. Verified orphaned capture device(s) no longer appear in startup stale inventory; preferences, credentials, and WireGuard were preserved. Ready to start.",
+        "detached": t_after["detached"],
+        "summary": if t_after["detached"].is_array() {
+            "Recovery ready. Inactive Windows interface records were retained; a new adapter will be used."
+        } else { "Recovery succeeded. No blocking capture devices remain. Ready to start." },
     }))
 }
 
@@ -1121,10 +1139,19 @@ impl Owned {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
     fn stop(&mut self) -> Result<(), String> {
+        let finished = self.thread.as_ref().is_some_and(|t| t.is_finished());
         self.stop.store(true, Ordering::Release);
         crate::v1::udp::wake_all();
         if let Some(t) = self.thread.take() {
-            t.join().map_err(|_| "owned runtime panic".to_string())??;
+            let result = t.join().map_err(|_| "owned runtime panic".to_string())?;
+            if let Err(e) = result {
+                if !super::super::supervision::prior_failure(finished, &e) {
+                    return Err(e);
+                }
+                diagnostics::event("WARN", "broker", "supervisor.previous_failure",
+                    if e == "WireGuard engine exited" { "WireGuard engine had exited".into() }
+                    else { "Supervisor failed before stop; checking resource release independently".into() });
+            }
         }
         Ok(())
     }
@@ -1258,6 +1285,7 @@ impl Broker {
         } else {
             Ok(())
         };
+        self.capture_control.reset();
         if res.is_ok() {
             let mut live = self.live.lock().map_err(error)?;
             live.core = None;
@@ -1326,20 +1354,20 @@ impl Broker {
         }
         self.require_admin()?;
         let source = source(i)?;
-        if source.catalog_detail()?.device_id != i.device {
+        if source.catalog_detail().map_err(|e| format!("fetch catalog: {e}"))?.device_id != i.device {
             return Err("API device mismatch".into());
         }
-        let WireGuard::Configured(c) = source.wireguard_detail()? else {
+        let WireGuard::Configured(c) = source.wireguard_detail().map_err(|e| format!("fetch WG profile: {e}"))? else {
             return Ok(());
         };
         let config = c.config().clone();
-        let b = Arc::new(self.bound()?);
+        let b = Arc::new(self.bound().map_err(|e| format!("bind uplink: {e}"))?);
         crate::v1::egress::check_wg_families(&config, b.name(), b.families())?;
         // WireGuard is isolated from Forward profiles; never block WG startup on
         // Forward policy/dial validation or Forward DoH probes.
-        let spec_check = crate::v1::wg::WgSpec::from_projection(&config)?;
+        let spec_check = crate::v1::wg::WgSpec::from_projection(&config).map_err(|e| format!("validate WG profile: {e}"))?;
         drop(spec_check);
-        let mut t = topology(&payload("marko-capture.exe")?)?;
+        let mut t = topology(&payload("marko-capture.exe")?).map_err(|e| format!("inspect adapters: {e}"))?;
         // Legacy wg0 collision / verified orphan migration only. New sessions use the shared NIC.
         let own_pids: Vec<u32> = self
             .live
@@ -1393,7 +1421,7 @@ impl Broker {
                             "WireGuard adapter '{name}' (ifIndex={idx}): {e}"
                         ));
                     }
-                    t = topology(&payload("marko-capture.exe")?)?;
+                    t = topology(&payload("marko-capture.exe")?).map_err(|e| format!("inspect adapters: {e}"))?;
                     if let Some(still) = t["adapters"]
                         .as_array()
                         .and_then(|arr| arr.iter().find(|a| a["name"] == name))
@@ -1612,9 +1640,10 @@ impl Broker {
         capture_control.reset();
         let b = b.for_portable(self.wg_receipt.clone());
         self.forward = Some(spawn(move |stop, ready| {
-            struct ClearForward(Arc<Mutex<LiveReceipts>>);
+            struct ClearForward(Arc<Mutex<LiveReceipts>>, Arc<crate::v1::capture::CaptureControl>);
             impl Drop for ClearForward {
                 fn drop(&mut self) {
+                    self.1.reset();
                     if let Ok(mut l) = self.0.lock() {
                         l.core = None;
                         l.capture = None;
@@ -1622,7 +1651,7 @@ impl Broker {
                     }
                 }
             }
-            let _clear = ClearForward(live.clone());
+            let _clear = ClearForward(live.clone(), capture_control.clone());
             let pipe =
                 marko_windows_selector_pipe::Pipe::portable(&sid, &nonce, true).map_err(error)?;
             crate::v1::forward::supervise_bound_with_options(
@@ -1656,8 +1685,15 @@ impl Broker {
         Ok(())
     }
     fn start(&mut self) -> Result<(), String> {
+        let existing = self.wg.as_ref().is_some_and(Owned::running);
         self.start_wg().map_err(|e| format!("WireGuard startup: {e}"))?;
-        self.start_forward().map_err(|e| format!("Forward startup: {e}"))
+        if let Err(e) = self.start_forward() {
+            if !existing {
+                self.stop_wg().map_err(|stop| format!("Forward startup: {e}; WG rollback: {stop}"))?;
+            }
+            return Err(format!("Forward startup: {e}"));
+        }
+        Ok(())
     }
     fn persist(&mut self) -> Result<(), String> {
         let i = self.i()?;
@@ -1791,7 +1827,7 @@ impl Broker {
         }
         let message = if !self.i()?.preferences.tun_enabled() {
             "Local proxy only; TUN disabled in settings"
-        } else if self.live.lock().map_err(error)?.capture.is_some()
+        } else if self.live.lock().map_err(error)?.capture.as_ref().is_some_and(|r| self.network.capture_alive(r.pid))
             && self.capture_control.status()["phase"] == "running"
         {
             "Forward started with TUN capture and local proxy"
@@ -1802,8 +1838,12 @@ impl Broker {
     }
 
     fn stop_reply(&self, message: &str) -> Result<Value, String> {
-        if let Some(detail) = self.network.release_error() {
-            return Err(format!("{message}. {detail}"));
+        if self.network.release_error().is_some() {
+            self.network.recheck_pending(&payload("marko-capture.exe")?)
+                .map_err(|e| format!("{message}. {e}"))?;
+        }
+        if self.network.detached() {
+            return Ok(json!(format!("{message}. Windows retains an inactive interface; switching adapter identity.")));
         }
         Ok(json!(message))
     }
@@ -1815,20 +1855,23 @@ impl Broker {
             Request::Status => {
                 let i = self.i()?;
                 let f_running = self.forward.as_ref().is_some_and(Owned::running);
-                let w_running = self.wg.as_ref().is_some_and(Owned::running);
+                let w_running = self.wg.as_ref().is_some_and(Owned::running) && self.network.wireguard_ready();
                 let tun_enabled = i.preferences.tun_enabled();
-                let capture_status = self.capture_control.status();
+                let mut capture_status = self.capture_control.status();
                 let (tun_running, capture_adapter) = self
                     .live
                     .lock()
                     .ok()
                     .map(|l| {
                         (
-                            f_running && tun_enabled && l.capture.is_some() && capture_status["phase"] == "running",
+                            f_running && tun_enabled && l.capture.as_ref().is_some_and(|r| self.network.capture_alive(r.pid)) && capture_status["phase"] == "running",
                             l.capture_adapter.clone().or_else(|| l.wg_adapter.clone()),
                         )
                     })
                     .unwrap_or((false, None));
+                if !tun_running && capture_status["phase"] == "running" {
+                    capture_status["phase"] = json!(if f_running && tun_enabled { "waiting" } else { "idle" });
+                }
                 let mixed = VerifiedMixedListener::validate(&i.preferences.mixed, "marko")
                     .unwrap_or_else(|_| {
                         VerifiedMixedListener::validate(&MixedListenerConfig::default(), "interconn")
@@ -1907,6 +1950,9 @@ impl Broker {
             }
             Request::StartWg => {
                 self.start_wg()?;
+                if !self.roles().wg || !self.network.wireguard_ready() {
+                    return Err("WireGuard did not become ready. Check the configured profile.".into());
+                }
                 Ok(json!("Portable WireGuard started"))
             }
             Request::StopForward => {
@@ -2163,7 +2209,8 @@ impl Broker {
         if self.roles() != wanted || (wanted.wg && !self.network.wireguard_ready()) {
             return Err("Recovery could not restore the previous Forward / WireGuard roles".into());
         }
-        if wanted.tun && self.live.lock().map_err(error)?.capture.is_none() {
+        if wanted.tun && (self.capture_control.status()["phase"] != "running"
+            || !self.live.lock().map_err(error)?.capture.as_ref().is_some_and(|r| self.network.capture_alive(r.pid))) {
             return Err("Recovery could not restore TUN; proxy-only fallback refused".into());
         }
         Ok(json!("Previous runtime restored"))
@@ -2309,6 +2356,8 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
                 let action = v["action"].as_str().ok_or("missing portable action")?;
                 match action {
                     "resume-generation" => b.restore(&v),
+                    "health" => Ok(Value::Null),
+                    "idle-shutdown" if b.roles().active() => Err("Runtime is active. Nothing was stopped. Choose Stop All first.".into()),
                     "control" => {
                         is_status = v["payload"]["op"] == "status";
                         b.control(v["payload"].clone())
@@ -2321,7 +2370,7 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
                         b.storage = None;
                         Ok(json!("stopped and forgotten; preferences retained"))
                     }
-                    "shutdown" => {
+                    "shutdown" | "idle-shutdown" => {
                         b.stop_all()?;
                         shutdown = true;
                         Ok(json!("stopped"))
@@ -2342,7 +2391,8 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
                 Err(e) => json!({"ok":false,"error":e,"storage":storage}),
             };
             let response = serde_json::to_vec(&json!({
-                "reply":reply, "status":is_status, "roles":b.roles(), "identity":b.identity()?
+                "reply":reply, "status":is_status, "roles":b.roles(), "identity":b.identity()?,
+                "detached":b.network.detached()
             }))
             .map_err(error)?;
             send(&mut output, &response).map_err(|e| Stage::PipePoll.format_error(e))?;

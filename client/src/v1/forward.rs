@@ -1069,7 +1069,7 @@ pub(super) fn supervise_bound_with_options(
                                 "INFO",
                                 "capture",
                                 "adapter.cleaned",
-                                format!("Removed stale capture adapter {adapter} before retry"),
+                                format!("Retired previous capture owner for {adapter} before retry"),
                             ),
                             Err(cleanup_err) => super::diagnostics::event(
                                 "WARN",

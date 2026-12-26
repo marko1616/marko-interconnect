@@ -91,6 +91,9 @@ impl Network {
         if let Slot::Pending(reason) = &*slot {
             return Err(reason.clone());
         }
+        if matches!(*slot, Slot::Detached) {
+            return Err("Previous interface detached. A new runtime generation is required.".into());
+        }
         let result = if let Some(p) = slot.active() {
             match p.owners {
                 Owners::One(other) if other != R::ROLE => (),

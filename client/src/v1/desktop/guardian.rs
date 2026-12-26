@@ -1,6 +1,6 @@
 //! The GUI authenticates this process. Only the worker in the disposable Job
 //! sees business requests. Never replay a GUI request on transport failure.
-use super::super::super::supervision::Intent;
+use super::super::super::supervision::{Budget, Change, Intent, Phase};
 use super::super::super::PortableBrokerStage as Stage;
 use super::*;
 use marko_windows_selector_pipe::{system::KillOnCloseJob, ProcessWatch};
@@ -103,6 +103,14 @@ impl Worker {
         }
     }
 
+    fn wait_exit(&mut self) {
+        let start = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn reclaim(mut self, user: &UserFiles) -> Result<(), String> {
         self.job.reap().map_err(|e| Stage::Job.format_error(e))?;
         let code = self.child.wait().map_err(error)?.code().unwrap_or(1) as u32;
@@ -177,17 +185,30 @@ fn supervise(
     let mut worker = Worker::start(sid, parent)?;
     record(user, "broker.ready", json!({"pid":worker.child.id()}));
     let mut intent = Intent::default();
-    let mut shutdown = false;
-    let mut failed = false;
+    let mut phase = Phase::Serving;
+    let mut budget = Budget::default();
+    let mut last_check = Instant::now();
     let mut recovered = None;
     // Each generation owns a distinct channel. Dropping an interrupted worker
     // drops its receiver, so even an already queued reply cannot commit later.
-    let mut restoring: Option<Instant> = None;
     loop {
         if !watch.alive() {
             return worker.reclaim(user);
         }
-        if let Some(start) = restoring {
+        if phase == Phase::Serving {
+            if worker.child.try_wait().map_err(error)?.is_some() {
+                phase = Phase::Replacing(Change::TransportLost);
+            } else if intent.roles.active() && last_check.elapsed() >= Duration::from_millis(500) {
+                // Do not depend on status polls from a visible GUI. Never
+                // interleave this request with a restore or a user request.
+                last_check = Instant::now();
+                phase = worker
+                    .request(br#"{"action":"health"}"#, &watch)
+                    .and_then(|v| intent.observe(&v))
+                    .unwrap_or(Phase::Replacing(Change::TransportLost));
+            }
+        }
+        if let Phase::Restoring(start) = phase {
             let result = match worker.rx.try_recv() {
                 Ok(bytes) => Some(
                     super::super::super::json_boundary::object(&bytes, "recovery reply").and_then(
@@ -208,7 +229,7 @@ fn supervise(
             match result {
                 Some(Ok(v)) => {
                     recovered = Some(v["reply"]["storage"].clone());
-                    restoring = None;
+                    phase = Phase::Serving;
                     record(
                         user,
                         "restore.ready",
@@ -224,71 +245,98 @@ fn supervise(
                 }
                 None => (),
             }
-        } else if failed || worker.child.try_wait().map_err(error)?.is_some() {
+        } else if let Phase::Replacing(reason) = phase {
+            recovered = None;
             record(
                 user,
-                "broker.lost",
-                json!({"pid":worker.child.id(),"roles":intent.roles}),
+                "broker.retiring",
+                json!({"pid":worker.child.id(),"roles":intent.roles,"reason":format!("{reason:?}")}),
             );
+            if matches!(reason, Change::Detached | Change::RoleLost) {
+                // Drain a responsive generation; a broken pipe or an
+                // interrupted restore must never receive another command.
+                if worker.request(br#"{"action":"shutdown"}"#, &watch).is_ok() {
+                    worker.wait_exit();
+                }
+            }
             worker.reclaim(user)?;
+            if !budget.allow(reason, Instant::now()) {
+                return Err(Stage::RecoveryRequired.format_error(
+                    "Repeated runtime failure. Automatic recovery paused; check Logs before restarting."));
+            }
             if !watch.alive() {
                 return Ok(());
             }
             worker = Worker::start(sid, parent)?;
-            failed = false;
+            phase = Phase::Serving;
             if let Some(request) = intent.restore() {
                 record(user, "restore.begin", json!(intent.roles));
                 if let Err(e) = send(&mut worker.tx, request.to_string().as_bytes()) {
                     worker.reclaim(user)?;
                     return Err(Stage::RecoveryRequired.format_error(e));
                 }
-                restoring = Some(Instant::now());
+                phase = Phase::Restoring(Instant::now());
             }
         }
         let poll = pipe.poll_detailed(|raw| {
             let request = match super::super::super::json_boundary::object(raw, "GUI request") {
-                Ok(v) if v["action"] != "resume-generation" => v,
+                Ok(v) if !matches!(v["action"].as_str(), Some("resume-generation" | "health")) => v,
                 _ => return br#"{"ok":false,"error":"Invalid GUI request"}"#.to_vec(),
             };
-            if restoring.is_some() {
-                let stop = request["action"] == "control"
-                    && matches!(
-                        request["payload"]["op"].as_str(),
-                        Some("stop_all" | "stop_forward" | "stop_wg")
-                    );
-                if !stop && request["action"] != "shutdown" {
-                    return br#"{"ok":false,"error":"Restoring previous network session; please wait."}"#
-                        .to_vec();
+            if request["action"] == "control" {
+                if let Err(e) = super::super::super::parse_request(request["payload"].to_string().as_bytes()) {
+                    return json!({"ok":false,"error":e}).to_string().into_bytes();
                 }
-                intent.roles.before(&request);
-                restoring = None;
-                failed = true;
-                shutdown = request["action"] == "shutdown";
-                return br#"{"ok":true,"value":"Stop requested during recovery"}"#.to_vec();
             }
+            if matches!(phase, Phase::Restoring(_)) {
+                return match intent.interrupt(&request) {
+                    Ok(next) => {
+                        phase = next;
+                        br#"{"ok":true,"value":"Stop requested during recovery"}"#.to_vec()
+                    }
+                    Err(e) => json!({"ok":false,"error":e}).to_string().into_bytes(),
+                };
+            }
+            if phase != Phase::Serving {
+                return br#"{"ok":false,"error":"Runtime retiring. Check status."}"#.to_vec();
+            }
+            if request["action"] == "idle-shutdown" && intent.roles.active() {
+                return br#"{"ok":false,"error":"Runtime active. Nothing was stopped. Choose Stop All first."}"#.to_vec();
+            }
+            let before = intent.roles;
             intent.roles.before(&request);
             let mut v = match worker.request(raw, &watch) {
                 Ok(v) => v,
                 Err(e) => {
-                    shutdown = request["action"] == "shutdown";
-                    failed = true;
+                    phase = if request["action"] == "shutdown" {Phase::Closing}
+                        else {Phase::Replacing(Change::TransportLost)};
                     return json!({"ok":false,"error":format!("Broker interrupted: {e}. Check runtime status; request was not replayed.")}).to_string().into_bytes();
                 }
             };
-            if let Err(e) = intent.commit(&request, &v) {
-                failed = true;
-                intent = Intent::default();
-                return json!({"ok":false,"error":e}).to_string().into_bytes();
+            phase = match intent.finish(before, &request, &v) {
+                Ok(next) => next,
+                Err(e) => {
+                    phase = Phase::Replacing(Change::TransportLost);
+                    intent = Intent::default();
+                    return json!({"ok":false,"error":e}).to_string().into_bytes();
+                }
+            };
+            if v["status"] == true && matches!(phase, Phase::Replacing(Change::RoleLost)) {
+                return br#"{"ok":false,"error":"Network role lost. Restoring the confirmed session; traffic may bypass the proxy."}"#.to_vec();
             }
             if v["reply"]["ok"] == true {
-                shutdown = request["action"] == "shutdown";
-                if let Some(storage) = recovered.take() {
-                    if v["reply"]["storage"].is_null() {
-                        v["reply"]["storage"] = storage;
-                    }
-                    if v["status"] == true {
+                if matches!(request["action"].as_str(), Some("shutdown" | "idle-shutdown")) {
+                    phase = Phase::Closing;
+                }
+                if phase == Phase::Serving && v["status"] == true {
+                    if let Some(storage) = recovered.take() {
+                        if v["reply"]["storage"].is_null() {
+                            v["reply"]["storage"] = storage;
+                        }
                         v["reply"]["value"]["auto_restored"] = json!(true);
                     }
+                } else if v["status"] != true {
+                    recovered = None;
                 }
             }
             super::super::super::json_boundary::portable_reply(v["reply"].take(), v["status"] == true)
@@ -297,14 +345,8 @@ fn supervise(
             worker.reclaim(user)?;
             return Err(Stage::PipePoll.format_error(e));
         }
-        if shutdown {
-            let start = Instant::now();
-            while !failed
-                && worker.child.try_wait().map_err(error)?.is_none()
-                && start.elapsed() < Duration::from_secs(3)
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
+        if phase == Phase::Closing {
+            worker.wait_exit();
             return worker.reclaim(user);
         }
         thread::sleep(Duration::from_millis(20));

@@ -477,3 +477,24 @@ func TestSharedControlDetachesOneRoleAndChecksBeforePeerChange(t *testing.T) {
 	}
 	e.Close()
 }
+
+type failingDetach struct{ companion }
+
+func (c *failingDetach) Stop() error { c.stopped++; return errors.New("detach failed") }
+
+func TestSharedShutdownDrainsBothRolesEvenOnError(t *testing.T) {
+	for _, line := range []string{"", "{\"op\":\"close\"}\n", "{\"op\":\"close\",\"spec\":42}\n"} {
+		p := new(fakePlatform)
+		e := NewEngine(p, nil)
+		c := new(failingDetach)
+		s := mustSpec(t, specJSON("192.0.2.1"))
+		if !handle(t.Context(), e, Request{Op: "init", Spec: &s, Uplink: Uplink{Index: 7, IPv4: true}}, c).OK {
+			t.Fatal("init")
+		}
+		var out bytes.Buffer
+		err := ServeWithCapture(t.Context(), e, strings.NewReader(line), &out, c)
+		if c.stopped != 1 || !p.dev.closed || (err == nil && !strings.Contains(out.String(), "detach failed")) {
+			t.Fatalf("line %q: %d detaches, closed=%v, err=%v output=%s", line, c.stopped, p.dev.closed, err, out.String())
+		}
+	}
+}

@@ -16,6 +16,7 @@ if test "$1" = --verify-release; then
   echo "$2" >> "$0.probes"
   if test -f "$0.pending"; then echo "ifIndex=42 still present" >&2; exit 1; fi
   if test -f "$0.unknown"; then exit 0; fi
+  if test -f "$0.shadow"; then echo detached; exit 0; fi
   echo released; exit 0
 fi
 test "$1" = --shared
@@ -167,4 +168,59 @@ fn only_final_owner_probes_and_reuse_waits_for_positive_evidence() {
         .unwrap()
         .lines()
         .all(|s| s == n.name()));
+}
+
+#[test]
+fn pending_rechecks_and_detached_is_terminal_for_both_roles() {
+    for shadow in [false, true] {
+        let d = helper();
+        let exe = d.path().join("helper");
+        let n = Network::new().unwrap();
+        let c = n.capture(&exe, json!({})).unwrap();
+        assert!(n.capture_alive(c.pid()));
+        fs::write(exe.with_extension("pending"), "").unwrap();
+        let old = c.pid();
+        drop(c);
+        assert!(!n.capture_alive(old));
+        assert!(n.recheck_pending(&exe).is_err());
+        assert!(!n.detached());
+        fs::remove_file(exe.with_extension("pending")).unwrap();
+        if shadow {
+            fs::write(exe.with_extension("shadow"), "").unwrap();
+        }
+        n.recheck_pending(&exe).unwrap();
+        assert_eq!(n.detached(), shadow);
+        assert_eq!(n.release_error(), None);
+        if shadow {
+            fs::remove_file(exe.with_extension("shadow")).unwrap();
+            assert!(n.capture(&exe, json!({})).is_err());
+            assert!(n.wireguard(&exe, &json!({}), UP, vec![]).is_err());
+            assert_eq!(
+                fs::read_to_string(exe.with_extension("events")).unwrap(),
+                "capture-start\nclose\n"
+            );
+            let next = Network::new().unwrap();
+            assert_ne!(n.name(), next.name());
+            assert!(next.capture(&exe, json!({})).is_ok());
+        } else {
+            assert!(n.capture(&exe, json!({})).is_ok());
+        }
+    }
+}
+
+#[test]
+fn a_process_receipt_is_not_a_capture_lease() {
+    let n = Network::new().unwrap();
+    let d = helper();
+    let exe = d.path().join("helper");
+    let (w, _) = n.wireguard(&exe, &json!({}), UP, vec![]).unwrap();
+    assert!(!n.capture_alive(w.pid()));
+    let c = n.capture(&exe, json!({})).unwrap();
+    assert!(n.capture_alive(c.pid()));
+    assert!(!n.capture_alive(0));
+    drop(c);
+    assert!(n.wireguard_ready());
+    assert!(!n.capture_alive(w.pid()));
+    drop(w);
+    assert!(!n.wireguard_ready());
 }

@@ -1,5 +1,6 @@
 //! Final-owner barrier. Keep the slot lock through process teardown and the
 //! read-only probe, never through a manual recovery or a data-plane operation.
+use super::contract::Disposition;
 use super::{Command, Duration, Network, Path, Process, Slot, TryLockError};
 use std::process::Stdio;
 
@@ -22,7 +23,13 @@ impl Slot {
 
     pub(super) fn check_release(&mut self, helper: &Path, name: &str) -> Result<(), String> {
         match probe(helper, name) {
-            Ok(()) => {
+            Ok(Disposition::Detached) => {
+                *self = Self::Detached;
+                crate::v1::diagnostics::event("WARN","network","release.detached",
+                    format!("{name}: Windows retains a Down interface without PnP or IP configuration. Retiring this adapter identity."));
+                Ok(())
+            }
+            Ok(Disposition::Absent) => {
                 *self = Self::Vacant;
                 Ok(())
             }
@@ -42,6 +49,35 @@ impl Slot {
 }
 
 impl Network {
+    pub(in crate::v1) fn detached(&self) -> bool {
+        self.process
+            .try_lock()
+            .is_ok_and(|slot| matches!(*slot, Slot::Detached))
+    }
+    pub(in crate::v1) fn recheck_pending(&self, helper: &Path) -> Result<(), String> {
+        let mut slot = self
+            .process
+            .lock()
+            .map_err(|_| "Network owner unavailable")?;
+        if matches!(*slot, Slot::Pending(_)) {
+            slot.check_release(helper, self.name())?;
+        }
+        Ok(())
+    }
+    // A cached phase or process receipt is not proof of an active owner.
+    pub(in crate::v1) fn capture_alive(&self, pid: u32) -> bool {
+        self.process.try_lock().is_ok_and(|mut slot| {
+            slot.active().is_some_and(|p| {
+                p.io.pid() == pid
+                    && matches!(
+                        p.owners,
+                        super::Owners::Both | super::Owners::One(super::Role::Capture)
+                    )
+                    && !p.io.exited()
+            })
+        })
+    }
+
     pub(in crate::v1) fn release_error(&self) -> Option<String> {
         match self.process.try_lock() {
             Ok(slot) => match &*slot {
@@ -54,7 +90,7 @@ impl Network {
     }
 }
 
-fn probe(helper: &Path, name: &str) -> Result<(), String> {
+fn probe(helper: &Path, name: &str) -> Result<Disposition, String> {
     #[cfg(all(test, unix))]
     let mut cmd = {
         let mut cmd = Command::new("/bin/sh");
@@ -76,6 +112,9 @@ fn probe(helper: &Path, name: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("start read-only adapter check: {e}"))?;
     let out = crate::v1::desktop::probe::collect(child, Duration::from_secs(4))?;
+    if out.status.success() && out.stdout == b"detached\n" {
+        return Ok(Disposition::Detached);
+    }
     if !out.status.success() || out.stdout != b"released\n" {
         let reason = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -84,5 +123,5 @@ fn probe(helper: &Path, name: &str) -> Result<(), String> {
             reason.trim().chars().take(512).collect::<String>()
         ));
     }
-    Ok(())
+    Ok(Disposition::Absent)
 }

@@ -34,6 +34,7 @@ type probeEvidence struct {
 	Associations       []topology.AssociationEvidence `json:"associations"`
 }
 type topologyReport struct {
+	Detached   []string             `json:"detached,omitempty"`
 	Probe      probeEvidence        `json:"probe"`
 	Rejected   []topology.Rejection `json:"rejected"`
 	Adapters   []topology.Adapter   `json:"adapters"`
@@ -428,7 +429,9 @@ func reserveWG(name string) (windows.Handle, error) {
 
 func removeOwnedAdapter(name string) error {
 	if isOwnedAdapterName(name) {
-		rep := removeOrphanCapture(name, "", "")
+		// Shared identities encode their requested GUID. A legacy name
+		// without one must continue through the legacy ownership checks.
+		rep := removeOrphanCapture(name, pinnedWintunID(name), "")
 		if !rep.OK {
 			return fmt.Errorf("[%s] %s", rep.Stage, rep.Error)
 		}

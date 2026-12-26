@@ -324,9 +324,16 @@ type Companion interface {
 	CheckOverlay(Network) error
 }
 
-func ServeWithCapture(ctx context.Context, e *Engine, in io.Reader, out io.Writer, capture Companion) error {
+func ServeWithCapture(ctx context.Context, e *Engine, in io.Reader, out io.Writer, capture Companion) (result error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer e.Close()
+	// EOF, malformed input or a failed reply still owns both resources.
+	// Withdraw capture first while the card and overlay are available.
+	closed := false
+	defer func() {
+		if !closed {
+			result = errors.Join(result, closeRoles(e, capture))
+		}
+	}()
 	defer cancel()
 	go func() {
 		t := time.NewTicker(ReresolveEvery)
@@ -355,6 +362,7 @@ func ServeWithCapture(ctx context.Context, e *Engine, in io.Reader, out io.Write
 			reply = Reply{Error: "invalid request: " + err.Error()}
 		} else {
 			reply = handle(ctx, e, req, capture)
+			closed = req.Op == "close"
 		}
 		if err := enc.Encode(reply); err != nil {
 			return err
@@ -419,11 +427,19 @@ func handle(ctx context.Context, e *Engine, req Request, capture Companion) Repl
 		}
 		return Reply{OK: true, Status: &s}
 	case "close":
-		if err := e.Close(); err != nil {
+		if err := closeRoles(e, capture); err != nil {
 			return fail(err)
 		}
 		return Reply{OK: true}
 	default:
 		return fail(fmt.Errorf("unknown op %q", req.Op))
 	}
+}
+
+func closeRoles(e *Engine, capture Companion) error {
+	var err error
+	if capture != nil {
+		err = capture.Stop()
+	}
+	return errors.Join(err, e.Close())
 }

@@ -1,7 +1,11 @@
 //! Session-local role commitments, never a replay queue of GUI commands.
+mod contract;
+mod transitions;
+pub(super) use contract::{Budget, Change, Phase};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
+pub(super) use transitions::detached_row;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,22 +62,30 @@ impl Intent {
             self.choices
                 .insert(group.into(), request["payload"]["member"].clone());
         }
-        if matches!(action, Some("install" | "forget" | "shutdown"))
+        // These commands can only subtract intent. A delayed observation may
+        // still show the revoked role, or may already have lost its sibling.
+        if matches!(action, Some("forget" | "shutdown"))
             || (action == Some("control")
-                && matches!(
-                    op,
-                    Some(
-                        "start"
-                            | "start_wg"
-                            | "configure"
-                            | "stop_forward"
-                            | "stop_wg"
-                            | "stop_all"
-                    )
-                ))
+                && matches!(op, Some("stop_forward" | "stop_wg" | "stop_all")))
         {
-            let roles: Roles = serde_json::from_value(response["roles"].clone())
+            self.roles.before(request);
+            if !self.roles.forward {
+                self.choices.clear();
+            }
+            return Ok(());
+        }
+        if action == Some("install")
+            || (action == Some("control") && matches!(op, Some("start" | "start_wg" | "configure")))
+        {
+            let mut roles: Roles = serde_json::from_value(response["roles"].clone())
                 .map_err(|_| "Invalid role commitment")?;
+            if roles.tun && !roles.forward {
+                return Err("Invalid TUN commitment".into());
+            }
+            if action == Some("control") && op == Some("start_wg") {
+                roles.forward = self.roles.forward;
+                roles.tun = self.roles.tun;
+            }
             let identity = response["identity"]
                 .as_str()
                 .filter(|x| !x.is_empty())
@@ -104,19 +116,26 @@ impl Intent {
         if serde_json::to_value(self.roles).ok().as_ref() != Some(&response["roles"]) {
             return Err("Recovered roles differ from confirmed intent".into());
         }
-        self.identity = response["identity"]
-            .as_str()
-            .filter(|x| !x.is_empty())
-            .ok_or("Missing recovered session identity")?
-            .into();
+        if !self.roles.active()
+            || self.identity.is_empty()
+            || response["identity"] != self.identity
+            || response["detached"] != false
+        {
+            return Err("Replacement identity or adapter changed".into());
+        }
         Ok(())
     }
+}
+
+pub(super) fn prior_failure(finished: bool, reason: &str) -> bool {
+    finished || reason == "WireGuard engine exited"
 }
 
 /// Schema 2 pre-commits the adapter GUID before Wintun creation. Never
 /// silently apply a legacy name-only check to an unknown receipt version.
 pub(super) fn matches_device(schema: u32, name: &str, id: &str) -> bool {
-    schema == 1 || (schema == 2 && pinned_device(name).is_some_and(|pin| pin.eq_ignore_ascii_case(id)))
+    schema == 1
+        || (schema == 2 && pinned_device(name).is_some_and(|pin| pin.eq_ignore_ascii_case(id)))
 }
 
 pub(super) fn pinned_device(name: &str) -> Option<String> {
@@ -189,7 +208,7 @@ mod tests {
     fn committed_intent_is_not_a_replay_buffer() {
         let mut plan = Intent::default();
         let install = json!({"action":"install","payload":{"token":"NEVER-REPLAY"}});
-        let ok = json!({"reply":{"ok":true},"identity":"fingerprint","roles":{"wg":true,"forward":true,"tun":true}});
+        let ok = json!({"reply":{"ok":true},"identity":"fingerprint","detached":false,"roles":{"wg":true,"forward":true,"tun":true}});
         plan.commit(&install, &json!({"reply":{"ok":false}}))
             .unwrap();
         assert!(plan.restore().is_none());
@@ -234,3 +253,6 @@ mod tests {
         assert!(receive(&[0u8; 4][..], 4).is_err());
     }
 }
+
+#[cfg(test)]
+mod matrix;

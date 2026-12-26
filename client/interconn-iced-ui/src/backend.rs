@@ -496,7 +496,7 @@ impl PortableBroker {
             let pid = self.pid;
             let io_wait_ms = if action == "preflight" { 90_000 }
                 else if payload["op"] == "status" { 8_000 }
-                else if action == "shutdown" { 45_000 }
+                else if matches!(action, "shutdown" | "idle-shutdown") { 45_000 }
                 else { 300_000 };
             let reply_bytes = marko_windows_selector_pipe::exchange_portable_wait(
                 &self.nonce,
@@ -533,9 +533,13 @@ impl PortableBroker {
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
+        self.shutdown_for(false)
+    }
+
+    fn shutdown_for(&mut self, recover: bool) -> Result<(), String> {
         if !self.is_alive() { return Ok(()); }
         if !self.broken {
-            match self.request("shutdown", &json!({})) {
+            match self.request(if recover { "idle-shutdown" } else { "shutdown" }, &json!({})) {
                 Ok(reply) if reply.ok => (),
                 Ok(reply) => return Err(reply.error),
                 Err(e) if !self.is_alive() => {
@@ -553,7 +557,7 @@ impl PortableBroker {
             BrokerProc::Normal(c) => {
                 for _ in 0..400 {
                     if let Some(exit) = c.try_wait().map_err(|e| e.to_string())? {
-                        return if exit.success() { Ok(()) } else { Err(format!("Broker cleanup exited with {exit}")) };
+                        return if cleanup_allows(recover, exit.code().map(|c| c as u32)) { Ok(()) } else { Err(format!("Broker cleanup exited with {exit}")) };
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -562,7 +566,7 @@ impl PortableBroker {
             BrokerProc::Elevated(e) => {
                 let _ = e.wait_timeout(20000);
                 if let Some(code) = e.exit_code() {
-                    return if code == 0 { Ok(()) } else { Err(format!("Broker cleanup exited with code {code}")) };
+                    return if cleanup_allows(recover, Some(code)) { Ok(()) } else { Err(format!("Broker cleanup exited with code {code}")) };
                 }
             }
         }
@@ -631,6 +635,27 @@ pub fn active_broker_pid(broker_slot: &SharedBroker) -> Option<u32> {
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|b| b.pid))
+}
+
+fn cleanup_allows(recover: bool, code: Option<u32>) -> bool {
+    code == Some(0) || (recover && code == Some(28))
+}
+
+// The Guardian and worker each enforce idle, in the same transaction as
+// shutdown. No check-then-stop race or reliance on a stale UI snapshot.
+pub fn prepare_recovery(slot: SharedBroker) -> Result<(), String> {
+    let mut guard = slot.child.lock().map_err(|_| "Broker mutex poisoned".to_owned())?;
+    if let Some(b) = guard.as_mut() { b.shutdown_for(true)?; }
+    guard.take();
+    Ok(())
+}
+
+#[test]
+fn recovery_only_accepts_known_cleanup_exit() {
+    for code in [None, Some(0), Some(1), Some(28), Some(29)] {
+        assert_eq!(cleanup_allows(false,code), code == Some(0));
+        assert_eq!(cleanup_allows(true,code), matches!(code,Some(0 | 28)));
+    }
 }
 
 pub fn shutdown_shared_broker(broker_slot: SharedBroker) -> Result<(), String> {

@@ -40,4 +40,11 @@ pub(super) enum Slot {
     Vacant,
     Active(Process),
     Pending(String),
+    // Terminal for this identity. Only a new worker can start a successor.
+    Detached,
+}
+
+pub(super) enum Disposition {
+    Absent,
+    Detached,
 }

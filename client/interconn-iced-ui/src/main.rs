@@ -561,7 +561,7 @@ impl InterconnApp {
             slot.suspend(true);
             Task::perform(
                 run_blocking(move || {
-                    let result = backend::shutdown_shared_broker(slot.clone())
+                    let result = backend::prepare_recovery(slot.clone())
                         .and_then(|_| backend::run_oneshot(&exe, "recover", &json!({}), false));
                     slot.suspend(false);
                     result
@@ -2839,7 +2839,10 @@ impl InterconnApp {
         let mut primary_controls = row![].spacing(8).align_y(Alignment::Center);
         let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress)
             || self.wg_refresh.as_ref().is_some_and(|r| r.in_progress);
-        if self.forward_running || self.wg_running {
+        // Never derive actions from the last good sample during outage.
+        let uncertain = !self.service_mode && matches!(self.forward_state,
+            ForwardState::Unknown | ForwardState::Checking);
+        if !uncertain && (self.forward_running || self.wg_running) {
             let mut reload_btn = button(text(if reloading {
                 "Reloading…"
             } else {
@@ -2852,7 +2855,15 @@ impl InterconnApp {
             }
             primary_controls = primary_controls.push(reload_btn);
         }
-        if self.forward_running {
+        if uncertain {
+            let mut stop = button(text("Stop All").size(13))
+                .padding(Padding::from([9, 14]))
+                .style(theme::danger_btn(p, false));
+            if self.busy_label.is_none() {
+                stop = stop.on_press(Message::StopAll);
+            }
+            primary_controls = primary_controls.push(stop);
+        } else if self.forward_running {
             let mut stop_btn = button(text(if self.wg_running {
                 "Stop Forward (Keep WG)"
             } else {
@@ -2978,12 +2989,12 @@ impl InterconnApp {
         .spacing(12);
 
         if self.wg_configured {
-            let wg_dot = if self.wg_running {
+            let wg_dot = if uncertain { p.warning } else if self.wg_running {
                 p.success
             } else {
                 p.text_muted
             };
-            let mut wg_btn = button(text(if self.wg_running {
+            let mut wg_btn = button(text(if uncertain { "Checking…" } else if self.wg_running {
                 "Stop WireGuard"
             } else {
                 "Start WireGuard"
@@ -2994,7 +3005,7 @@ impl InterconnApp {
             } else {
                 wg_btn.style(theme::primary_btn(p))
             };
-            if self.busy_label.is_none() {
+            if !uncertain && self.busy_label.is_none() {
                 wg_btn = wg_btn.on_press(Message::ToggleWg);
             }
             hero_col = hero_col
@@ -3007,7 +3018,7 @@ impl InterconnApp {
                     row![
                         container(Space::new(8, 8)).style(theme::status_dot(wg_dot)),
                         text("WireGuard Intranet").size(13).font(font_ui(Weight::Medium)),
-                        text(if self.wg_running {
+                        text(if uncertain { "Status unconfirmed".into() } else if self.wg_running {
                             match self.wg_refresh.as_ref() {
                                 Some(r) if !r.revision.is_empty() => format!(
                                     "Running · stays up when stopping Forward · {}",
