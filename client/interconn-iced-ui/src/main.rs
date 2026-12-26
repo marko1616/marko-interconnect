@@ -20,7 +20,7 @@ use overlay_scrollable::{self as scrollable, scrollable};
 use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 use model::{
     format_bytes, format_duration_ms, format_interval_short, format_rate, now_epoch_ms,
-    parse_candidates, validate_mixed_inputs, validate_refresh_interval_input, DebugInspectReport,
+    parse_candidates, validate_mixed_inputs, validate_refresh_interval_input, DebugInspectReport, ManualTarget,
     DraftMixed, DraftSettings, LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState,
     RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
     DEFAULT_REFRESH_INTERVAL_SECS,
@@ -45,6 +45,7 @@ const ALL_PROFILES: [&str; 6] = [
 
 #[derive(Debug, Clone)]
 enum ConfirmAction {
+    Manual(ManualTarget),
     StopWg,
     Recover,
     ClearCredentials,
@@ -122,6 +123,8 @@ enum Message {
     RestartCapture,
     SetCaptureRetries(u8),
     DebugInspectClicked,
+    ManualClicked(ManualTarget),
+    ManualProceed(ManualTarget),
     DebugOpenAndInspect,
     ViewportChanged(ListKind, f32, f32),
     // Async backend results & lifecycle
@@ -520,7 +523,9 @@ impl InterconnApp {
         let action_ret = action_s.clone();
         let kind_s = kind.to_owned();
         let service_mode = self.service_mode;
-        if kind != "status" && kind != "nodes" {
+        if action == "debug-force" {
+            self.last_action = None;
+        } else if kind != "status" && kind != "nodes" {
             self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
         }
         Task::perform(
@@ -576,6 +581,10 @@ impl InterconnApp {
     fn start_debug_inspect(&mut self) -> Task<Message> {
         if self.busy_label.is_some() || self.service_mode {
             return Task::none();
+        }
+        self.debug_report = None;
+        if matches!(self.pending_confirm, Some((ConfirmAction::Manual(_), _, _))) {
+            self.pending_confirm = None;
         }
         let broker_pid = backend::active_broker_pid(&self.broker);
         self.busy_label = Some("Inspecting runtime processes and adapters...".into());
@@ -709,6 +718,9 @@ impl InterconnApp {
         }
         match msg {
             Message::Navigate(p) => {
+                if matches!(self.pending_confirm, Some((ConfirmAction::Manual(_), _, _))) {
+                    self.pending_confirm = None;
+                }
                 self.page = p;
                 if p == NavPage::Logs {
                     self.error_count = 0;
@@ -872,6 +884,8 @@ impl InterconnApp {
                     return Task::none();
                 };
                 match action {
+                    // Only the target-bound message can authorize manual maintenance.
+                    ConfirmAction::Manual(_) => Task::none(),
                     ConfirmAction::StopWg => {
                         self.busy_label = Some(if self.service_mode {
                             "Stopping Forward and WireGuard..."
@@ -1175,6 +1189,8 @@ impl InterconnApp {
                     return Task::none();
                 }
                 if let Some((action, payload, kind)) = self.last_action.clone() {
+                    if action == "debug-force" { return Task::none(); }
+                    if action == "debug-inspect" { return self.start_debug_inspect(); }
                     if action == "preflight_admin" && !self.service_mode {
                         return self.spawn_elevated_probe();
                     }
@@ -1315,6 +1331,32 @@ impl InterconnApp {
                 self.start_debug_inspect()
             }
             Message::DebugInspectClicked => self.start_debug_inspect(),
+            Message::ManualClicked(target) => {
+                if self.page == NavPage::Settings && self.pending_confirm.is_none()
+                    && self.busy_label.is_none() && !self.service_mode && !self.closing
+                    && self.debug_report.as_ref().is_some_and(|r| r.contains(&target))
+                {
+                    let title = format!("{} — at your own risk", target.action.verb());
+                    let warning = target.warning();
+                    self.pending_confirm = Some((ConfirmAction::Manual(target), title, warning));
+                }
+                Task::none()
+            }
+            Message::ManualProceed(target) => {
+                if !matches!(&self.pending_confirm, Some((ConfirmAction::Manual(selected), _, _)) if *selected == target) {
+                    return Task::none();
+                }
+                self.pending_confirm = None;
+                if self.page != NavPage::Settings || self.busy_label.is_some()
+                    || self.service_mode || self.closing || self.switching_mode {
+                    return Task::none();
+                }
+                let Some(payload) = self.debug_report.take().and_then(|r| r.submit(target)) else {
+                    return Task::none();
+                };
+                self.busy_label = Some("Check the target in the administrator dialog…".into());
+                self.spawn_oneshot("debug-force", payload, "debug-force")
+            }
             Message::PollTick => {
                 if self.status_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
                     self.forward_state = ForwardState::Unknown;
@@ -1780,16 +1822,28 @@ impl InterconnApp {
                 );
             }
             "capture-debug" => return self.spawn_portable_or_service("control", json!({"op":"status"}), "status", false),
+            "debug-force" => {
+                let (level, msg) = match v["result"].as_str() {
+                    Some("done") => (BannerKind::Info, "Confirmed process exit or device removal. A VPN may restart it; Windows may retain an interface record."),
+                    Some("canceled") => (BannerKind::Info, "Canceled or expired. No action taken."),
+                    Some("reboot") => (BannerKind::Warning, "Windows requested a reboot to finish removal. No reboot was scheduled."),
+                    Some("pending") => (BannerKind::Warning, "Request sent. Windows has not confirmed removal yet. Check the list before retrying."),
+                    _ => (BannerKind::Danger, "Unexpected result. Inspect again before acting."),
+                };
+                self.banner = Some((level, "Manual Debug".into(), msg.into()));
+                self.forward_state = ForwardState::Unknown;
+                return self.start_debug_inspect();
+            }
             "debug-inspect" => {
                 let report = DebugInspectReport::parse(&v);
                 let proc_n = report.processes.len();
-                let ad_n = report.adapters.len();
+                let target_n = report.targets.len();
                 self.debug_report = Some(report);
                 self.push_local_log(
                     LogLevel::Info,
                     "debug",
                     "debug.inspect",
-                    format!("processes={proc_n} adapters={ad_n}"),
+                    format!("processes={proc_n} manual_targets={target_n}"),
                 );
             }
             "nodes" | "select" => {
@@ -2319,7 +2373,11 @@ impl InterconnApp {
             );
         }
 
-        if let Some((_, ref title, ref desc)) = self.pending_confirm {
+        if let Some((action, title, desc)) = &self.pending_confirm {
+            let (confirm_text, proceed) = match action {
+                ConfirmAction::Manual(t) => (t.action.verb(), Message::ManualProceed(t.clone())),
+                _ => ("Confirm", Message::ConfirmProceed),
+            };
             any = true;
             stack = stack.push(
                 container(
@@ -2335,10 +2393,10 @@ impl InterconnApp {
                                 .padding(Padding::from([7, 12]))
                                 .style(theme::secondary_btn(p))
                                 .on_press(Message::ConfirmCancel),
-                            button(text("Confirm").size(12))
+                            button(text(confirm_text).size(12))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::danger_btn(p, true))
-                                .on_press(Message::ConfirmProceed),
+                                .on_press(proceed),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -4039,11 +4097,11 @@ impl InterconnApp {
             text("Debug — Processes, Recovery & TUN")
                 .size(14)
                 .font(font_ui(Weight::Semibold)),
-            text("Read-only list. Other VPNs may use the same names. Stop All controls this session; Recover checks this folder’s leftovers.")
+            text("Inspect is read-only. Recover checks this folder only. Manual actions below can affect other VPNs, including active connections.")
                 .size(12)
                 .color(p.text_secondary),
             row![
-                button(text("Inspect Processes").size(12))
+                button(text("Inspect Processes & Adapters").size(12))
                     .padding(Padding::from([7, 12]))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::DebugInspectClicked),
@@ -4058,7 +4116,7 @@ impl InterconnApp {
         .spacing(8);
 
         if let Some(report) = &self.debug_report {
-            if report.processes.is_empty() && report.adapters.is_empty() {
+            if report.processes.is_empty() && report.targets.is_empty() && report.notes.is_empty() {
                 debug = debug.push(
                     text("No matching processes or adapters found.")
                         .size(12)
@@ -4087,17 +4145,23 @@ impl InterconnApp {
                             .color(p.text_primary),
                     );
                 }
-                for ad in &report.adapters {
-                    let st = if ad.up { "up" } else { "down" };
-                    list = list.push(
-                        text(format!(
-                            "Adapter {}  (ifIndex={}, {})",
-                            ad.name, ad.index, st
-                        ))
-                        .size(12)
-                        .font(self.mono_font.font())
-                        .color(p.warning),
-                    );
+                for note in &report.notes {
+                    list = list.push(text(note).size(12).color(p.warning));
+                }
+                if !report.targets.is_empty() {
+                    list = list.push(text("Manual actions • one target at a time • may disconnect other VPNs")
+                        .font(font_ui(Weight::Semibold)).size(13).color(p.warning));
+                }
+                for target in &report.targets {
+                    let enabled = self.busy_label.is_none() && self.pending_confirm.is_none()
+                        && !self.service_mode && !self.closing && report.contains(target);
+                    list = list.push(row![
+                        text(&target.label).size(12).width(Length::Fill),
+                        button(text(target.action.verb()).size(12))
+                            .padding(Padding::from([7, 12]))
+                            .style(theme::danger_btn(p, enabled))
+                            .on_press_maybe(enabled.then(|| Message::ManualClicked(target.clone()))),
+                    ].spacing(8).align_y(Alignment::Center));
                 }
                 debug = debug.push(
                     container(list)
@@ -4606,4 +4670,49 @@ fn parses_iced_wgpu_adapter_info_log() {
         Some(("Vulkan".into(), "NVIDIA GeForce RTX 3060 Ti".into()))
     );
     assert_eq!(parse_wgpu_adapter_info("unrelated log"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn manual_debug_requires_current_selection_and_never_queues_retry() {
+    // Drop all Tasks without polling them: no process is ever launched.
+    let (mut app, _) = InterconnApp::boot(std::env::temp_dir().join("manual-debug-test/probe.exe"));
+    app.page = NavPage::Settings;
+    app.busy_label = None;
+    let report = DebugInspectReport::parse(&json!({"targets":[
+        {"kind":"process","label":"sing-box.exe PID 7","token":"a".repeat(64)},
+        {"kind":"adapter","label":"wg0 ifIndex 73","token":"b".repeat(64)},
+        {"kind":"unknown","label":"bad","token":"a".repeat(64)},
+        {"kind":"process","label":"bad","token":" --other"},
+    ]}));
+    assert_eq!(report.targets.len(), 2);
+    let p = report.targets[0].clone();
+    let a = report.targets[1].clone();
+    assert!(p.warning().contains("PID 7") && a.warning().contains("direct traffic"));
+    assert_eq!(report.clone().submit(a.clone()).unwrap(),
+        json!({"token":"b".repeat(64),"confirmed":true}));
+    let mut ambiguous = report.clone();
+    ambiguous.targets.push(p.clone());
+    assert!(ambiguous.submit(p.clone()).is_none());
+
+    app.debug_report = Some(report.clone());
+    let _ = app.update(Message::ManualClicked(p.clone()));
+    assert!(app.pending_confirm.is_some());
+    let _ = app.update(Message::ManualProceed(a.clone()));
+    assert!(app.pending_confirm.is_some() && app.busy_label.is_none());
+    let _ = app.update(Message::ConfirmCancel);
+    let _ = app.update(Message::ManualProceed(p.clone()));
+    assert!(app.pending_confirm.is_none() && app.busy_label.is_none());
+    let _ = app.update(Message::ManualClicked(p.clone()));
+    let _ = app.update(Message::DebugInspectClicked);
+    assert!(app.pending_confirm.is_none() && app.debug_report.is_none());
+    app.busy_label = None;
+    app.debug_report = Some(report);
+    let _ = app.update(Message::ManualClicked(a.clone()));
+    let _ = app.update(Message::ManualProceed(a.clone()));
+    assert!(app.busy_label.is_some() && app.last_action.is_none());
+    assert!(app.pending_confirm.is_none() && app.debug_report.is_none());
+    app.busy_label = None;
+    let _ = app.update(Message::ManualProceed(a));
+    assert!(app.busy_label.is_none());
 }

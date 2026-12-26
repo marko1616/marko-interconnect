@@ -338,17 +338,55 @@ pub struct DebugProcessItem {
     pub active_broker: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct DebugAdapterItem {
-    pub name: String,
-    pub index: u64,
-    pub up: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualAction {
+    Kill,
+    Remove,
+}
+
+impl ManualAction {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Kill => "Force Kill",
+            Self::Remove => "Force Remove",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualTarget {
+    pub action: ManualAction,
+    pub label: String,
+    token: String,
+}
+
+impl ManualTarget {
+    fn parse(v: &Value) -> Option<Self> {
+        let action = match v["kind"].as_str()? {
+            "process" => ManualAction::Kill,
+            "adapter" => ManualAction::Remove,
+            _ => return None,
+        };
+        let token = v["token"].as_str()?;
+        let label = v["label"].as_str()?;
+        if label.trim().is_empty() || label.chars().any(char::is_control)
+            || token.len() != 64 || !token.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        Some(Self { action, label: label.into(), token: token.into() })
+    }
+
+    pub fn warning(&self) -> String {
+        format!("{}\nThis may affect another VPN. You accept the risk of disconnection, direct traffic, lost remote access or data, and possible reinstall or reboot. No undo. Try Stop All or the owning app first. Administrator confirmation follows.", self.label)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DebugInspectReport {
     pub processes: Vec<DebugProcessItem>,
-    pub adapters: Vec<DebugAdapterItem>,
+    pub targets: Vec<ManualTarget>,
+    pub notes: Vec<String>,
 }
 
 impl DebugInspectReport {
@@ -368,22 +406,21 @@ impl DebugInspectReport {
                     .collect()
             })
             .unwrap_or_default();
-        let adapters = v["adapters"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|a| DebugAdapterItem {
-                        name: a["name"].as_str().unwrap_or("").to_owned(),
-                        index: a["index"].as_u64().unwrap_or(0),
-                        up: a["up"].as_bool().unwrap_or(false),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            processes,
-            adapters,
-        }
+        let targets = v["targets"].as_array().into_iter().flatten()
+            .filter_map(ManualTarget::parse).collect();
+        let notes = v["notes"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect();
+        Self { processes, targets, notes }
+    }
+
+    pub fn contains(&self, target: &ManualTarget) -> bool {
+        self.targets.iter().filter(|t| t.token == target.token).count() == 1
+            && self.targets.contains(target)
+    }
+
+    // Consume the entire inspection on submission, even if elevation is canceled.
+    pub fn submit(self, target: ManualTarget) -> Option<Value> {
+        self.contains(&target).then(|| serde_json::json!({"token":target.token,"confirmed":true}))
     }
 }
 

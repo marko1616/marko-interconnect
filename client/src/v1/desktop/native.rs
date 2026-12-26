@@ -789,6 +789,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
                         "connect" => task("connect", v, manifest),
                         "recover" => portable::recover(manifest),
                         "debug-inspect" => portable::debug_inspect(&v, manifest),
+                        "debug-force" => portable::debug_force(&v, manifest),
                         _ => Err("Portable control requires the broker process owned by this window".into()),
                     }
                 } else {

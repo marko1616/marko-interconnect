@@ -102,6 +102,16 @@ func run(input *bufio.Reader) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--debug-inventory" {
+		if err := debugInventory(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--debug-force" {
+		os.Exit(debugForce(os.Args[2]))
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--verify-release" {
 		state, err := verifyRelease(os.Args[2])
 		if err != nil {

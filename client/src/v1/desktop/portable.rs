@@ -929,16 +929,26 @@ fn recover_locked(manifest: &str, startup: bool, user: &UserFiles) -> Result<Val
 }
 
 pub(super) fn debug_inspect(payload_in: &Value, manifest: &str) -> Result<Value, String> {
-    let _ = verify_payload(manifest)?;
+    let _guard = verify_payload(manifest)?;
     let root = home()?;
     let root_dir = root.to_string_lossy();
     let self_pid = std::process::id();
     let active_broker_pid = payload_in["broker_pid"].as_u64();
+    // Receipts annotate the list; a damaged receipt must not prevent
+    // inspecting engines or devices. Never use this fallback in Recover.
+    let mut notes = Vec::new();
     let state = files::read(&root.join("data/runtime-state.json"))
-        .map_err(error)?
+        .unwrap_or_else(|e| {
+            notes.push(format!("Cannot mark tracked processes: {e}"));
+            None
+        })
         .filter(|st| super::super::norm_path(&st.root_dir) == super::super::norm_path(&root_dir));
 
-    let raw_procs = marko_windows_selector_pipe::system::list_runtime_processes().map_err(error)?;
+    let raw_procs = marko_windows_selector_pipe::system::list_runtime_processes()
+        .unwrap_or_else(|e| {
+            notes.push(format!("Runtime annotation unavailable: {e}"));
+            Vec::new()
+        });
     let mut processes = Vec::new();
     for p in raw_procs {
         if p.pid == self_pid {
@@ -966,29 +976,65 @@ pub(super) fn debug_inspect(payload_in: &Value, manifest: &str) -> Result<Value,
         }));
     }
 
-    let mut adapters = Vec::new();
-    let t = topology(&payload("marko-capture.exe")?)?;
-    for a in t["adapters"].as_array().ok_or("Incomplete adapter inventory")? {
-        let name = a["name"].as_str().unwrap_or("");
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with("wg")
-            || lower.starts_with("interconn-")
-            || lower.starts_with("marko-")
-            || name == "MarkoV1ForwardTun"
-        {
-            adapters.push(json!({
-                "name": name,
-                "index": a["index"].as_u64().unwrap_or(0),
-                "up": a["up"].as_bool().unwrap_or(false),
-                "reason": a["association_reason"].as_str().unwrap_or(""),
-            }));
-        }
+    let child = Command::new(payload("marko-capture.exe")?)
+        .arg("--debug-inventory")
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot inspect tunnel devices: {e}"))?;
+    let out = super::super::probe::collect(child, Duration::from_secs(20))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Debug inventory failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
+    let mut report = super::super::json_boundary::object(&out.stdout, "Debug inventory")?;
+    if let Some(items) = report["notes"].as_array() {
+        notes.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    report["notes"] = json!(notes);
+    report["processes"] = json!(processes);
+    Ok(report)
+}
 
-    Ok(json!({
-        "processes": processes,
-        "adapters": adapters,
-    }))
+// This is a GUI one-shot only, not a broker command or a recovery step.
+// A fingerprint can only select an observation. Even a direct invocation
+// requires a final interactive prompt inside the elevated helper.
+pub(super) fn debug_force(request: &Value, manifest: &str) -> Result<Value, String> {
+    let token = request["token"].as_str().unwrap_or("");
+    if request.as_object().map(|o| o.len()) != Some(2)
+        || request["confirmed"] != true
+        || token.len() != 64
+        || !token.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err("Inspect again and confirm exactly one target.".into());
+    }
+    let _guard = verify_payload(manifest)?;
+    let child = match marko_windows_selector_pipe::spawn_elevated(
+        &payload("marko-capture.exe")?,
+        &format!("--debug-force {token}"),
+    ) {
+        Ok(child) => child,
+        Err(e) if e.raw_os_error() == Some(1223) => return Ok(json!({"result":"canceled"})),
+        Err(e) => return Err(format!("Cannot launch administrator confirmation: {e}")),
+    };
+    if !child.wait_timeout(u32::MAX) {
+        return Err("Lost contact with Debug. Check Windows and inspect again.".into());
+    }
+    match child.exit_code() {
+        Some(0) => Ok(json!({"result":"done"})),
+        Some(10) => Ok(json!({"result":"canceled"})),
+        Some(11) => Err("Target changed, disappeared or is ambiguous. Nothing forced. Inspect again.".into()),
+        Some(12) => Ok(json!({"result":"reboot"})),
+        Some(13) => Ok(json!({"result":"pending"})),
+        Some(14) => Err("Windows operation failed or could not be verified. See the administrator dialog and inspect again.".into()),
+        Some(15) => Err("Manual Debug requires administrator confirmation. Inspect again.".into()),
+        other => Err(format!("Unexpected Debug exit ({other:?}). Inspect again before acting.")),
+    }
 }
 
 struct Owned {
