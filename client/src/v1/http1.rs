@@ -15,10 +15,45 @@ pub(super) fn write_request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
+    write(stream, method, host, target, headers, body, "close")
+}
+
+pub(super) fn write_doh(
+    stream: &mut impl Write,
+    host: &str,
+    target: &str,
+    body: &[u8],
+    persistent: bool,
+) -> io::Result<()> {
+    let headers = [
+        ("Content-Type", "application/dns-message"),
+        ("Accept", "application/dns-message"),
+    ];
+    write(
+        stream,
+        "POST",
+        host,
+        target,
+        &headers,
+        body,
+        if persistent { "keep-alive" } else { "close" },
+    )
+}
+
+fn write(
+    stream: &mut impl Write,
+    method: &str,
+    host: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    connection: &str,
+) -> io::Result<()> {
     if target.bytes().any(|b| b <= 32 || b >= 127) || host.bytes().any(|b| b <= 32 || b >= 127) {
         return Err(invalid());
     }
-    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let mut head =
+        format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: {connection}\r\n");
     for (k, v) in headers {
         if v.bytes().any(|b| b == b'\r' || b == b'\n') {
             return Err(invalid());
@@ -29,19 +64,22 @@ pub(super) fn write_request(
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    // Avoid splitting small DoH posts into separate TLS header/body writes.
+    let mut message = head.into_bytes();
+    message.extend_from_slice(body);
+    stream.write_all(&message)?;
     stream.flush()
 }
 
 pub(super) struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    pub reusable: bool,
 }
 
 /// Reads a full response. `limit` caps the body; `content_type`, when given,
 /// must match the media type exactly. A body without length or chunking is read
-/// to EOF (the request always asks for `Connection: close`).
+/// to EOF and cannot be reused.
 pub(super) fn read_response(
     stream: &mut impl Read,
     limit: usize,
@@ -64,12 +102,19 @@ pub(super) fn read_response(
         ["HTTP/1.1" | "HTTP/1.0", code, ..] => code.parse::<u16>().map_err(|_| invalid())?,
         _ => return Err(invalid()),
     };
+    let mut persistent = status_line.starts_with("HTTP/1.1 ");
     let mut length = None;
     let mut chunked = false;
     let mut media = None;
     for line in lines.filter(|l| !l.is_empty()) {
         let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(invalid());
+        }
         let value = value.trim();
+        if key.eq_ignore_ascii_case("connection") && !value.eq_ignore_ascii_case("keep-alive") {
+            persistent = false;
+        }
         if key.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
                 return Err(invalid());
@@ -131,12 +176,21 @@ pub(super) fn read_response(
         body.resize(n, 0);
         reader.read_exact(&mut body)?;
     } else {
-        reader.take(limit as u64 + 1).read_to_end(&mut body)?;
+        reader
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut body)?;
         if body.len() > limit {
             return Err(too_large());
         }
     }
-    Ok(Response { status, body })
+    // No pipelining: unsolicited read-ahead cannot be the next answer.
+    let reusable = persistent && (length.is_some() || chunked) && reader.buffer().is_empty();
+    Ok(Response {
+        status,
+        body,
+        reusable,
+    })
 }
 
 #[cfg(test)]
@@ -153,23 +207,74 @@ mod tests {
             "SPDY 200 OK\r\n\r\n",
         ];
         for case in cases {
-            assert!(read_response(&mut case.as_bytes(), 65535, dns).is_err(), "{case}");
+            assert!(
+                read_response(&mut case.as_bytes(), 65535, dns).is_err(),
+                "{case}"
+            );
         }
         let good = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n\r\n";
-        assert_eq!(read_response(&mut &good[..], 65535, dns).unwrap().body, b"ping");
+        assert_eq!(
+            read_response(&mut &good[..], 65535, dns).unwrap().body,
+            b"ping"
+        );
         let redirect = b"HTTP/1.1 302 Found\r\nLocation: x\r\nContent-Length: 0\r\n\r\n";
-        assert_eq!(read_response(&mut &redirect[..], 10, None).unwrap().status, 302);
+        assert_eq!(
+            read_response(&mut &redirect[..], 10, None).unwrap().status,
+            302
+        );
         let eof = b"HTTP/1.0 200 OK\r\n\r\n{\"a\":1}";
-        assert_eq!(read_response(&mut &eof[..], 64, None).unwrap().body, b"{\"a\":1}");
+        assert_eq!(
+            read_response(&mut &eof[..], 64, None).unwrap().body,
+            b"{\"a\":1}"
+        );
         assert!(read_response(&mut &eof[..], 3, None).is_err());
     }
 
     #[test]
     fn request_head_refuses_header_injection() {
         let mut out = Vec::new();
-        write_request(&mut out, "GET", "api.example", "/v1/profiles", &[("Authorization", "Bearer t")], b"").unwrap();
+        write_request(
+            &mut out,
+            "GET",
+            "api.example",
+            "/v1/profiles",
+            &[("Authorization", "Bearer t")],
+            b"",
+        )
+        .unwrap();
         assert!(out.starts_with(b"GET /v1/profiles HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer t\r\n\r\n"));
-        assert!(write_request(&mut Vec::new(), "GET", "a", "/x", &[("X", "a\r\nInjected: 1")], b"").is_err());
+        assert!(write_request(
+            &mut Vec::new(),
+            "GET",
+            "a",
+            "/x",
+            &[("X", "a\r\nInjected: 1")],
+            b""
+        )
+        .is_err());
         assert!(write_request(&mut Vec::new(), "GET", "a", "/x y", &[], b"").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn persistence_requires_an_unambiguous_complete_http11_response() {
+    let reusable = |wire: &str| {
+        read_response(&mut wire.as_bytes(), 128, None)
+            .unwrap()
+            .reusable
+    };
+    assert!(reusable("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"));
+    assert!(reusable(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+    ));
+    for wire in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: Close\r\n\r\na",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive, close\r\n\r\na",
+        "HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\na",
+        "HTTP/1.1 200 OK\r\n\r\na",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nab",
+    ] {
+        assert!(!reusable(wire));
     }
 }

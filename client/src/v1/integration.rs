@@ -668,3 +668,75 @@ fn https_dns_udp_selection_refresh_stop_lifecycle() {
     drop(ingress);
     assert!(TcpStream::connect(old).is_err());
 }
+
+#[test]
+#[ignore = "requires V1_TEST_TLS and V1_PUBLISHER_FIXTURES"]
+fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
+    let root = std::path::PathBuf::from(std::env::var_os("V1_PUBLISHER_FIXTURES").unwrap());
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("policy.json")).unwrap()).unwrap();
+    policy["dns"]["bootstrap"]["server"] = serde_json::json!("127.0.0.1");
+    policy["dns"]["upstream"]["server"] = serde_json::json!("127.0.0.1");
+    let pair = Pair::parse(
+        &serde_json::to_vec(&policy).unwrap(),
+        &std::fs::read(root.join("dial.json")).unwrap(),
+        "device-1",
+        "blacklist-full",
+    )
+    .unwrap();
+    let dial = pair.prepare_dial(1.try_into().unwrap()).unwrap();
+    let (trust, server) = tls();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counts = connections.clone();
+    let listener = Listener::start(move |s| {
+        let index = counts.fetch_add(1, Ordering::SeqCst);
+        let mut tls =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(server.clone()).unwrap(), s);
+        // First connection supports two requests, then goes silently stale.
+        for _ in 0..if index == 0 { 2 } else { 1 } {
+            let (first, q) = http_request(&mut tls);
+            assert!(first.starts_with("POST /dns-query "));
+            let mut body =
+                Question::request(&q)
+                    .unwrap()
+                    .response(&q, &["192.0.2.1".parse().unwrap()], 0);
+            if index == 2 {
+                body[0] ^= 1;
+            }
+            let connection = if index == 1 { "close" } else { "keep-alive" };
+            write!(tls,"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",body.len()).unwrap();
+            tls.write_all(&body).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+    let dns = DnsRuntime::for_test(trust, listener.addr.port());
+    let ask = |p: &Policy, name| {
+        dns.resolve(
+            p,
+            &dial,
+            dial.endpoint(),
+            Dns::FollowRoute,
+            &Route::Direct,
+            name,
+        )
+    };
+    let p = pair.policy();
+    assert!(p.doh(Dns::FollowRoute,&Route::Direct).unwrap().0.is_loopback());
+    for (name, count) in [("a.invalid", 1), ("b.invalid", 1), ("c.invalid", 2)] {
+        assert_eq!(ask(p, name).unwrap().to_string(), "192.0.2.1");
+        assert_eq!(connections.load(Ordering::SeqCst), count);
+    }
+    assert!(ask(p, "bad.invalid").is_err());
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        3,
+        "invalid reply must not be replayed"
+    );
+    ask(p, "bad.invalid").unwrap();
+    ask(p, "bad.invalid").unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 4);
+    let mut changed = p.clone();
+    changed.rotate_dns_epoch();
+    ask(&changed, "bad.invalid").unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 5);
+}

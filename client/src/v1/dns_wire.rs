@@ -20,7 +20,7 @@ fn name(b: &[u8], at: &mut usize) -> io::Result<String> {
         if n & 0xc0 == 0xc0 {
             let dest = (word(b, pos)? & 0x3fff) as usize;
             // DNS compression must point backwards; loops/forward references reject.
-            if dest >= pos {
+            if dest < 12 || dest >= pos {
                 return Err(invalid());
             }
             if !jumped {
@@ -59,6 +59,7 @@ fn name(b: &[u8], at: &mut usize) -> io::Result<String> {
     }
     Err(invalid())
 }
+#[derive(Clone)]
 pub(super) struct Question {
     pub name: String,
     pub kind: u16,
@@ -85,6 +86,20 @@ impl Question {
         // EDNS is forwarded transparently for upstream queries, never interpreted as a question.
         Self::parse(b)
     }
+    // ID-independent replay is safe for a plain question or one well-framed
+    // OPT. Forward other extensions (e.g. TSIG) without sharing or rewriting.
+    pub fn shareable(&self, b: &[u8]) -> bool {
+        match word(b, 10) {
+            Ok(0) => self.end == b.len(),
+            Ok(1) => {
+                b.get(self.end..self.end + 3) == Some(&[0, 0, 41])
+                    && word(b, self.end + 9)
+                        .is_ok_and(|n| self.end + 11 + usize::from(n) == b.len())
+            }
+            _ => false,
+        }
+    }
+
     pub fn response(&self, request: &[u8], addresses: &[IpAddr], rcode: u8) -> Vec<u8> {
         let addresses: Vec<_> = addresses
             .iter()
@@ -201,6 +216,7 @@ pub(super) enum Lifetime {
 pub(super) struct Answer {
     pub addresses: Vec<(IpAddr, u32)>,
     pub lifetime: Option<Lifetime>,
+    ttls: Vec<(usize, u32)>,
 }
 pub(super) fn inspect(request: &[u8], reply: &[u8]) -> io::Result<Answer> {
     let q = Question::request(request)?;
@@ -268,10 +284,16 @@ pub(super) fn inspect(request: &[u8], reply: &[u8]) -> io::Result<Answer> {
             .map(Lifetime::Negative),
     };
     Ok(Answer {
+        ttls: all
+            .iter()
+            .filter(|r| r.kind != KIND_OPT)
+            .map(|r| (r.ttl_at, r.ttl))
+            .collect(),
         addresses,
         lifetime,
     })
 }
+#[cfg(test)]
 pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> {
     Ok(inspect(request, reply)?
         .addresses
@@ -279,18 +301,36 @@ pub(super) fn validate(request: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> 
         .map(|(ip, _)| ip)
         .collect())
 }
-/// Re-issues a stored reply for a new request: its transaction ID, TTLs reduced by `elapsed`.
-pub(super) fn aged(reply: &[u8], request: &[u8], elapsed: u32) -> io::Result<Vec<u8>> {
-    let question = Question::parse(reply)?;
-    let mut out = reply.to_vec();
-    out[..2].copy_from_slice(request.get(..2).ok_or_else(invalid)?);
-    for rr in records(reply, question.end)? {
-        if rr.kind != KIND_OPT {
-            out[rr.ttl_at..rr.ttl_at + 4]
-                .copy_from_slice(&rr.ttl.saturating_sub(elapsed).to_be_bytes());
-        }
+/// TTL offsets and bytes are inseparable and cannot be supplied by a cache caller.
+pub(super) struct Verified {
+    wire: Vec<u8>,
+    answer: Answer,
+}
+
+impl Verified {
+    pub fn new(request: &[u8], wire: Vec<u8>) -> io::Result<Self> {
+        let answer = inspect(request, &wire)?;
+        Ok(Self { wire, answer })
     }
-    Ok(out)
+    pub fn lifetime(&self) -> Option<Lifetime> {
+        self.answer.lifetime
+    }
+    pub fn first_ip(&self) -> Option<IpAddr> {
+        self.answer.addresses.first().map(|a| a.0)
+    }
+    pub fn into_wire(self) -> Vec<u8> {
+        self.wire
+    }
+    pub fn aged(&self, id: [u8; 2], elapsed: u32) -> Vec<u8> {
+        let mut out = self.wire.clone();
+        out[..2].copy_from_slice(&id);
+        if elapsed != 0 {
+            for &(at, ttl) in &self.answer.ttls {
+                out[at..at + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
+            }
+        }
+        out
+    }
 }
 #[cfg(test)]
 pub(super) mod tests {
@@ -378,7 +418,7 @@ pub(super) mod tests {
         );
         let mut next = query("example.invalid", 1).unwrap();
         next[..2].copy_from_slice(&[a[0] ^ 0xff, a[1]]);
-        let reissued = aged(&a, &next, 10).unwrap();
+        let reissued = Verified::new(&q, a).unwrap().aged([next[0], next[1]], 10);
         let answer = inspect(&next, &reissued).unwrap();
         assert_eq!(
             answer.addresses.iter().map(|x| x.1).collect::<Vec<_>>(),

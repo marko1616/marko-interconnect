@@ -61,10 +61,16 @@ Windows TUN 只有取得有效的進程標記才填進程，名稱可有而路�
 
 [UDP 轉發](../../client/src/v1/udp/jobs.rs)在策略或選擇發佈後暫停舊轉發並重新驗證。只在路由、目標和撥號器身份均相同時保留傳輸；換核則等待新上行建立傳輸。這不保證已建立的 TCP 能遷移、已取得舊策略的規劃能完成，或應用快取會同步失效。以下案例若未特別寫並發，操作依列出的次序完成。
 
+### 入口與本機轉發
+
+[入口執行緒](../../client/src/v1/forward/ingress.rs)透過 Mio 等待 Mixed、TUN TCP 與託管 DNS 的可讀事件。輪流處理各入口，每批最多 16 輪；只有 WouldBlock 清除就緒記號。握手（64）或 DNS（8）滿額時保留記號，名額釋放喚醒入口；轉發名額仍為 512。停止時監督者喚醒並回收入口。子進程、管道及恢復檢查有自己的維護週期，不決定收包時間。
+
+Rust 在本機回環入口與到核心的回環 SOCKS 端啟用 TCP_NODELAY，不改 LAN 客戶端、外部 Direct socket 或系統 ACK 策略。[Capture](../../client/capture/packet.go) 在同步寫入期間借用封包 View，寫入結束後才釋放。需要保留位元組的呼叫者仍使用 Receive。
+
 ### 例子與審查
 
 先列 K 網段 → Direct，再列 shop.example → JP，Final 也指向 JP。交域名時普通規則命中 JP，解析得到 K 內的 X 後不重判。只刪域名規則：首次仍是 JP，現在是 Final，會以 X 重判成 Direct。兩條路徑都可以在各自的每一輪滿足路由契約。是否需要第二輪，不是 RT-A.H 的結論。見[Windows 對照](../../client/docs/irm1.md)。
 
 將兩種分支壓縮為一個僅存出口的快取，可能丟失本版需要的再判資訊。如果也用它替代新一輪的勝者計算，就必須按路由條文審查。只修改首包等待時間，則不因這五條公理自動要求所有端同步修改。
 
-核對：[規劃](../../client/src/v1/flow.rs#L186) · [策略快照](../../client/src/v1/flow.rs#L114) · [前置判定](../../client/src/v1/policy.rs#L523) · [TCP 入口](../../client/src/v1/forward.rs#L593) · [首包上限](../../client/src/v1/sniff.rs#L95)
+核對：[規劃](../../client/src/v1/flow.rs#L186) · [策略快照](../../client/src/v1/flow.rs#L114) · [前置判定](../../client/src/v1/policy.rs#L539) · [TCP 入口](../../client/src/v1/forward.rs#L596) · [首包上限](../../client/src/v1/sniff.rs#L95)

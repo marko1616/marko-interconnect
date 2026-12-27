@@ -192,6 +192,8 @@ pub enum Decision {
 
 #[derive(Clone)]
 pub struct Policy {
+    #[cfg(any(windows, test))]
+    dns_epoch: super::dns::Epoch,
     raw: RawPolicy,
     rules: Vec<Vec<Compiled>>,
     selected: BTreeMap<String, Member>,
@@ -292,6 +294,8 @@ impl Policy {
             return Err("invalid fake IP pools");
         }
         let policy = Self {
+            #[cfg(any(windows, test))]
+            dns_epoch: super::dns::Epoch::fresh(),
             raw,
             rules,
             selected: BTreeMap::new(),
@@ -447,6 +451,16 @@ impl Policy {
             .collect()
     }
     #[cfg(any(windows, test))]
+    pub(super) fn dns_epoch(&self) -> super::dns::Epoch {
+        self.dns_epoch
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn rotate_dns_epoch(&mut self) {
+        self.dns_epoch = super::dns::Epoch::fresh();
+    }
+
+    #[cfg(any(windows, test))]
     pub(super) fn retain_selection(&mut self, old: &Self) {
         for (group, member) in &old.selected {
             let _ = self.select(group, member.clone());
@@ -463,6 +477,8 @@ impl Policy {
             return Err("not a group member");
         }
         self.selected.insert(group.into(), member);
+        #[cfg(any(windows, test))]
+        self.rotate_dns_epoch();
         Ok(())
     }
     pub fn names(&self) -> impl Iterator<Item = (&str, &str)> {

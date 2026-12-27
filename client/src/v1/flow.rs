@@ -467,7 +467,7 @@ mod tests {
             let dns = DnsRuntime::new();
             for name in names {
                 let q = query(name, 1).unwrap();
-                dns.cache_direct_answer(old.policy(), &q, &[203, 0, 113, 9]);
+                dns.cache_direct_answer(old.policy(), &dial, &q, &[203, 0, 113, 9]);
                 let reply = dns.answer(old.policy(), &dial, core, &q).unwrap();
                 assert_eq!(
                     validate(&q, &reply).unwrap(),

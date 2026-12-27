@@ -36,6 +36,8 @@ pub struct Pair {
     egress_families: Option<super::egress::UplinkFamilies>,
 }
 pub struct Dial {
+    #[cfg(any(windows, test))]
+    dns_epoch: super::dns::Epoch,
     // Bound at preparation, never reconstructed from the latest supervisor state.
     #[cfg(any(windows, test))]
     endpoint: std::net::SocketAddr,
@@ -240,6 +242,8 @@ impl Pair {
         config["route"] = json!({"default_domain_resolver":"bootstrap","rules":rules});
         Ok(Dial {
             #[cfg(any(windows, test))]
+            dns_epoch: super::dns::Epoch::fresh(),
+            #[cfg(any(windows, test))]
             endpoint: (Ipv4Addr::LOCALHOST, port.get()).into(),
             #[cfg(any(windows, test))]
             identity: self.dial_identity(),
@@ -250,6 +254,10 @@ impl Pair {
     }
 }
 impl Dial {
+    #[cfg(any(windows, test))]
+    pub(super) fn dns_epoch(&self) -> super::dns::Epoch {
+        self.dns_epoch
+    }
     #[cfg(any(windows, test))]
     pub(super) fn endpoint(&self) -> std::net::SocketAddr {
         self.endpoint

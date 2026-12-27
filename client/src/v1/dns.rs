@@ -1,8 +1,8 @@
 //! Forward-runtime DNS. Only numeric, authenticated TLS DoH; no OS resolver API.
 //!
-//! Layers: [`fake_ip`] mints and restores FakeIPs, [`doh`] performs one uncached
-//! exchange, [`cache`] reuses validated replies within their TTL (partitioned by
-//! upstream and exit). A real address never implies a domain.
+//! FakeIP mappings are independent of the cache and the HTTP/1 connection pool.
+//! Requests share only within one policy, dial, endpoint and exit. A real
+//! address never implies a domain.
 mod cache;
 mod contract;
 mod doh;
@@ -14,8 +14,8 @@ use super::{
     forward::{Host, Target},
     Context, Decision, Dial, Dns, Policy, Route,
 };
-use cache::{Answered, Key, ResponseCache};
-pub(in crate::v1) use contract::DnsRuntime;
+use cache::{Answered, Datagram, Delivery, Key, ResponseCache};
+pub(in crate::v1) use contract::{DnsRuntime, Epoch};
 use contract::{Upstream, Via};
 pub(super) use fake_ip::contains;
 use fake_ip::{FakeIpTable, Lookup};
@@ -23,7 +23,6 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 fn invalid() -> io::Error {
@@ -33,9 +32,23 @@ fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
+impl Epoch {
+    pub(super) fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 impl Upstream {
     /// The DoH endpoint and transport a query must use. Reject and private routes cannot resolve.
-    fn select(policy: &Policy, dns: Dns, route: &Route) -> io::Result<Self> {
+    fn select(
+        policy: &Policy,
+        dial: &Dial,
+        core: SocketAddr,
+        dns: Dns,
+        route: &Route,
+    ) -> io::Result<Self> {
         let (server, path) = policy.doh(dns, route).ok_or_else(denied)?;
         if path.bytes().any(|b| b <= 32 || b >= 127) {
             return Err(invalid());
@@ -46,6 +59,9 @@ impl Upstream {
             (_, Route::Node(id)) => Via::Node(id.clone()),
         };
         Ok(Self {
+            policy: policy.dns_epoch(),
+            dial: dial.dns_epoch(),
+            core,
             server,
             path: path.to_owned(),
             via,
@@ -54,10 +70,14 @@ impl Upstream {
 }
 
 impl DnsRuntime {
+    pub(super) fn prune_idle(&self) {
+        self.pool.prune();
+    }
     fn with_trust(tls: Arc<rustls::ClientConfig>, port: u16) -> Self {
         Self {
             fake: Mutex::new(FakeIpTable::default()),
             cache: Mutex::new(ResponseCache::new()),
+            pool: doh::Pool::default(),
             tls,
             port,
         }
@@ -97,9 +117,22 @@ impl DnsRuntime {
     }
 
     #[cfg(test)]
-    pub(super) fn cache_direct_answer(&self, policy: &Policy, request: &[u8], ip: &[u8; 4]) {
-        let upstream = Upstream::select(policy, Dns::FollowRoute, &Route::Direct).unwrap();
-        let key = Key::new(upstream, &Question::request(request).unwrap());
+    pub(super) fn cache_direct_answer(
+        &self,
+        policy: &Policy,
+        dial: &Dial,
+        request: &[u8],
+        ip: &[u8; 4],
+    ) {
+        let upstream = Upstream::select(
+            policy,
+            dial,
+            dial.endpoint(),
+            Dns::FollowRoute,
+            &Route::Direct,
+        )
+        .unwrap();
+        let key = Key::new(upstream, request);
         self.cached(key, request, || {
             Ok(dns_wire::tests::reply_with(request, &[(1, 300, ip)], None))
         })
@@ -117,53 +150,44 @@ impl DnsRuntime {
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
         Question::request(query)?;
-        let upstream = Upstream::select(policy, dns, route)?;
-        doh::exchange(&self.tls, self.port, &upstream, dial, core, query)
+        let upstream = Upstream::select(policy, dial, core, dns, route)?;
+        doh::exchange(self, &upstream, dial, query, doh::Mode::Fresh)
+            .map(dns_wire::Verified::into_wire)
     }
 
     fn lookup(
         &self,
-        policy: &Policy,
+        upstream: Upstream,
         dial: &Dial,
-        core: SocketAddr,
-        dns: Dns,
-        route: &Route,
         query: &[u8],
-    ) -> io::Result<Answered> {
-        let question = Question::request(query)?;
-        let upstream = Upstream::select(policy, dns, route)?;
-        let key = Key::new(upstream.clone(), &question);
-        self.cached(key, query, || {
-            doh::exchange(&self.tls, self.port, &upstream, dial, core, query)
-        })
+        question: &Question,
+        managed: Option<&Datagram>,
+    ) -> io::Result<Delivery> {
+        let fetch = || doh::exchange(self, &upstream, dial, query, doh::Mode::Pooled);
+        if !question.shareable(query) {
+            let answer = fetch()?;
+            return Ok(Delivery::Ready(Answered {
+                first_ip: answer.first_ip(),
+                reply: answer.into_wire(),
+            }));
+        }
+        let key = Key::new(upstream.clone(), query);
+        cache::lookup(&self.cache, key, [query[0], query[1]], managed, fetch)
     }
 
-    /// Serves `request` from cache or `fetch`, storing validated replies by TTL.
+    #[cfg(test)]
     fn cached(
         &self,
         key: Key,
         request: &[u8],
         fetch: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<Answered> {
-        let now = Instant::now();
-        if let Some(hit) = self
-            .cache
-            .lock()
-            .map_err(|_| invalid())?
-            .get(&key, request, now)
-        {
-            return Ok(hit);
+        match cache::lookup(&self.cache, key, [request[0], request[1]], None, || {
+            dns_wire::Verified::new(request, fetch()?)
+        })? {
+            Delivery::Ready(answer) => Ok(answer),
+            Delivery::Delegated => unreachable!(),
         }
-        let reply = fetch()?;
-        let answer = dns_wire::inspect(request, &reply)?;
-        self.cache
-            .lock()
-            .map_err(|_| invalid())?
-            .put(key, &reply, &answer, now);
-        Ok(Answered {
-            reply,
-            first_ip: answer.addresses.first().map(|a| a.0),
-        })
     }
 
     /// Resolve a name for dialing or second-pass routing.
@@ -181,7 +205,12 @@ impl DnsRuntime {
         }
         for kind in [1, 28] {
             let query = dns_wire::query(domain, kind)?;
-            let answered = self.lookup(policy, dial, core, dns, route, &query)?;
+            let upstream = Upstream::select(policy, dial, core, dns, route)?;
+            let Delivery::Ready(answered) =
+                self.lookup(upstream, dial, &query, &Question::request(&query)?, None)?
+            else {
+                return Err(invalid());
+            };
             if let Some(ip) = answered.first_ip {
                 return Ok(ip);
             }
@@ -197,9 +226,70 @@ impl DnsRuntime {
         core: SocketAddr,
         request: &[u8],
     ) -> io::Result<Vec<u8>> {
-        let q = Question::request(request)?;
+        match self.dispatch(
+            policy,
+            dial,
+            core,
+            request,
+            &Question::request(request)?,
+            None,
+        )? {
+            Delivery::Ready(answer) => Ok(answer.reply),
+            Delivery::Delegated => Err(invalid()),
+        }
+    }
+
+    /// A follower delegates its reply to the leader instead of occupying one
+    /// of the eight managed DNS workers for an upstream round trip.
+    pub(super) fn managed(
+        &self,
+        selection: &super::selection::Selection,
+        request: &[u8],
+        socket: Arc<std::net::UdpSocket>,
+        peer: SocketAddr,
+    ) {
+        let Ok(q) = Question::request(request) else {
+            return;
+        };
+        let to = Datagram {
+            socket,
+            peer,
+            question: q,
+            id: [request[0], request[1]],
+        };
+        match selection.acquire().and_then(|(policy, dial)| {
+            self.dispatch(
+                &policy,
+                &dial,
+                dial.endpoint(),
+                request,
+                &to.question,
+                Some(&to),
+            )
+        }) {
+            Ok(Delivery::Ready(answer)) => to.send(&answer.reply),
+            Ok(Delivery::Delegated) => (),
+            Err(_) => to.fail(),
+        }
+    }
+
+    fn dispatch(
+        &self,
+        policy: &Policy,
+        dial: &Dial,
+        core: SocketAddr,
+        request: &[u8],
+        q: &Question,
+        managed: Option<&Datagram>,
+    ) -> io::Result<Delivery> {
+        let local = |reply| {
+            Ok(Delivery::Ready(Answered {
+                reply,
+                first_ip: None,
+            }))
+        };
         if let Some(ips) = policy.hosts(&q.name) {
-            return Ok(q.response(request, ips, 0));
+            return local(q.response(request, ips, 0));
         }
         let (route, dns) = match policy.decide(
             Context {
@@ -211,7 +301,7 @@ impl DnsRuntime {
             Decision::Route { route, dns, .. } | Decision::Resolve { route, dns } => (route, dns),
         };
         if matches!(route, Route::Reject | Route::PrivateNetwork(_)) {
-            return Ok(q.response(request, &[], 5));
+            return local(q.response(request, &[], 5));
         }
         if matches!(q.kind, 1 | 28) && matches!(route, Route::Node(_)) {
             let pool = policy.fake_pools()[usize::from(q.kind == 28)];
@@ -220,9 +310,10 @@ impl DnsRuntime {
                     .lock()
                     .map_err(|_| invalid())?
                     .allocate(pool, &q.name, q.kind == 28)?;
-            return Ok(q.response(request, &[ip], 0));
+            return local(q.response(request, &[ip], 0));
         }
-        Ok(self.lookup(policy, dial, core, dns, &route, request)?.reply)
+        let upstream = Upstream::select(policy, dial, core, dns, &route)?;
+        self.lookup(upstream, dial, request, q, managed)
     }
 }
 
@@ -234,6 +325,9 @@ mod tests {
 
     fn upstream() -> Upstream {
         Upstream {
+            policy: Epoch(1),
+            dial: Epoch(2),
+            core: "127.0.0.1:9999".parse().unwrap(),
             server: "192.0.2.53".parse().unwrap(),
             path: "/dns-query".into(),
             via: Via::Direct,
@@ -246,7 +340,7 @@ mod tests {
         let fetches = Cell::new(0);
         let ask = |name: &str| {
             let q = dns_wire::query(name, 1).unwrap();
-            let key = Key::new(upstream(), &Question::request(&q).unwrap());
+            let key = Key::new(upstream(), &q);
             let answered = dns
                 .cached(key, &q, || {
                     fetches.set(fetches.get() + 1);
@@ -272,7 +366,7 @@ mod tests {
     fn invalid_or_failed_replies_are_not_cached() {
         let dns = DnsRuntime::new();
         let q = dns_wire::query("bad.example", 1).unwrap();
-        let key = || Key::new(upstream(), &Question::request(&q).unwrap());
+        let key = || Key::new(upstream(), &q);
         assert!(dns
             .cached(key(), &q, || Err(io::ErrorKind::TimedOut.into()))
             .is_err());

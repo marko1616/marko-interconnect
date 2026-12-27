@@ -27,9 +27,11 @@ impl Active {
         if !dial.matches(&pair) {
             return Err("dial changed; restart required");
         }
+        let mut policy = pair.into_policy();
+        policy.rotate_dns_epoch();
         Ok(Self {
             udp_epoch: Arc::new(()),
-            policy: pair.into_policy(),
+            policy,
             dial,
         })
     }

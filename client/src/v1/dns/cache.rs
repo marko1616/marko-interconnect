@@ -1,70 +1,207 @@
-//! TTL-bounded cache of validated DoH replies, partitioned by upstream and exit.
+//! TTL cache and flight admission share exactly one short critical section.
+//! No waiting, packet delivery or upstream I/O while holding the state lock.
 use super::{contract::Upstream, ttl_map::TtlMap};
-use crate::v1::dns_wire::{self, Answer, Lifetime, Question};
+use crate::v1::dns_wire::{Lifetime, Verified};
 use std::{
-    net::IpAddr,
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, SocketAddr, UdpSocket},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const CAPACITY: usize = 4096;
 const MAX_POSITIVE: u32 = 3600;
 const MAX_NEGATIVE: u32 = 300;
+const MAX_FOLLOWERS: usize = 128;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key {
     upstream: Upstream,
-    name: String,
-    kind: u16,
+    // Keep flags, case, class and all EDNS bytes. Only the transaction ID varies.
+    question: Vec<u8>,
 }
 
 impl Key {
-    pub(super) fn new(upstream: Upstream, question: &Question) -> Self {
+    pub(super) fn new(upstream: Upstream, question: &[u8]) -> Self {
         Self {
             upstream,
-            name: question.name.clone(),
-            kind: question.kind,
+            question: question[2..].to_vec(),
         }
     }
 }
 
+#[derive(Clone)]
 struct Stored {
-    reply: Vec<u8>,
-    first_ip: Option<IpAddr>,
+    reply: Arc<Verified>,
     stored: Instant,
 }
 
-/// A reply ready for one specific request, with record TTLs already aged.
 pub(super) struct Answered {
     pub(super) reply: Vec<u8>,
     pub(super) first_ip: Option<IpAddr>,
 }
 
-pub(super) struct ResponseCache(TtlMap<Key, Stored>);
+impl Stored {
+    fn issue(&self, id: [u8; 2], now: Instant) -> Answered {
+        let elapsed = u32::try_from(now.duration_since(self.stored).as_secs()).unwrap_or(u32::MAX);
+        Answered {
+            reply: self.reply.aged(id, elapsed),
+            first_ip: self.reply.first_ip(),
+        }
+    }
+}
+
+pub(super) struct ResponseCache {
+    entries: TtlMap<Key, Stored>,
+    pending: BTreeMap<Key, Vec<Follower>>,
+}
 
 impl ResponseCache {
     pub(super) fn new() -> Self {
-        Self(TtlMap::new(CAPACITY))
+        Self {
+            entries: TtlMap::new(CAPACITY),
+            pending: BTreeMap::new(),
+        }
     }
-
-    pub(super) fn get(&self, key: &Key, request: &[u8], now: Instant) -> Option<Answered> {
-        let stored = self.0.get(key, now)?;
-        let elapsed = u32::try_from(now.duration_since(stored.stored).as_secs()).ok()?;
-        Some(Answered {
-            reply: dns_wire::aged(&stored.reply, request, elapsed).ok()?,
-            first_ip: stored.first_ip,
-        })
+    #[cfg(test)]
+    fn get(&self, key: &Key, id: [u8; 2], now: Instant) -> Option<Answered> {
+        Some(self.entries.get(key, now)?.issue(id, now))
     }
+    fn put(&mut self, key: Key, reply: Arc<Verified>, now: Instant) {
+        if let Some(ttl) = lifetime(reply.lifetime()) {
+            self.entries
+                .insert(key, Stored { reply, stored: now }, ttl, now);
+        }
+    }
+}
 
-    pub(super) fn put(&mut self, key: Key, reply: &[u8], answer: &Answer, now: Instant) {
-        let Some(ttl) = lifetime(answer.lifetime) else {
-            return;
+#[derive(Clone)]
+pub(super) struct Datagram {
+    pub socket: Arc<UdpSocket>,
+    pub peer: SocketAddr,
+    pub question: crate::v1::dns_wire::Question,
+    pub id: [u8; 2],
+}
+impl Datagram {
+    pub(super) fn fail(&self) {
+        self.send(&self.question.response(&self.id, &[], 2));
+    }
+    pub(super) fn send(&self, bytes: &[u8]) {
+        if let Err(e) = self.socket.send_to(bytes, self.peer) {
+            crate::v1::diagnostics::event("WARN", "dns", "reply.failed", e.to_string());
+        }
+    }
+}
+
+pub(super) enum Delivery {
+    Ready(Answered),
+    Delegated,
+}
+
+type Outcome = Result<Stored, io::ErrorKind>;
+enum Follower {
+    Waiting(mpsc::SyncSender<Outcome>),
+    Managed(Datagram),
+}
+
+impl Follower {
+    fn finish(self, result: &Outcome) {
+        match self {
+            Self::Waiting(tx) => {
+                let _ = tx.try_send(result.clone());
+            }
+            Self::Managed(to) => match result {
+                Ok(stored) => {
+                    to.send(&stored.issue(to.id, Instant::now()).reply);
+                }
+                Err(_) => to.fail(),
+            },
+        }
+    }
+}
+
+// A dropped leader must leave no stranded entry (including unwind).
+struct Leader<'a> {
+    state: &'a Mutex<ResponseCache>,
+    key: Option<Key>,
+}
+impl Leader<'_> {
+    fn finish(mut self, result: Outcome) {
+        self.publish(result);
+    }
+    fn publish(&mut self, result: Outcome) {
+        let Some(key) = self.key.take() else { return };
+        let followers = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let followers = state.pending.remove(&key).unwrap_or_default();
+            if let Ok(stored) = &result {
+                state.put(key, stored.reply.clone(), stored.stored);
+            }
+            followers
         };
-        let stored = Stored {
-            reply: reply.to_vec(),
-            first_ip: answer.addresses.first().map(|a| a.0),
-            stored: now,
-        };
-        self.0.insert(key, stored, ttl, now);
+        for f in followers {
+            f.finish(&result);
+        }
+    }
+}
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        self.publish(Err(io::ErrorKind::Interrupted));
+    }
+}
+
+pub(super) fn lookup(
+    state: &Mutex<ResponseCache>,
+    key: Key,
+    id: [u8; 2],
+    managed: Option<&Datagram>,
+    fetch: impl FnOnce() -> io::Result<Verified>,
+) -> io::Result<Delivery> {
+    let mut guard = state.lock().map_err(|_| super::invalid())?;
+    let now = Instant::now();
+    if let Some(hit) = guard.entries.get(&key, now).cloned() {
+        drop(guard);
+        return Ok(Delivery::Ready(hit.issue(id, now)));
+    }
+    if let Some(followers) = guard.pending.get_mut(&key) {
+        if followers.len() >= MAX_FOLLOWERS {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if let Some(to) = managed {
+            followers.push(Follower::Managed(to.clone()));
+            return Ok(Delivery::Delegated);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        followers.push(Follower::Waiting(tx));
+        drop(guard);
+        let stored = rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::Interrupted,
+            })??;
+        return Ok(Delivery::Ready(stored.issue(id, Instant::now())));
+    }
+    guard.pending.insert(key.clone(), Vec::new());
+    drop(guard);
+    let leader = Leader {
+        state,
+        key: Some(key),
+    };
+    match fetch() {
+        Ok(reply) => {
+            let stored = Stored {
+                reply: Arc::new(reply),
+                stored: Instant::now(),
+            };
+            leader.finish(Ok(stored.clone()));
+            Ok(Delivery::Ready(stored.issue(id, Instant::now())))
+        }
+        Err(e) => {
+            leader.finish(Err(e.kind()));
+            Err(e)
+        }
     }
 }
 
@@ -81,15 +218,19 @@ fn lifetime(lifetime: Option<Lifetime>) -> Option<Duration> {
 mod tests {
     use super::super::contract::Via;
     use super::*;
+    use crate::v1::dns_wire;
     use crate::v1::dns_wire::{query, tests::reply_with};
 
-    fn key(q: &[u8], via: Via) -> Key {
+    pub(super) fn key(q: &[u8], via: Via) -> Key {
         let upstream = Upstream {
+            policy: super::super::Epoch(1),
+            dial: super::super::Epoch(2),
+            core: "127.0.0.1:9999".parse().unwrap(),
             server: "192.0.2.53".parse().unwrap(),
             path: "/dns-query".into(),
             via,
         };
-        Key::new(upstream, &Question::request(q).unwrap())
+        Key::new(upstream, q)
     }
 
     #[test]
@@ -100,15 +241,14 @@ mod tests {
         let mut cache = ResponseCache::new();
         cache.put(
             key(&q, Via::Direct),
-            &reply,
-            &dns_wire::inspect(&q, &reply).unwrap(),
+            Arc::new(Verified::new(&q, reply).unwrap()),
             t0,
         );
         let next = query("cached.invalid", 1).unwrap();
         let hit = cache
             .get(
                 &key(&next, Via::Direct),
-                &next,
+                [next[0], next[1]],
                 t0 + Duration::from_secs(20),
             )
             .unwrap();
@@ -119,12 +259,12 @@ mod tests {
         );
         assert_eq!(dns_wire::validate(&next, &hit.reply).unwrap().len(), 1);
         assert!(cache
-            .get(&key(&next, Via::Node("n".into())), &next, t0)
+            .get(&key(&next, Via::Node("n".into())), [0, 0], t0)
             .is_none());
         assert!(cache
             .get(
                 &key(&next, Via::Direct),
-                &next,
+                [next[0], next[1]],
                 t0 + Duration::from_secs(120)
             )
             .is_none());
@@ -142,5 +282,140 @@ mod tests {
         );
         assert_eq!(lifetime(Some(Lifetime::Positive(0))), None);
         assert_eq!(lifetime(None), None);
+    }
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::super::contract::Via;
+    use super::{tests::key, *};
+    use crate::v1::dns_wire::{self, query, tests::reply_with, Question};
+    use std::{panic::AssertUnwindSafe, thread};
+
+    fn answer(q: &[u8], ttl: u32) -> io::Result<Verified> {
+        Verified::new(q, reply_with(q, &[(1, ttl, &[192, 0, 2, 1])], None))
+    }
+
+    #[test]
+    fn a_single_leader_serves_waiters_and_nonblocking_udp_even_at_zero_ttl() {
+        let state = Mutex::new(ResponseCache::new());
+        let q = query("one.invalid", 1).unwrap();
+        let key = key(&q, Via::Direct);
+        let (ready, wait) = mpsc::channel();
+        let (resume, done) = mpsc::channel();
+        thread::scope(|scope| {
+            let state_ref = &state;
+            let k = key.clone();
+            let req = q.clone();
+            let leader = scope.spawn(move || {
+                lookup(state_ref, k, [1, 2], None, || {
+                    ready.send(()).unwrap();
+                    done.recv_timeout(Duration::from_secs(5)).unwrap();
+                    answer(&req, 0)
+                })
+            });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut other = q.clone();
+            other[..2].copy_from_slice(&[7, 8]);
+            let to = Datagram {
+                socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                peer: udp.local_addr().unwrap(),
+                question: Question::request(&other).unwrap(),
+                id: [7, 8],
+            };
+            assert!(matches!(
+                lookup(&state, key.clone(), [7, 8], Some(&to), || panic!(
+                    "second fetch"
+                )),
+                Ok(Delivery::Delegated)
+            ));
+            let k = key.clone();
+            let waiter =
+                scope.spawn(move || lookup(state_ref, k, [5, 6], None, || panic!("third fetch")));
+            let until = Instant::now() + Duration::from_secs(3);
+            while state.lock().unwrap().pending[&key].len() != 2 {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+            resume.send(()).unwrap();
+            for (job, id) in [(leader, [1, 2]), (waiter, [5, 6])] {
+                let Delivery::Ready(a) = job.join().unwrap().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(a.reply[..2], id);
+            }
+            let mut b = [0; 1024];
+            let n = udp.recv(&mut b).unwrap();
+            assert_eq!(dns_wire::validate(&other, &b[..n]).unwrap().len(), 1);
+        });
+        let guard = state.lock().unwrap();
+        assert!(guard.pending.is_empty());
+        assert_eq!(guard.entries.len(), 0);
+    }
+
+    #[test]
+    fn failure_and_unwind_fan_out_and_admit_a_fresh_leader() {
+        let state = Mutex::new(ResponseCache::new());
+        let q = query("recover.invalid", 1).unwrap();
+        let k = key(&q, Via::Direct);
+        for unwind in [false, true] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                lookup(&state, k.clone(), [0, 1], None, || {
+                    state
+                        .lock()
+                        .unwrap()
+                        .pending
+                        .get_mut(&k)
+                        .unwrap()
+                        .push(Follower::Waiting(tx));
+                    if unwind {
+                        panic!("injected");
+                    }
+                    Err(io::ErrorKind::TimedOut.into())
+                })
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(1)).unwrap().err(),
+                Some(if unwind {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::TimedOut
+                })
+            );
+            assert!(state.lock().unwrap().pending.is_empty());
+        }
+        assert!(lookup(&state, k, [0, 1], None, || answer(&q, 60)).is_ok());
+    }
+
+    #[test]
+    fn sharing_requires_matching_scope_and_wire_except_id() {
+        let q = query("safe.invalid", 1).unwrap();
+        let base = key(&q, Via::Direct);
+        let mut other = q.clone();
+        other[0] ^= 1;
+        assert!(base == key(&other, Via::Direct));
+        other[3] ^= 0x10;
+        assert!(base != key(&other, Via::Direct));
+        let mut a = q.clone();
+        a[11] = 1;
+        a.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+        let mut b = a.clone();
+        let n = b.len();
+        b[n - 4] = 128;
+        assert!(Question::request(&a).unwrap().shareable(&a));
+        assert!(key(&a, Via::Direct) != key(&b, Via::Direct));
+        b[n - 9] = 250;
+        assert!(!Question::request(&b).unwrap().shareable(&b));
+        assert!(base != key(&query("safe.invalid", 28).unwrap(), Via::Direct));
+        let mut switched = base.clone();
+        switched.upstream.policy = super::super::Epoch(42);
+        assert!(base != switched);
+        let mut changed = base.clone();
+        changed.upstream.dial = super::super::Epoch(42);
+        assert!(base != changed);
     }
 }

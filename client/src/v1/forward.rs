@@ -959,10 +959,12 @@ pub(super) fn supervise_bound_with_options(
     // TUN routes are built from these prefixes; a refresh may not move them silently.
     let pinned_prefixes = capture_exe.is_some().then(|| pair.policy().private_prefixes());
     let state = Arc::new(super::selection::Selection::new(pair, Arc::new(dial))?);
+    let dns = Arc::new(super::dns::DnsRuntime::new());
+    let mut reap_at = Instant::now() + Duration::from_secs(5);
     let mut network = ingress::Service {
         router: super::flow::Router {
             selection: Arc::clone(&state),
-            dns: Arc::new(super::dns::DnsRuntime::new()),
+            dns: dns.clone(),
         },
         auth: auth.map(Arc::new),
         capture_auth: capture_auth.clone(),
@@ -1013,6 +1015,10 @@ pub(super) fn supervise_bound_with_options(
     let mut status_error_logged = false;
     while !stop.load(Ordering::Relaxed) {
         network.check()?;
+        if Instant::now() >= reap_at {
+            dns.prune_idle();
+            reap_at = Instant::now() + Duration::from_secs(5);
+        }
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
         }

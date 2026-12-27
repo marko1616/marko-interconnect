@@ -3,7 +3,7 @@
 use super::{handle_with_dns_cancel, IngressAuth, IngressSource};
 use crate::v1::{
     diagnostics::{forward_event, ForwardEvent},
-    flow::{Planner, Router},
+    flow::Router,
 };
 use mio::{net, Events, Interest, Poll, Token, Waker};
 use std::{
@@ -261,13 +261,9 @@ impl Reactor {
         if thread::Builder::new()
             .spawn(move || {
                 let _slot = slot;
-                let response = router.answer(&query[..n]).or_else(|_| {
-                    crate::v1::dns_wire::Question::request(&query[..n])
-                        .map(|q| q.response(&query[..n], &[], 2))
-                });
-                if let Ok(response) = response {
-                    let _ = socket.send_to(&response, peer);
-                }
+                router
+                    .dns
+                    .managed(&router.selection, &query[..n], socket, peer);
             })
             .is_err()
         {
