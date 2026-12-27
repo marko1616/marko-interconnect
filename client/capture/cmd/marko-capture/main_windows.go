@@ -76,17 +76,12 @@ func run(input *bufio.Reader) error {
 	}()
 	go func() {
 		for {
-			packet := port.Receive(ctx)
-			if packet == nil {
-				return
-			}
-			n, err := ring.Write(packet)
+			ok, err := port.WriteNext(ctx, ring)
 			if err != nil {
 				errs <- err
 				return
 			}
-			if n != 0 && n != len(packet) {
-				errs <- io.ErrShortWrite
+			if !ok {
 				return
 			}
 		}

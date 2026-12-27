@@ -76,12 +76,21 @@ fn target(io: &mut TcpStream, kind: u8) -> io::Result<Target> {
         port: u16::from_be_bytes(read_n(io)?),
     })
 }
+// Both directions are independent TCP senders. Never tune a LAN client or
+// an external Direct connection as a side effect of tuning local IPC.
+fn tune_local(stream: &TcpStream) -> io::Result<()> {
+    if stream.peer_addr()?.ip().is_loopback() {
+        stream.set_nodelay(true)?;
+    }
+    Ok(())
+}
 pub(super) fn outbound_auth(
     address: SocketAddr,
     user: &str,
     password: &str,
 ) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&address, WAIT)?;
+    tune_local(&stream)?;
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
     stream.write_all(&[5, 1, 2])?;
@@ -388,15 +397,8 @@ impl IngressAuth {
 
 mod http;
 
-struct Permit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-impl Permit {
-    fn take(pool: &std::sync::Arc<std::sync::atomic::AtomicUsize>, max: usize) -> io::Result<Self> {
-        use std::sync::atomic::Ordering::Relaxed;
-        pool.fetch_update(Relaxed, Relaxed, |n| (n < max).then_some(n+1))
-            .map(|_| Self(pool.clone())).map_err(|_| io::Error::new(io::ErrorKind::WouldBlock,"connection pool exhausted"))
-    }
-}
-impl Drop for Permit { fn drop(&mut self) { self.0.fetch_sub(1,std::sync::atomic::Ordering::Relaxed); } }
+mod ingress;
+
 #[cfg(test)]
 fn handle(
     stream: TcpStream,
@@ -466,6 +468,7 @@ pub(super) fn handle_with_dns_cancel<G>(
     stream.set_nonblocking(false)?; // Handshake uses blocking read_exact across protocol rounds.
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
+    tune_local(&stream)?;
     let mut first = [0];
     if stream.peek(&mut first)? != 1 {
         return Err(invalid());
@@ -883,7 +886,6 @@ pub(super) fn supervise_bound_with_options(
     let _shutdown = StopOnExit(Arc::clone(&stop));
     let error = |_| "forward runtime failed";
     let ingress = TcpListener::bind((bind_ip, listen.get())).map_err(error)?;
-    ingress.set_nonblocking(true).map_err(error)?;
     // Always give TUN capture a dedicated loopback TCP+UDP ingress pair so
     // TUN-captured flows are unambiguously attributed as `tun` (not `socks5`),
     // even when the mixed port has no auth or binds a LAN IP.
@@ -893,8 +895,6 @@ pub(super) fn supervise_bound_with_options(
             let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
             let port = tcp.local_addr().map_err(error)?.port();
             if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-                tcp.set_nonblocking(true).map_err(error)?;
-                udp.set_nonblocking(true).map_err(error)?;
                 pair_bound = Some((tcp, port, udp));
                 break;
             }
@@ -903,7 +903,6 @@ pub(super) fn supervise_bound_with_options(
         (Some(tcp), port, udp)
     } else {
         let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
-        udp.set_nonblocking(true).map_err(error)?;
         (None, listen.get(), udp)
     };
     #[cfg(windows)]
@@ -954,16 +953,26 @@ pub(super) fn supervise_bound_with_options(
         if let Some(e) = capture_error.take() { capture_failed(control, e); }
     }
     publish_capture(&on_runtime, core.0.id(), capture.as_ref());
-    ready()?;
-    eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let refresh_wg = pair.wg_check.clone();
     let refresh_egress = pair.egress_name().map(str::to_owned);
     let refresh_families = pair.egress_families();
     // TUN routes are built from these prefixes; a refresh may not move them silently.
     let pinned_prefixes = capture_exe.is_some().then(|| pair.policy().private_prefixes());
     let state = Arc::new(super::selection::Selection::new(pair, Arc::new(dial))?);
-    let auth = Arc::new(auth);
-    let dns = Arc::new(super::dns::DnsRuntime::new());
+    let mut network = ingress::Service {
+        router: super::flow::Router {
+            selection: Arc::clone(&state),
+            dns: Arc::new(super::dns::DnsRuntime::new()),
+        },
+        auth: auth.map(Arc::new),
+        capture_auth: capture_auth.clone(),
+        stop: Arc::clone(&stop),
+    }.start(ingress, capture_bridge, managed).map_err(|e| {
+        super::diagnostics::event("ERROR", "forward", "ingress.start_failed", e.to_string());
+        "forward ingress startup failed"
+    })?;
+    ready()?;
+    eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let (publish, changes) = std::sync::mpsc::sync_channel::<Candidate>(1);
     let _link_guard = if let Some(r) = &refresh {
         *r.link.write().map_err(|_| "Forward core state unavailable")? = Some(state.clone());
@@ -972,6 +981,7 @@ pub(super) fn supervise_bound_with_options(
         None
     };
     let refresh = refresh.map(|r| {
+        let supervisor = std::thread::current();
         let worker = RefreshWorker {
             source: r.source,
             device: r.device.clone(),
@@ -987,7 +997,7 @@ pub(super) fn supervise_bound_with_options(
         let stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("profile-refresh".into())
-            .spawn(move || worker.run(&stop, &publish))
+            .spawn(move || worker.run(&stop, &publish, supervisor))
             .map(|_| ())
             .unwrap_or_else(|_| super::diagnostics::event("ERROR", "refresh", "worker.spawn_failed", String::new()));
         Applied {
@@ -997,15 +1007,12 @@ pub(super) fn supervise_bound_with_options(
             store: r.store,
         }
     });
-    let established = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let dns_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut saturated = false;
     let _monitor = binding.map(|b| b.observe_uplink("Forward"));
     let mut pending = CaptureJob(None);
     let mut retry_at = Instant::now() + Duration::from_secs(2);
     let mut status_error_logged = false;
     while !stop.load(Ordering::Relaxed) {
+        network.check()?;
         if core.0.try_wait().map_err(error)?.is_some() {
             return Err("forward core exited");
         }
@@ -1137,87 +1144,9 @@ pub(super) fn supervise_bound_with_options(
                     })
             })?;
         }
-        let mut query = [0u8; 4096];
-        if dns_count.load(Ordering::Relaxed) < 8 {
-        if let Ok((n, peer)) = managed.recv_from(&mut query) {
-            if peer.ip().is_loopback() {
-                let socket = managed.try_clone().map_err(error)?;
-                let state = Arc::clone(&state);
-                let dns = Arc::clone(&dns);
-                let counter = Arc::clone(&dns_count);
-                dns_count.fetch_add(1, Ordering::Relaxed);
-                if std::thread::Builder::new()
-                    .spawn(move || {
-                        let router = super::flow::Router { selection: state, dns };
-                        let response = router.answer(&query[..n]).or_else(|_| {
-                            super::dns_wire::Question::request(&query[..n])
-                                .map(|q| q.response(&query[..n], &[], 2))
-                        });
-                        if let Ok(response) = response {
-                            let _ = socket.send_to(&response, peer);
-                        }
-                        counter.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    dns_count.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-        }
-        }
-        let mut accepted_any = false;
-        for (listener, source) in std::iter::once((&ingress, IngressSource::Mixed))
-            .chain(capture_bridge.iter().map(|l| (l, IngressSource::Tun)))
-        {
-            let at_limit = count.load(Ordering::Relaxed) >= 64;
-            if at_limit && !saturated { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Capacity); }
-            saturated = at_limit;
-            match accept_with_capacity(listener, at_limit) {
-                Ok(None) => break,
-                Ok(Some((stream, _))) => {
-                    accepted_any = true;
-                    let state = Arc::clone(&state);
-                    let established = established.clone();
-                    let mixed_auth = Arc::clone(&auth);
-                    let tun_auth = capture_auth.clone();
-                    let dns = Arc::clone(&dns);
-                    let stop = Arc::clone(&stop);
-                    let handshake = Permit::take(&count,64).map_err(error)?;
-                    if std::thread::Builder::new()
-                        .spawn(move || {
-                            let effective_auth = match source {
-                                IngressSource::Mixed => mixed_auth.as_ref().as_ref(),
-                                IngressSource::Tun => tun_auth.as_deref(),
-                            };
-                            let router = super::flow::Router {
-                                selection: state,
-                                dns,
-                            };
-                            let result = handle_with_dns_cancel(
-                                stream,
-                                source,
-                                effective_auth,
-                                &router,
-                                move || { let relay = Permit::take(&established,512)?; drop(handshake); Ok(relay) },
-                                &stop,
-                            );
-                            if result.is_err() { super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Handshake); }
-
-                        })
-                        .is_err()
-                    {
-                        super::diagnostics::forward_event(super::diagnostics::ForwardEvent::Spawn);
-
-                    }
-                }
-
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                Err(_) => return Err("forward accept failed"),
-            }
-        }
-        if !accepted_any {
-            std::thread::sleep(Duration::from_millis(30));
-        }
+        // Child handles, stop flag and selector pipe still need maintenance;
+        // the independent ingress owner never waits on this timer.
+        std::thread::park_timeout(Duration::from_millis(30));
     }
     Ok(())
 }
@@ -1275,7 +1204,7 @@ struct RefreshWorker {
 
 #[cfg(any(windows, test))]
 impl RefreshWorker {
-    fn run(self, stop: &AtomicBool, publish: &std::sync::mpsc::SyncSender<Candidate>) {
+    fn run(self, stop: &AtomicBool, publish: &std::sync::mpsc::SyncSender<Candidate>, supervisor: std::thread::Thread) {
         use super::refresh::Outcome;
         while let Some(trigger) = self.control.wait_next(stop) {
             self.control.begin();
@@ -1289,6 +1218,7 @@ impl RefreshWorker {
                     if stop.load(Ordering::Relaxed) || publish.send(candidate).is_err() {
                         return;
                     }
+                    supervisor.unpark();
                 }
                 Err((outcome, detail)) => self.control.record(outcome, None, detail),
             }
@@ -1384,11 +1314,6 @@ impl Drop for LinkGuard {
             *link = None;
         }
     }
-}
-
-#[cfg(any(windows,test))]
-fn accept_with_capacity(listener: &TcpListener, full: bool) -> io::Result<Option<(TcpStream,SocketAddr)>> {
-    if full { Ok(None) } else { listener.accept().map(Some) }
 }
 #[cfg(test)]
 mod tests {
@@ -1797,17 +1722,6 @@ mod tests {
         assert!(outbound_auth(core_addr, u, "incorrect_password").is_err());
     }
 
-    #[test]
-    fn full_pool_leaves_connection_queued_until_a_slot_opens() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.write_all(b"queued").unwrap();
-        assert!(accept_with_capacity(&listener,true).unwrap().is_none());
-        let (mut stream,_) = accept_with_capacity(&listener,false).unwrap().unwrap();
-        stream.set_nonblocking(false).unwrap();
-        assert_eq!(read_n::<6>(&mut stream).unwrap(), *b"queued");
-    }
     #[test]
     fn loopback_tcp_relay_through_authenticated_node_and_no_direct_fallback() {
         let (pair, id) = fixture(None);

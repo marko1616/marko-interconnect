@@ -185,4 +185,24 @@ func (p *PacketPort) Receive(ctx context.Context) []byte {
 	defer view.Release()
 	return append([]byte(nil), view.AsSlice()...)
 }
+
+// WriteNext delivers one packet synchronously. io.Writer must not retain
+// the slice: it belongs to the view only until Write returns. Receive remains
+// available to callers that need to own the returned bytes.
+func (p *PacketPort) WriteNext(ctx context.Context, dst io.Writer) (bool, error) {
+	pkt := p.link.ReadContext(ctx)
+	if pkt == nil {
+		return false, nil
+	}
+	defer pkt.DecRef()
+	view := pkt.ToView()
+	defer view.Release()
+	b := view.AsSlice()
+	n, err := dst.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	return true, err
+}
+
 func (p *PacketPort) Close() { p.stack.Close(); p.stack.Wait(); p.link.Close() }

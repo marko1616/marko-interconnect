@@ -220,3 +220,43 @@ func TestPrivateIsNotDialedAndUnavailableCoreDoesNotDialDirect(t *testing.T) {
 		}
 	})
 }
+
+type packetWriter func([]byte) (int, error)
+
+func (w packetWriter) Write(b []byte) (int, error) { return w(b) }
+
+func TestWriteNextOwnsViewUntilSynchronousWriteReturns(t *testing.T) {
+	port := &PacketPort{link: channel.New(1, 1500, "")}
+	defer port.link.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, want := range []error{nil, io.ErrShortWrite, io.ErrClosedPipe} {
+		var list stack.PacketBufferList
+		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte("packet"))})
+		list.PushBack(p)
+		n, err := port.link.WritePackets(list)
+		p.DecRef()
+		if n != 1 || err != nil {
+			t.Fatalf("enqueue: %d, %v", n, err)
+		}
+		ok, got := port.WriteNext(ctx, packetWriter(func(b []byte) (int, error) {
+			if string(b) != "packet" {
+				t.Fatalf("corrupt payload %q", b)
+			}
+			if want == io.ErrShortWrite {
+				return 1, nil
+			}
+			if want != nil {
+				return 0, want
+			}
+			return len(b), nil
+		}))
+		if !ok || got != want {
+			t.Fatalf("write: %v, %v; want %v", ok, got, want)
+		}
+	}
+	cancel()
+	if ok, err := port.WriteNext(ctx, io.Discard); ok || err != nil {
+		t.Fatalf("cancel: %v, %v", ok, err)
+	}
+}
