@@ -66,7 +66,7 @@ fn f2_observe(s: &Value) -> Value {
     }
     for n in s["history"].as_array().unwrap() {
         let q = dns_wire::query(n.as_str().unwrap(), 1).unwrap();
-        dns.cache_direct_answer(direct.policy(), &q, &[203, 0, 113, 9]);
+        dns.cache_direct_answer(direct.policy(), &dial, &q, &[203, 0, 113, 9]);
         let a = dns.answer(direct.policy(), &dial, core, &q).unwrap();
         let ips = dns_wire::validate(&q, &a).unwrap();
         assert_eq!(ips[0].to_string(), "203.0.113.9");
