@@ -101,14 +101,24 @@ pub(super) fn start_disk(
 }
 
 fn write_records(dir: &Path, run: &str, rx: mpsc::Receiver<Record>) -> io::Result<()> {
+    write_bounded(dir, run, rx, BROKER_LIMIT, BROKER_BACKUPS)
+}
+
+fn write_bounded(
+    dir: &Path,
+    run: &str,
+    rx: mpsc::Receiver<Record>,
+    limit: usize,
+    backups: usize,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let child_dir = dir.join("proc");
     fs::create_dir_all(&child_dir)?;
     prune(&child_dir, CHILD_FILES)?;
     let mut journal = FileRotate::new(
         dir.join("broker.jsonl"),
-        AppendCount::new(BROKER_BACKUPS),
-        ContentLimit::BytesSurpassed(BROKER_LIMIT),
+        AppendCount::new(backups),
+        ContentLimit::BytesSurpassed(limit),
         Compression::None,
         None,
     );
@@ -277,4 +287,40 @@ fn broker_rotates_complete_json_and_limits_child_archives() {
     )
     .unwrap()
     .contains("exit_code=2"));
+}
+
+#[test]
+fn small_rotation_keeps_json_records_and_last_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    for seq in 1..=121 {
+        tx.send(Record::Event(serde_json::json!({
+            "seq":seq,"ms":1000+seq,"component":"api","event":"probe",
+            "level":if seq==121 {"ERROR"} else {"INFO"},
+            "message":format!("request {seq}\nsecond line")
+        })))
+        .unwrap();
+    }
+    drop(tx);
+    write_bounded(temp.path(), "test", rx, 700, 2).unwrap();
+    let mut files = 0;
+    let mut last_failure = false;
+    for entry in fs::read_dir(temp.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        files += 1;
+        for line in fs::read_to_string(path).unwrap().lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let fields = &v["fields"];
+            let seq = fields["sequence"].as_u64().unwrap();
+            assert_eq!(fields["timestamp_ms"], 1000 + seq);
+            assert_eq!(fields["message"], format!("request {seq}\nsecond line"));
+            assert_eq!(v["level"], if seq == 121 { "ERROR" } else { "INFO" });
+            last_failure |= seq == 121;
+        }
+    }
+    assert_eq!(files, 3);
+    assert!(last_failure);
 }

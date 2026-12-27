@@ -679,13 +679,22 @@ pub fn serve(pair: Pair, exe: &Path, listen: NonZeroU16) -> Result<(), &'static 
 }
 
 #[cfg(any(windows, test))]
+fn runtime_error(stage: &'static str) -> impl FnOnce(std::io::Error) -> &'static str {
+    move |e| {
+        super::diagnostics::event("ERROR", "forward", "runtime.io_failed",
+            super::transport::report::io_reason(stage, &e));
+        "Forward I/O failed; see runtime.io_failed in Logs"
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(super) fn start_core(
     pair: &Pair,
     exe: &Path,
 ) -> Result<(Running, SocketAddr, Dial), &'static str> {
-    let error = |_| "forward runtime failed";
-    let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
-    let addr = candidate.local_addr().map_err(error)?;
+    let started = Instant::now();
+    let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(runtime_error("reserve local TCP port"))?;
+    let addr = candidate.local_addr().map_err(runtime_error("read local address"))?;
     let dial = pair.prepare_dial(addr.port().try_into().map_err(|_| "invalid core port")?)?;
     // Config is passed over stdin, never written to a shared temporary pathname.
     let run = |action| -> Result<Running, &'static str> {
@@ -700,24 +709,34 @@ pub(super) fn start_core(
             cmd.creation_flags(0x08000000);
         }
         let role = if action == "check" { "forward-check" } else { "forward" };
-        let mut core = Running::new(cmd.spawn().map_err(error)?, super::diagnostics::secrets(dial.config()), role);
+        let mut core = Running::new(cmd.spawn().map_err(runtime_error("spawn sing-box"))?, super::diagnostics::secrets(dial.config()), role);
+        super::diagnostics::event("DEBUG", "forward", "core.spawned",
+            format!("action={action} pid={} elapsed_ms={}", core.0.id(), started.elapsed().as_millis()));
         serde_json::to_writer(
             core.0.stdin.take().ok_or("core stdin unavailable")?,
             dial.config(),
         )
-        .map_err(|_| "core configuration write failed")?;
+        .map_err(|e| {
+            super::diagnostics::event("ERROR", "forward", "core.stdin_failed",
+                format!("action={action} pid={} kind={:?}", core.0.id(), e.io_error_kind()));
+            "core configuration write failed"
+        })?;
         Ok(core)
     };
     let mut check = run("check")?;
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(status) = check.0.try_wait().map_err(error)? {
+        if let Some(status) = check.0.try_wait().map_err(runtime_error("wait for sing-box check"))? {
             if !status.success() {
+                super::diagnostics::event("ERROR", "forward", "core.check_failed",
+                    format!("pid={} {status}; inspect forward-check stderr in data/logs/proc", check.0.id()));
                 return Err("core rejected config");
             }
             break;
         }
         if Instant::now() >= deadline {
+            super::diagnostics::event("ERROR", "forward", "core.check_timeout",
+                format!("pid={} elapsed_ms={}",check.0.id(),started.elapsed().as_millis()));
             return Err("core check timeout");
         }
         std::thread::sleep(Duration::from_millis(40));
@@ -731,12 +750,19 @@ pub(super) fn start_core(
         .and_then(|(id, _)| dial.credentials(id))
         .ok_or("no core credentials")?;
     let deadline = Instant::now() + WAIT;
-    while outbound_auth(addr, u, p).is_err() {
-        if core.0.try_wait().map_err(error)?.is_some() || Instant::now() >= deadline {
+    while let Err(e) = outbound_auth(addr, u, p) {
+        let exit = core.0.try_wait().map_err(runtime_error("check sing-box readiness"))?;
+        if exit.is_some() || Instant::now() >= deadline {
+            let reason = exit.map_or_else(|| "timeout".to_string(), |status| status.to_string());
+            super::diagnostics::event("ERROR", "forward", "core.not_ready",
+                format!("pid={} {reason} elapsed_ms={} last_probe={}", core.0.id(),
+                    started.elapsed().as_millis(), super::transport::report::io_reason("local SOCKS5", &e)));
             return Err("core readiness failed");
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    super::diagnostics::event("INFO", "forward", "core.ready",
+        format!("pid={} local SOCKS5 authenticated elapsed_ms={}", core.0.id(), started.elapsed().as_millis()));
     Ok((core, addr, dial))
 }
 
@@ -851,10 +877,21 @@ fn launch_capture(exe: &Path, pair: &Pair, dial: &Dial, addr: SocketAddr,
             egress,
         ),
     };
-    if pair.egress_name().is_some() {
+    let started = Instant::now();
+    super::diagnostics::event("DEBUG", "capture", "launch.begin",
+        format!("shared={} path_probe={}", pair.wg_check.is_some(), pair.egress_name().is_some()));
+    let result = if pair.egress_name().is_some() {
         super::path_probe::checked_capture(|post| super::path_probe::verify(pair, dial, addr,
             if post { "Post-capture probe" } else { "Pre-capture probe" }), start)
-    } else { start() }
+    } else { start() };
+    let elapsed = started.elapsed().as_millis();
+    match &result {
+        Ok(c) => super::diagnostics::event("INFO", "capture", "launch.ready",
+            format!("pid={} elapsed_ms={elapsed}", c.pid())),
+        Err(reason) => super::diagnostics::event("WARN", "capture", "launch.failed",
+            format!("elapsed_ms={elapsed} {reason}")),
+    }
+    result
 }
 
 #[cfg(any(windows, test))]
@@ -884,25 +921,25 @@ pub(super) fn supervise_bound_with_options(
         }
     }
     let _shutdown = StopOnExit(Arc::clone(&stop));
-    let error = |_| "forward runtime failed";
-    let ingress = TcpListener::bind((bind_ip, listen.get())).map_err(error)?;
+    let started = Instant::now();
+    let ingress = TcpListener::bind((bind_ip, listen.get())).map_err(runtime_error("bind mixed TCP listener"))?;
     // Always give TUN capture a dedicated loopback TCP+UDP ingress pair so
     // TUN-captured flows are unambiguously attributed as `tun` (not `socks5`),
     // even when the mixed port has no auth or binds a LAN IP.
     let (capture_bridge, capture_port, managed) = if capture_exe.is_some() {
         let mut pair_bound = None;
         for _ in 0..8 {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
-            let port = tcp.local_addr().map_err(error)?.port();
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(runtime_error("bind capture TCP listener"))?;
+            let port = tcp.local_addr().map_err(runtime_error("read capture address"))?.port();
             if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
                 pair_bound = Some((tcp, port, udp));
                 break;
             }
         }
-        let (tcp, port, udp) = pair_bound.ok_or("forward runtime failed")?;
+        let (tcp, port, udp) = pair_bound.ok_or("capture ingress could not reserve matching loopback TCP/UDP ports after 8 attempts")?;
         (Some(tcp), port, udp)
     } else {
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(error)?;
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, listen.get())).map_err(runtime_error("bind local UDP listener"))?;
         (None, listen.get(), udp)
     };
     #[cfg(windows)]
@@ -961,6 +998,7 @@ pub(super) fn supervise_bound_with_options(
     let state = Arc::new(super::selection::Selection::new(pair, Arc::new(dial))?);
     let dns = Arc::new(super::dns::DnsRuntime::new());
     let mut reap_at = Instant::now() + Duration::from_secs(5);
+    let auth_enabled = auth.is_some();
     let mut network = ingress::Service {
         router: super::flow::Router {
             selection: Arc::clone(&state),
@@ -973,6 +1011,10 @@ pub(super) fn supervise_bound_with_options(
         super::diagnostics::event("ERROR", "forward", "ingress.start_failed", e.to_string());
         "forward ingress startup failed"
     })?;
+    super::diagnostics::event("INFO", "forward", "ingress.ready",
+        format!("mixed_port={} auth={} capture={} elapsed_ms={}", listen.get(), auth_enabled,
+            if capture.is_some() { "running" } else if capture_exe.is_some() { "unavailable" } else { "disabled" },
+            started.elapsed().as_millis()));
     ready()?;
     eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let (publish, changes) = std::sync::mpsc::sync_channel::<Candidate>(1);
@@ -1001,7 +1043,7 @@ pub(super) fn supervise_bound_with_options(
             .name("profile-refresh".into())
             .spawn(move || worker.run(&stop, &publish, supervisor))
             .map(|_| ())
-            .unwrap_or_else(|_| super::diagnostics::event("ERROR", "refresh", "worker.spawn_failed", String::new()));
+            .unwrap_or_else(|e| super::diagnostics::event("ERROR", "refresh", "worker.spawn_failed", super::transport::report::io_reason("start Forward refresh worker", &e)));
         Applied {
             device: r.device,
             profile: r.profile,
@@ -1019,7 +1061,9 @@ pub(super) fn supervise_bound_with_options(
             dns.prune_idle();
             reap_at = Instant::now() + Duration::from_secs(5);
         }
-        if core.0.try_wait().map_err(error)?.is_some() {
+        if let Some(exit) = core.0.try_wait().map_err(runtime_error("query core process"))? {
+            super::diagnostics::event("ERROR", "forward", "core.exited",
+                format!("pid={} {exit}; inspect forward stderr in data/logs/proc", core.0.id()));
             return Err("forward core exited");
         }
         if let Ok(candidate) = changes.try_recv() {
@@ -1213,7 +1257,7 @@ impl RefreshWorker {
     fn run(self, stop: &AtomicBool, publish: &std::sync::mpsc::SyncSender<Candidate>, supervisor: std::thread::Thread) {
         use super::refresh::Outcome;
         while let Some(trigger) = self.control.wait_next(stop) {
-            self.control.begin();
+            self.control.begin("forward", trigger);
             match self.candidate() {
                 Ok(None) => self.control.record(
                     Outcome::Unchanged,

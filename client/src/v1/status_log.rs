@@ -94,3 +94,49 @@ mod tests {
         assert_eq!(poll(123, 0, true), None);
     }
 }
+
+/// Fixed labels only. Sampling reads have their own rate-limited reporting.
+pub(super) fn operation(action: &str, op: Option<&str>) -> Option<&'static str> {
+    const ACTIONS: &[&str] = &[
+        "install",
+        "shutdown",
+        "idle-shutdown",
+        "forget",
+        "resume-generation",
+    ];
+    const CONTROLS: &[&str] = &[
+        "start",
+        "start_wg",
+        "stop_all",
+        "stop_wg",
+        "stop_forward",
+        "restart_capture",
+        "set_capture_retries",
+        "configure",
+        "select",
+        "reload",
+    ];
+    if action == "control" {
+        let op = op?;
+        CONTROLS.iter().copied().find(|s| *s == op)
+    } else {
+        ACTIONS.iter().copied().find(|s| *s == action)
+    }
+}
+
+#[test]
+fn operation_labels_exclude_polling_secrets_and_unknown_input() {
+    assert_eq!(operation("control", Some("start_wg")), Some("start_wg"));
+    assert_eq!(operation("install", Some("secret")), Some("install"));
+    for op in [
+        "status",
+        "nodes",
+        "proxy_access",
+        "Bearer abcd",
+        "reload\nsecret",
+        "install",
+    ] {
+        assert_eq!(operation("control", Some(op)), None);
+    }
+    assert_eq!(operation("secret", Some("start")), None);
+}

@@ -452,10 +452,7 @@ impl InterconnApp {
         if level == LogLevel::Error {
             self.error_count += 1;
         }
-        if self.logs.len() >= MAX_LOGS_RETAINED {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(LogEntry::new(ms, level, component.into(), event.into(), message));
+        LogEntry::append(&mut self.logs, LogEntry::new(ms, level, component.into(), event.into(), message), MAX_LOGS_RETAINED);
         self.refresh_log_rows();
     }
 
@@ -520,7 +517,7 @@ impl InterconnApp {
     fn spawn_oneshot(&mut self, action: &str, payload: Value, kind: &str) -> Task<Message> {
         let exe = self.exe.clone();
         let action_s = action.to_owned();
-        let action_ret = action_s.clone();
+        let action_ret = model::action_label(action, &payload);
         let kind_s = kind.to_owned();
         let service_mode = self.service_mode;
         if action == "debug-force" {
@@ -639,7 +636,7 @@ impl InterconnApp {
         let broker = Arc::clone(&self.broker);
         let exe = self.exe.clone();
         let action_s = action.to_owned();
-        let action_ret = action_s.clone();
+        let action_ret = model::action_label(action, &payload);
         let kind_s = kind.to_owned();
         if kind != "status" && kind != "nodes" {
             self.last_action = Some((action_s.clone(), payload.clone(), kind_s.clone()));
@@ -703,16 +700,9 @@ impl InterconnApp {
                     "backend={backend} adapter={adapter} configured={}",
                     self.boot_renderer_choice.key()
                 );
-                if self.logs.len() >= MAX_LOGS_RETAINED {
-                    self.logs.pop_front();
-                }
-                self.logs.push_back(LogEntry::new(
-                    now_epoch_ms(),
-                    LogLevel::Info,
-                    "gui".into(),
-                    "renderer.active".into(),
-                    msg,
-                ));
+                LogEntry::append(&mut self.logs, LogEntry::new(
+                    now_epoch_ms(), LogLevel::Info, "gui".into(), "renderer.active".into(), msg,
+                ), MAX_LOGS_RETAINED);
                 self.refresh_log_rows();
             }
         }
@@ -1490,7 +1480,7 @@ impl InterconnApp {
                 if kind == "status" {
                     self.report_status_failure(&e);
                 } else {
-                    self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.error"), e.clone());
+                    self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.error"), format!("action={action} {e}"));
                 }
                 if !is_bg {
                     self.banner = Some((
@@ -1512,7 +1502,7 @@ impl InterconnApp {
             if kind == "status" {
                 self.report_status_failure(&err);
             } else {
-                self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.failed"), err.clone());
+                self.push_local_log(LogLevel::Error, "gui", &format!("{kind}.failed"), format!("action={action} {err}"));
             }
             if err.to_ascii_lowercase().contains("recover") {
                 self.recovery_needed = true;
@@ -2088,9 +2078,9 @@ impl InterconnApp {
                 }
             }
             if !batch.is_empty() {
-                let excess = (self.logs.len() + batch.len()).saturating_sub(MAX_LOGS_RETAINED);
-                self.logs.drain(..excess.min(self.logs.len()));
-                self.logs.extend(batch);
+                for entry in batch {
+                    LogEntry::append(&mut self.logs, entry, MAX_LOGS_RETAINED);
+                }
                 self.refresh_log_rows();
             }
         }

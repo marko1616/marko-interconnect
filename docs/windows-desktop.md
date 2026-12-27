@@ -88,6 +88,10 @@ Expect the same application response and one active adapter. A proxy 407 require
 
 ## Logs and Diagnostics
 
+- **Info**: follow `operation.begin` to `operation.ok` or `operation.failed` by ID within a broker run. Worker flags and `tun_requested` describe intent/liveness, **not** proof of capture. Check `capture.launch.ready`, `forward.ingress.ready` and subsequent stop/retry events. For a failed Apply, look for the rollback result.
+- **Debug**: inspect per-attempt API timings, response size, uplink checks, core startup and refresh trigger. `GET /v1/…` is the logical endpoint without the deployment prefix. `route=system` uses OS routing; `route=uplink` uses the bound direct outbound. An HTTP 200 means a download completed, not that its document was accepted. TLS failures occur before a usable HTTP response. Check local time and the chain actually served before changing credentials.
+- API failures and interrupted downloads include a classified cause. The request events exclude the configured base URL, bearer, headers and bodies. Only interrupted response reads follow the existing three-attempt policy. The GUI merges events by UTC timestamp, including delayed broker batches. Filters change visibility, not execution or disk logging. The latest 500 entries are retained in the live view; use the disk logs for earlier evidence.
+
 - `data/logs/guardian.jsonl`: early startup errors, worker PID and exit code, Job drain, Recover and automatic restart outcomes.
 - `data/logs/broker.jsonl`: structured rolling JSONL log from the portable broker (~8 MiB per file, up to 9 backups).
 - `data/logs/interconn-client.jsonl`: GUI lifecycle and renderer startup logs.

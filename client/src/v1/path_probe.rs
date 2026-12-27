@@ -78,7 +78,7 @@ fn exchange(
     // The configured numeric bootstrap endpoint is reached through the actual sing-box
     // direct outbound with bind_interface; no proxy selection or OS DNS fallback.
     dns.exchange(pair.policy(),dial,addr,Dns::Bootstrap,&Route::Direct,&request)
-        .map_err(|e|format!("Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' failed ({}). Impact: routes were not applied or were rolled back. Next step: verify connectivity to {ip}:443 on this uplink or choose another uplink.",e.kind()))?;
+        .map_err(|e|format!("Bootstrap {target_family} DoH probe ({ip}) over uplink '{name}' failed ({}). Impact: routes were not applied or were rolled back. Next step: verify connectivity to {ip}:443 on this uplink or choose another uplink.",super::transport::report::io_reason("DoH", &e)))?;
     let note = match pair.egress_families() {
         Some(f) if f.ipv4() && f.ipv6() => {
             let other = if ip.is_ipv4() { "IPv6" } else { "IPv4" };
@@ -98,6 +98,7 @@ pub(super) fn verify(
     addr: SocketAddr,
     phase: &str,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let (ip, _) = pair
         .policy()
         .doh(Dns::Bootstrap, &Route::Direct)
@@ -113,6 +114,9 @@ pub(super) fn verify(
         Ok(s) => format!("{phase}: {s}"),
         Err(e) => format!("{phase}: {e}"),
     };
+    super::diagnostics::event(if result.is_ok() { "DEBUG" } else { "WARN" }, "uplink",
+        if result.is_ok() { "probe.ok" } else { "probe.failed" },
+        format!("elapsed_ms={} {note}", started.elapsed().as_millis()));
     super::diagnostics::path_note(&note);
     result.map(|_| ())
 }

@@ -97,7 +97,7 @@
 
 舊版的問題出在第二種情況。換核心時它新建一個 `Selection`，舊工作卻仍從另一個物件讀 A。這正是 [CFG-A2 排除的過期讀取](../../docs/modules/Configuration.lean#L529)。
 
-現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L952)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
+現在每次啟動 Forward 只建[一個共用的 Selection](../src/v1/forward.rs#L989)。[原地更新與換核心](../src/v1/selection.rs#L58)都在寫鎖內替換當前值，這一刻就是新策略生效的時間。`Applied` 是稍後的確認。[規劃和 DNS 回答](../src/v1/flow.rs#L109)各自在同一把鎖下取得配套的策略和撥號器，放開鎖才做網路操作。不能拿到 B 的策略卻用 A 的核心去連線。
 
 [舊 UDP 關聯](../src/v1/udp.rs#L313)不用重建。下一次規劃發現核心已換，就先清掉舊的轉發 socket。即使節點名稱、目的 IP 和埠都沒變，也不能把新的資料報送進舊核心。這不表示已建立的 TCP 會自動遷移。
 
@@ -111,15 +111,15 @@ cargo test --locked --test v1_windows irm1_first_match_matrix
 cargo test --locked --lib irm1_retired
 ```
 
-[第一項](../src/v1/flow.rs#L423)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2417)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
+[第一項](../src/v1/flow.rs#L423)交換兩個域名的回答順序，比較路由、撥號地址和顯示。[第二項](../tests/v1_windows.rs#L212)將四個欄位各分缺失、符合、不符合，逐一測試三條規則的六種排列，共 486 例，連 DNS 模式一起比對。[第三項](../src/v1/forward.rs#L2461)保留切換前的引用，要求切換後讀取成功，策略和撥號器都屬於 B；切換前已取得的快照仍屬於 A。三項都在預設測試中。
 
-另有[本機整合測試](../src/v1/integration.rs#L210)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
+另有[本機整合測試](../src/v1/integration.rs#L213)。準備 `V1_SING_BOX` 可執行檔、`V1_PUBLISHER_FIXTURES` 目錄（directory、policy、dial 三份 JSON）和 `V1_TEST_TLS` 目錄（本機測試用的 ca.der、server.der、server-key.der），執行：
 
 ```sh
 cargo test --locked --lib https_dns_udp_selection_refresh_stop_lifecycle -- --ignored
 ```
 
-[測試](../src/v1/integration.rs#L518)讓同一條 UDP 關聯跨越兩個 sing-box 核心。更新後，關聯內和獨立 DNS 入口的 Hosts 回答都從 `127.0.0.1` 變成 `127.0.0.2`。同一目的地的 UDP 資料報，以及先接入、更新後才送出 CONNECT 的 TCP，都要經過第二個本機代理。這些是 Linux 上共用 Rust 程式碼的測試，不是 Windows TUN 實機測試。
+[測試](../src/v1/integration.rs#L521)讓同一條 UDP 關聯跨越兩個 sing-box 核心。更新後，關聯內和獨立 DNS 入口的 Hosts 回答都從 `127.0.0.1` 變成 `127.0.0.2`。同一目的地的 UDP 資料報，以及先接入、更新後才送出 CONNECT 的 TCP，都要經過第二個本機代理。這些是 Linux 上共用 Rust 程式碼的測試，不是 Windows TUN 實機測試。
 
 ## 驗證範圍
 

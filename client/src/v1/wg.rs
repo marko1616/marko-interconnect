@@ -403,7 +403,7 @@ impl WgSupervisor {
                 .is_some_and(|period| last_check.elapsed() >= period);
             if manual || timer_due {
                 last_check = Instant::now();
-                self.refresh();
+                self.refresh(if manual { refresh::Trigger::Manual } else { refresh::Trigger::Timer });
             }
         }
         Ok(())
@@ -428,12 +428,16 @@ impl WgSupervisor {
         Ok(())
     }
 
-    fn refresh(&mut self) {
-        self.control.begin();
+    fn refresh(&mut self, trigger: refresh::Trigger) {
+        self.control.begin("wg", trigger);
         let source = match refresh::source_for(&self.source, self.control.route(), &self.link) {
             Ok(s) => s,
             // Without a running Forward there is no TUN to bypass; the OS route is the uplink path.
-            Err(_) if self.control.route() == RefreshRoute::Uplink => self.source.duplicate(),
+            Err(e) if self.control.route() == RefreshRoute::Uplink => {
+                super::diagnostics::event("DEBUG", "wg", "refresh.system_fallback",
+                    format!("requested=uplink effective=system reason={e}"));
+                self.source.duplicate()
+            }
             Err(e) => return self.control.record(Outcome::Failed, None, e),
         };
         let config = match source.wireguard_detail() {
@@ -634,7 +638,7 @@ mod tests {
         };
 
         // 1. Unchanged projection leaves spec and receipts untouched.
-        sup.refresh();
+        sup.refresh(refresh::Trigger::Manual);
         assert_eq!(control.snapshot().unwrap().outcome, Outcome::Unchanged);
         assert!(published.lock().unwrap().is_empty());
 
@@ -668,7 +672,7 @@ mod tests {
         *transport.0.lock().unwrap() = Ok(
             serde_json::to_vec(&json!({"configured": true, "sing_box_config": &updated})).unwrap(),
         );
-        sup.refresh();
+        sup.refresh(refresh::Trigger::Manual);
         let snap = control.snapshot().unwrap();
         assert_eq!(snap.outcome, Outcome::Applied);
         assert_eq!(snap.revision, revision(&updated));
@@ -676,12 +680,12 @@ mod tests {
 
         // 5. Publisher removing WG records RestartRequired while preserving live spec.
         *transport.0.lock().unwrap() = Ok(br#"{"configured":false}"#.to_vec());
-        sup.refresh();
+        sup.refresh(refresh::Trigger::Manual);
         assert_eq!(control.snapshot().unwrap().outcome, Outcome::RestartRequired);
 
         // 6. Transient fetch failure records Failed without mutating live spec.
         *transport.0.lock().unwrap() = Err("network down".into());
-        sup.refresh();
+        sup.refresh(refresh::Trigger::Manual);
         assert_eq!(control.snapshot().unwrap().outcome, Outcome::Failed);
         assert_eq!(sup.config, updated);
     }

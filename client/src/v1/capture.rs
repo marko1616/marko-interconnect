@@ -331,6 +331,7 @@ impl CaptureControl {
         let mut s = self.0.lock().unwrap();
         if std::mem::take(&mut s.manual) {
             s.attempts.clear();
+            super::diagnostics::event("INFO","capture","retry.manual","Manual restart requested; automatic retry counter reset".into());
             s.phase = "starting";
             return true;
         }
@@ -347,9 +348,13 @@ impl CaptureControl {
         }
         if s.attempts.len() >= s.limit.0.into() {
             s.phase = "stopped";
+            super::diagnostics::event("WARN","capture","retry.exhausted",
+                format!("attempts={} limit={} window_s={}; automatic restart suspended; use Restart TUN",s.attempts.len(),s.limit.0,WINDOW.as_secs()));
             return false;
         }
         s.attempts.push_back(now);
+        super::diagnostics::event("INFO","capture","retry.begin",
+            format!("attempt={} limit={} window_s={}",s.attempts.len(),s.limit.0,WINDOW.as_secs()));
         s.phase = "starting";
         true
     }

@@ -1,3 +1,4 @@
+pub(super) mod report;
 use super::{Pair, WireGuard};
 use std::{io::Read, time::Duration};
 use url::Url;
@@ -14,6 +15,7 @@ pub const PROFILES: [&str; 6] = [
 #[derive(Debug)]
 pub(super) enum FetchError {
     Static(&'static str),
+    Request(&'static str, String),
     Body(&'static str, String),
     Validation(super::projection::ProjectionError),
 }
@@ -26,14 +28,14 @@ impl FetchError {
     pub(super) fn brief(self) -> &'static str {
         match self {
             Self::Validation(e) => e.brief(),
-            Self::Static(s) | Self::Body(s, _) => s,
+            Self::Static(s) | Self::Request(s, _) | Self::Body(s, _) => s,
         }
     }
     pub(super) fn detail(self) -> String {
         match self {
             Self::Static(s) => s.into(),
             Self::Validation(e) => e.detail(),
-            Self::Body(_, s) => s,
+            Self::Request(_, s) | Self::Body(_, s) => s,
         }
     }
 }
@@ -90,6 +92,7 @@ fn retry_only_interrupted_downloads() {
 /// How one authenticated GET reaches the publisher. The default rides the OS
 /// network stack; the refresh worker may swap in an uplink-bound transport.
 pub(super) trait Transport: Send + Sync {
+    fn route(&self) -> &'static str { "system" }
     fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError>;
 }
 
@@ -104,18 +107,14 @@ impl SystemTransport {
 
 impl Transport for SystemTransport {
     fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
-        let start = std::time::Instant::now();
         let response = self
             .0
             .get(url.as_str())
             .set("Authorization", &format!("Bearer {bearer}"))
             .call()
-            .map_err(|e| match e {
-                ureq::Error::Status(401 | 403, _) => "API access denied",
-                _ => "API request failed",
-            })?;
+            .map_err(report::system)?;
         if response.status() != 200 {
-            return Err("unexpected API status".into());
+            return Err(report::http(response.status()));
         }
         let mut body = Vec::new();
         response
@@ -135,12 +134,7 @@ impl Transport for SystemTransport {
                 };
                 FetchError::Body(
                     reason,
-                    format!(
-                        "{reason}: GET {}, HTTP 200, {} bytes received, {} ms elapsed",
-                        url.path(),
-                        body.len(),
-                        start.elapsed().as_millis()
-                    ),
+                    format!("HTTP 200, {} bytes received: {}", body.len(), report::io_reason(reason, &e)),
                 )
             })?;
         if body.len() as u64 > limit {
@@ -245,12 +239,45 @@ impl Source {
         self.via(std::sync::Arc::clone(&self.transport))
     }
     fn get(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
-        retry_body_read(|| self.get_once(suffix), std::thread::sleep)
-    }
-    fn get_once(&self, suffix: &str) -> Result<Vec<u8>, FetchError> {
-        const LIMIT: u64 = 32 * 1024 * 1024;
+        // All suffixes are constants or include a profile from PROFILES.
+        // Do not include the deployment-specific base, header values or bodies.
         let url = self.base.join(suffix).map_err(|_| "invalid endpoint")?;
-        self.transport.get(&url, &self.key, LIMIT)
+        let label = format!("GET /v1/{suffix} route={}", self.transport.route());
+        let mut attempt = 0;
+        retry_body_read(|| {
+            attempt += 1;
+            self.get_once(&url, &label, attempt)
+        }, std::thread::sleep)
+    }
+
+    fn get_once(&self, url: &Url, label: &str, attempt: u8) -> Result<Vec<u8>, FetchError> {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        #[cfg(any(windows, test))]
+        let started = std::time::Instant::now();
+        #[cfg(any(windows, test))]
+        super::diagnostics::event("DEBUG", "api", "request.begin", format!("{label} attempt={attempt}"));
+        let result = self.transport.get(url, &self.key, LIMIT).map_err(|e| match e {
+            FetchError::Request(s, detail) => FetchError::Request(s, format!("{label}: {detail}")),
+            FetchError::Body(s, detail) => FetchError::Body(s, format!("{label}: {detail}")),
+            FetchError::Static(s) => FetchError::Request(s, format!("{label}: {s}")),
+            other => other,
+        });
+        #[cfg(any(windows, test))]
+        {
+            let timing = format!("attempt={attempt} elapsed_ms={}", started.elapsed().as_millis());
+            let (level,event,detail) = match &result {
+                Ok(bytes) => ("DEBUG","request.ok",format!("{label} HTTP 200 bytes={}",bytes.len())),
+                Err(FetchError::Body(_,s)) if attempt < 3 =>
+                    ("WARN","request.retry",format!("{s}; retry_in_s={attempt}")),
+                Err(FetchError::Request(_,s) | FetchError::Body(_,s)) =>
+                    ("WARN","request.failed",s.clone()),
+                Err(_) => ("WARN","request.failed",label.to_owned()),
+            };
+            super::diagnostics::event(level,"api",event,format!("{timing} {detail}"));
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = attempt;
+        result
     }
     pub fn catalog(&self) -> Result<Catalog, &'static str> {
         Catalog::parse(&self.get("profiles").map_err(FetchError::brief)?)
@@ -314,6 +341,8 @@ impl Source {
         };
         match fetch() {
             Err(e) if is_policy_dial_skew(&e) => {
+                #[cfg(any(windows, test))]
+                super::diagnostics::event("WARN", "api", "profile.skew", "Policy and dial disagree; retrying both in 350 ms".into());
                 std::thread::sleep(Duration::from_millis(350));
                 fetch()
             }

@@ -290,6 +290,7 @@ impl TrafficSnapshot {
 
 #[derive(Debug, Hash)]
 pub struct LogEntry {
+    epoch_ms: u64,
     pub time_hms: String,
     pub level: LogLevel,
     pub component: String,
@@ -301,12 +302,26 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
+    // Status can deliver broker events after a newer GUI error. Insert only
+    // late arrivals; equal timestamps keep source order, including across UTC midnight.
+    pub fn append(logs: &mut std::collections::VecDeque<Self>, item: Self, limit: usize) {
+        if logs.back().is_some_and(|last| last.epoch_ms > item.epoch_ms) {
+            let pos = logs.partition_point(|e| e.epoch_ms <= item.epoch_ms);
+            logs.insert(pos, item);
+        } else {
+            logs.push_back(item);
+        }
+        if logs.len() > limit {
+            logs.pop_front();
+        }
+    }
+
     pub fn new(ms: u64, level: LogLevel, component: String, event: String, message: String) -> Self {
         let level_text = format!("{:<5}", level.label().to_ascii_uppercase());
         let component_text = format!("[{component}]");
         let body_text = format!("{event} {message}");
         Self {
-            time_hms: format_utc_hms_from_ms(ms), level, component, event, message,
+            epoch_ms: ms, time_hms: format_utc_hms_from_ms(ms), level, component, event, message,
             level_text, component_text, body_text,
         }
     }
@@ -975,4 +990,46 @@ pub(crate) enum ForwardState {
     CaptureUnknown,
     CaptureBlocked,
     ReleasePending,
+}
+
+#[test]
+fn late_broker_batch_preserves_event_order_and_latest_error() {
+    let mut logs = std::collections::VecDeque::new();
+    for (ms,name) in [(86400001,"failure"), (86399999,"start"), (86400000,"dial"), (86400000,"tls"), (10,"old")] {
+        LogEntry::append(&mut logs, LogEntry::new(ms,LogLevel::Info,"test".into(),name.into(),String::new()),3);
+    }
+    assert_eq!(logs.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["dial","tls","failure"]);
+}
+
+#[test]
+fn gui_filter_does_not_discard_diagnostic_evidence() {
+    for (level,expected) in [(LogLevel::Off,0),(LogLevel::Error,1),(LogLevel::Debug,2)] {
+        let mut logs = std::collections::VecDeque::new();
+        for severity in [LogLevel::Debug,LogLevel::Error] {
+            LogEntry::append(&mut logs,LogEntry::new(42,severity,"api".into(),"probe".into(),String::new()),500);
+        }
+        assert_eq!(logs.iter().filter(|e| level.allows(e.level)).count(),expected);
+        assert_eq!(logs.len(),2);
+    }
+}
+
+/// The reply label is never the IPC payload. The original action remains the
+/// command sent to the backend and the one used for Retry.
+pub fn action_label(action: &str, payload: &Value) -> String {
+    if action == "control" {
+        if let Some(op @ ("start" | "start_wg" | "stop_forward" | "stop_wg" | "stop_all"
+            | "restart_capture" | "set_capture_retries" | "configure" | "reload" | "select"))
+            = payload["op"].as_str()
+        {
+            return format!("control.{op}");
+        }
+    }
+    action.to_owned()
+}
+
+#[test]
+fn control_label_does_not_echo_unknown_operations_or_arguments() {
+    let request = serde_json::json!({"op":"configure","proxy_password":"hidden"});
+    assert_eq!(action_label("control",&request),"control.configure");
+    assert_eq!(action_label("control",&serde_json::json!({"op":"secret"})),"control");
 }

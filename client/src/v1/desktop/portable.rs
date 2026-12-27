@@ -1070,10 +1070,13 @@ impl Drop for Owned {
     }
 }
 fn spawn(
+    role: &'static str,
     run: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Result<(), String>>) -> Result<(), String>
         + Send
         + 'static,
 ) -> Result<Owned, String> {
+    let started = Instant::now();
+    diagnostics::event("DEBUG", role, "supervisor.start", "Waiting for readiness (timeout_s=90)".into());
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let (tx, rx) = mpsc::channel();
@@ -1084,6 +1087,10 @@ fn spawn(
         failure,
         thread: Some(thread::spawn(move || {
             let result = run(signal, tx.clone());
+            diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, role,
+                if result.is_ok() { "supervisor.stopped" } else { "supervisor.failed" },
+                format!("lifetime_ms={}{}", started.elapsed().as_millis(),
+                    if result.is_err() { "; inspect the component and child logs" } else { "" }));
             if let Err(e) = &result {
                 if let Ok(mut detail) = report.lock() { *detail = Some(e.clone()); }
                 let _ = tx.send(Err(e.clone()));
@@ -1092,14 +1099,22 @@ fn spawn(
         })),
     };
     match rx.recv_timeout(Duration::from_secs(90)) {
-        Ok(Ok(())) => Ok(owned),
+        Ok(Ok(())) => {
+            diagnostics::event("INFO", role, "supervisor.ready", format!("elapsed_ms={}",started.elapsed().as_millis()));
+            Ok(owned)
+        }
         Ok(Err(e)) => {
             let _ = owned.stop();
             Err(format!("{e}\n{}", crate::v1::diagnostics::path_snapshot()))
         }
-        Err(_) => {
+        Err(e) => {
+            let reason = match e {
+                mpsc::RecvTimeoutError::Timeout => "readiness timed out after 90s",
+                mpsc::RecvTimeoutError::Disconnected => "worker exited before signaling readiness",
+            };
+            diagnostics::event("ERROR", role, "supervisor.not_ready", format!("{reason}; stopping worker"));
             let _ = owned.stop();
-            Err("Portable core did not become ready before timeout".into())
+            Err(format!("{role}: {reason}"))
         }
     }
 }
@@ -1189,7 +1204,11 @@ fn profile_store() -> Result<Arc<dyn crate::v1::refresh::ProfileStore>, String> 
 impl Broker {
     fn stop_forward(&mut self) -> Result<(), String> {
         let res = if let Some(mut x) = self.forward.take() {
-            x.stop()
+            let started = Instant::now();
+            let result = x.stop();
+            diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "forward", "supervisor.join",
+                format!("ok={} elapsed_ms={}",result.is_ok(),started.elapsed().as_millis()));
+            result
         } else {
             Ok(())
         };
@@ -1206,7 +1225,11 @@ impl Broker {
     fn stop_wg(&mut self) -> Result<(), String> {
         self.wg_commands = None;
         let res = if let Some(mut x) = self.wg.take() {
-            x.stop()
+            let started = Instant::now();
+            let result = x.stop();
+            diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "wg", "supervisor.join",
+                format!("ok={} elapsed_ms={}",result.is_ok(),started.elapsed().as_millis()));
+            result
         } else {
             Ok(())
         };
@@ -1258,14 +1281,17 @@ impl Broker {
         self.stop_wg()?;
         let i = self.i()?;
         if !i.wg {
+            diagnostics::event("DEBUG","wg","startup.skipped","Not enabled for this installation".into());
             return Ok(());
         }
         self.require_admin()?;
+        diagnostics::event("INFO","wg","startup.begin","Checking publisher catalog and WireGuard profile via system route".into());
         let source = source(i)?;
         if source.catalog_detail().map_err(|e| format!("fetch catalog: {e}"))?.device_id != i.device {
             return Err("API device mismatch".into());
         }
         let WireGuard::Configured(c) = source.wireguard_detail().map_err(|e| format!("fetch WG profile: {e}"))? else {
+            diagnostics::event("INFO","wg","startup.skipped","Publisher has no WireGuard profile for this device".into());
             return Ok(());
         };
         let config = c.config().clone();
@@ -1293,7 +1319,7 @@ impl Broker {
         let (commands, inbox) = mpsc::channel();
         self.wg_commands = Some(commands);
         let network = self.network.clone();
-        self.wg = Some(spawn(move |stop, ready| {
+        self.wg = Some(spawn("wg", move |stop, ready| {
             struct Clear(Arc<Mutex<Option<Vec<u8>>>>, Arc<Mutex<LiveReceipts>>);
             impl Drop for Clear {
                 fn drop(&mut self) {
@@ -1398,19 +1424,23 @@ impl Broker {
             self.i()?.port
         };
         let bind_ip = mixed.bind_ip();
-        let bind_ok = std::net::TcpListener::bind((bind_ip, requested_port))
-            .and_then(|_tcp| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, requested_port)))
-            .is_ok();
-        let active_port = if bind_ok {
+        let bind_failure = std::net::TcpListener::bind((bind_ip, requested_port))
+            .map_err(|e| ("mixed TCP", e))
+            .and_then(|_tcp| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, requested_port))
+                .map_err(|e| ("loopback UDP", e))).err();
+        let bind_reason = bind_failure.map(|(stage,e)| crate::v1::transport::report::io_reason(stage, &e));
+        let active_port = if bind_reason.is_none() {
             requested_port
         } else if mixed.port() == 0 {
             let fresh = super::super::free_port().map_err(error)?;
+            diagnostics::event("WARN", "forward", "port.reselected",
+                format!("requested={requested_port} replacement={fresh} {}", bind_reason.as_deref().unwrap_or_default()));
             self.installation.as_mut().unwrap().port = fresh;
             self.persist()?;
             fresh
         } else {
             return Err(format!(
-                "Configured mixed proxy port {bind_ip}:{requested_port} is unavailable or already in use. Choose another port or set port 0 for auto-selection."
+                "Configured mixed proxy port {bind_ip}:{requested_port} is unavailable: {}. Choose another port or set port 0 for auto-selection.", bind_reason.unwrap_or_default()
             ));
         };
         if self.i()?.port != active_port {
@@ -1424,6 +1454,9 @@ impl Broker {
         }
         let source = source(i)?;
         let b = self.bound()?;
+        diagnostics::event("INFO", "forward", "startup.begin",
+            format!("mixed_port={active_port} auth={} tun_requested={capture} uplink_ifindex={} refresh_route={:?} interval_s={}",
+                mixed.auth_required(), b.wg_uplink().index, i.preferences.refresh_route, i.preferences.refresh_interval_secs));
         let store = profile_store()?;
         let (pair, origin) = crate::v1::refresh::fetch_or_cached(
             &source,
@@ -1431,6 +1464,8 @@ impl Broker {
             &i.preferences.profile,
             Some(store.as_ref()),
         )?;
+        diagnostics::event("INFO", "forward", "profile.loaded", format!("origin={} revision={}",
+            if matches!(&origin, crate::v1::refresh::Origin::Publisher { .. }) { "publisher" } else { "offline_cache" }, origin.revision()));
         let mut pair = pair
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
@@ -1479,7 +1514,7 @@ impl Broker {
         let capture_control = self.capture_control.clone();
         capture_control.reset();
         let b = b.for_portable(self.wg_receipt.clone());
-        self.forward = Some(spawn(move |stop, ready| {
+        self.forward = Some(spawn("forward", move |stop, ready| {
             struct ClearForward(Arc<Mutex<LiveReceipts>>, Arc<crate::v1::capture::CaptureControl>);
             impl Drop for ClearForward {
                 fn drop(&mut self) {
@@ -1529,6 +1564,9 @@ impl Broker {
         self.start_wg().map_err(|e| format!("WireGuard startup: {e}"))?;
         if let Err(e) = self.start_forward() {
             if !existing {
+                if self.wg.is_some() {
+                    diagnostics::event("WARN", "wg", "startup.rollback", "Forward failed; stopping newly started WireGuard".into());
+                }
                 self.stop_wg().map_err(|stop| format!("Forward startup: {e}; WG rollback: {stop}"))?;
             }
             return Err(format!("Forward startup: {e}"));
@@ -1653,6 +1691,8 @@ impl Broker {
                 }
                 Ok::<_, String>(())
             })();
+            diagnostics::event(if restore.is_ok() { "WARN" } else { "ERROR" }, "broker", "install.rollback",
+                format!("previous_runtime_restored={}", restore.is_ok()));
             return Err(match restore {
                 Ok(()) => format!("Failed to start with new configuration; restored previous state: {e}"),
                 Err(r) => format!("Failed to start with new configuration: {e}; kept previous preferences, but restore failed: {r}"),
@@ -1856,6 +1896,8 @@ impl Broker {
                     self.wg_refresh.set_route(preferences.refresh_route);
                     self.wg_refresh.set_interval(preferences.refresh_interval_secs);
                     self.persist()?;
+                    diagnostics::event("INFO", "refresh", "settings.applied",
+                        format!("route={:?} interval_s={} restart=false", preferences.refresh_route, preferences.refresh_interval_secs));
                     return Ok(json!("Updated background refresh settings without restarting Forward or WireGuard"));
                 }
                 let i = self.i()?;
@@ -1931,6 +1973,8 @@ impl Broker {
                         }
                         Ok::<_, String>(())
                     })();
+                    diagnostics::event(if restored.is_ok() { "WARN" } else { "ERROR" }, "broker", "configure.rollback",
+                        format!("previous_runtime_restored={} wg_rebound={wg_rebound}", restored.is_ok()));
                     return Err(format!(
                         "Candidate configuration failed: {e}; restored previous settings, restart result: {restored:?}"
                     ));
@@ -2183,6 +2227,7 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
     b.receipts.write(&LiveReceipts::default())?;
     send(&mut output, b.network.name().as_bytes()).map_err(error)?;
     let mut shutdown = false;
+    let mut operation_id = 0u64;
     let mut status_log = crate::v1::status_log::StatusLog::default();
     while watch.alive() && !shutdown {
         let frame =
@@ -2191,9 +2236,16 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
         {
             let started = Instant::now();
             let mut is_status = false;
+            let mut operation = None;
             let result = (|| {
                 let v = super::super::json_boundary::object(raw, "portable IPC")?;
                 let action = v["action"].as_str().ok_or("missing portable action")?;
+                // Never log IPC data or arbitrary labels, including on invalid requests.
+                operation = crate::v1::status_log::operation(action, v["payload"]["op"].as_str());
+                if let Some(op) = operation {
+                    operation_id += 1;
+                    diagnostics::event("INFO", "broker", "operation.begin", format!("id={operation_id} op={op}"));
+                }
                 match action {
                     "resume-generation" => b.restore(&v),
                     "health" => Ok(Value::Null),
@@ -2225,6 +2277,13 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
                 {
                     diagnostics::event(level, "broker", name, message);
                 }
+            }
+            if let Some(op) = operation {
+                let roles = b.roles();
+                diagnostics::event(if result.is_ok() { "INFO" } else { "ERROR" }, "broker",
+                    if result.is_ok() { "operation.ok" } else { "operation.failed" },
+                    format!("id={operation_id} op={op} elapsed_ms={} forward_worker={} wg_worker={} tun_requested={}",
+                        started.elapsed().as_millis(), roles.forward, roles.wg, roles.tun));
             }
             let reply = match result {
                 Ok(v) => json!({"ok":true,"value":v,"storage":storage}),

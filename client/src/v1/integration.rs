@@ -73,6 +73,9 @@ fn read<const N: usize>(s: &mut impl Read) -> [u8; N] {
     b
 }
 fn tls() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+    tls_leaf("server.der")
+}
+fn tls_leaf(leaf: &str) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let root = std::path::PathBuf::from(std::env::var_os("V1_TEST_TLS").unwrap());
     let der = |file| std::fs::read(root.join(file)).unwrap();
@@ -88,7 +91,7 @@ fn tls() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![CertificateDer::from(der("server.der"))],
+                    vec![CertificateDer::from(der(leaf))],
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der("server-key.der"))),
                 )
                 .unwrap(),
@@ -739,4 +742,52 @@ fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
     changed.rotate_dns_epoch();
     ask(&changed, "bad.invalid").unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+#[ignore = "requires the loopback CA and both leaf certificates"]
+fn api_diagnostics_preserve_causes_without_recording_request_or_response_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = diagnostic_disk::start_disk(dir.path().to_owned(), "fixture", |work| work());
+    for (leaf, expected) in [
+        ("expired.der", "TLS certificate expired"),
+        ("server.der", "HTTP 503"),
+    ] {
+        let (trust, server) = tls_leaf(leaf);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let listener = Listener::start(move |s| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(server.clone()).unwrap(), s,
+            );
+            if leaf == "expired.der" {
+                assert!(tls.read(&mut [0]).is_err());
+                return;
+            }
+            let _ = http_request(&mut tls);
+            tls.write_all(b"HTTP/1.1 503 SECRET-STATUS\r\nX-Test: SECRET-HEADER\r\nContent-Length: 11\r\n\r\nSECRET-BODY").unwrap();
+            tls.flush().unwrap();
+        });
+        let mut source = Source::new(&format!("https://{}/SECRET-PATH", listener.addr), "SECRET-BEARER".into()).unwrap();
+        source.test_trust(trust);
+        let detail = source.catalog_detail().err().unwrap();
+        assert!(detail.contains("GET /v1/profiles route=system") && detail.contains(expected), "{detail}");
+        assert!(!detail.contains("SECRET-"));
+        drop(listener);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+    drop(log);
+    let rows = std::fs::read_to_string(dir.path().join("broker.jsonl")).unwrap();
+    assert!(!rows.contains("SECRET-"));
+    let mut failures = Vec::new();
+    for line in rows.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        if event["fields"]["event"] == "request.failed" {
+            failures.push(event["fields"]["message"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(failures.len(), 2, "{rows}");
+    assert!(failures[0].contains("TLS certificate expired") && failures[0].contains("elapsed_ms="));
+    assert!(failures[1].contains("HTTP 503"));
 }

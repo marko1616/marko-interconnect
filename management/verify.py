@@ -139,7 +139,22 @@ def tls(directory):
         "-out",
         "server.pem",
     )
-    for name in ("server", "ca"):
+    # Backdate a second leaf for the real TLS failure path. No global
+    # clock change, verification bypass, public host or permanent fixture key.
+    (directory / "ca.cnf").write_text(
+        "[ca]\ndefault_ca=local\n[local]\ndatabase=index.txt\n"
+        "new_certs_dir=.\nserial=serial\ncertificate=ca.pem\n"
+        "private_key=ca.key\ndefault_md=sha256\npolicy=subject\n"
+        "[subject]\ncommonName=supplied\n"
+    )
+    (directory / "index.txt").touch()
+    (directory / "serial").write_text("1001\n")
+    call(
+        "ca", "-batch", "-config", "ca.cnf", "-extfile", "ext",
+        "-startdate", "200101000000Z", "-enddate", "200102000000Z",
+        "-in", "server.csr", "-out", "expired.pem", "-notext",
+    )
+    for name in ("server", "expired", "ca"):
         call("x509", "-in", name + ".pem", "-outform", "DER", "-out", name + ".der")
     call(
         "pkcs8",

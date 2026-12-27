@@ -12,7 +12,7 @@ use super::{
     forward::{self, Host, Target},
     http1,
     selection::Selection,
-    transport::{Documents, FetchError, Source, Transport},
+    transport::{report, Documents, FetchError, Source, Transport},
     Dial, Pair, Route,
 };
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub(super) struct RefreshStatus {
     pub last_attempt_ms: u64,
     pub last_applied_ms: u64,
     pub in_progress: bool,
+    #[serde(skip)]
+    attempt: Option<(&'static str, Trigger, Instant)>,
 }
 
 struct WakeState {
@@ -93,6 +95,7 @@ impl RefreshControl {
                 last_attempt_ms: 0,
                 last_applied_ms: 0,
                 in_progress: false,
+                attempt: None,
             }),
         })
     }
@@ -105,6 +108,7 @@ impl RefreshControl {
             s.revision = revision.unwrap_or_default();
             s.outcome = Outcome::Idle;
             s.detail.clear();
+            s.attempt = None;
             s.in_progress = false;
         }
         if let Ok(mut w) = self.wake.lock() {
@@ -198,18 +202,26 @@ impl RefreshControl {
         }
     }
 
-    pub(super) fn begin(&self) {
+    pub(super) fn begin(&self, target: &'static str, trigger: Trigger) {
         if let Ok(mut s) = self.status.lock() {
             s.in_progress = true;
             s.last_attempt_ms = now_ms();
+            s.attempt = Some((target, trigger, Instant::now()));
+            super::diagnostics::event("DEBUG", "refresh", "refresh.begin",
+                format!("target={target} trigger={trigger:?} requested_route={:?} interval_s={}", s.route, s.interval_secs));
         }
     }
 
     pub(super) fn record(&self, outcome: Outcome, revision: Option<&str>, detail: impl Into<String>) {
         let detail = detail.into();
         let mut repeated = false;
+        let mut context = String::new();
         if let Ok(mut s) = self.status.lock() {
             repeated = s.outcome == outcome && s.detail == detail && revision.is_none();
+            if let Some((target, trigger, started)) = s.attempt.take() {
+                context = format!("target={target} trigger={trigger:?} elapsed_ms={} ", started.elapsed().as_millis());
+                repeated &= trigger == Trigger::Timer;
+            }
             s.in_progress = false;
             s.outcome = outcome;
             s.detail = detail.chars().take(512).collect();
@@ -236,7 +248,7 @@ impl RefreshControl {
             Outcome::Failed => "refresh.failed",
             Outcome::OfflineFallback => "refresh.offline_fallback",
         };
-        super::diagnostics::event(level, "refresh", name, format!("revision={} {detail}", revision.unwrap_or("-")));
+        super::diagnostics::event(level, "refresh", name, format!("{context}revision={} {detail}", revision.unwrap_or("-")));
     }
 
     pub(super) fn revision(&self) -> String {
@@ -430,6 +442,7 @@ impl BoundHttps {
 }
 
 impl Transport for BoundHttps {
+    fn route(&self) -> &'static str { "uplink" }
     fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
         let host = url.host_str().ok_or("invalid endpoint")?.to_owned();
         let port = url.port_or_known_default().unwrap_or(443);
@@ -441,12 +454,12 @@ impl Transport for BoundHttps {
             port,
         };
         let stream = forward::connect((Route::Direct, target), &self.dial, self.dial.endpoint())
-            .map_err(|_| "uplink-bound connection failed")?;
+            .map_err(|e| FetchError::Request("uplink-bound connection failed", report::io_reason("uplink direct via core", &e)))?;
         let timeout = Some(Duration::from_secs(60));
-        stream.set_read_timeout(timeout).map_err(|_| "API request failed")?;
-        stream.set_write_timeout(timeout).map_err(|_| "API request failed")?;
+        stream.set_read_timeout(timeout).map_err(|e| FetchError::Request("API request failed", report::io_reason("set read timeout", &e)))?;
+        stream.set_write_timeout(timeout).map_err(|e| FetchError::Request("API request failed", report::io_reason("set write timeout", &e)))?;
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| "invalid endpoint")?;
-        let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), name).map_err(|_| "API request failed")?;
+        let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), name).map_err(|e| FetchError::Request("API request failed", report::tls(&e).into()))?;
         let mut tls = rustls::StreamOwned::new(conn, stream);
         let mut target = url.path().to_owned();
         if let Some(q) = url.query() {
@@ -459,15 +472,14 @@ impl Transport for BoundHttps {
         };
         let auth = format!("Bearer {bearer}");
         http1::write_request(&mut tls, "GET", &authority, &target, &[("Authorization", &auth), ("Accept", "application/json")], b"")
-            .map_err(|_| "API request failed")?;
+            .map_err(|e| FetchError::Request("API request failed", report::io_reason("write HTTPS request", &e)))?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let response = http1::read_response(&mut tls, limit, None).map_err(|e| {
-            FetchError::Body("API response read failed", format!("API response read failed over the uplink: GET {}: {e}", url.path()))
+            FetchError::Body("API response read failed", report::io_reason("API response read failed over the uplink", &e))
         })?;
         match response.status {
             200 => Ok(response.body),
-            401 | 403 => Err("API access denied".into()),
-            _ => Err("unexpected API status".into()),
+            status => Err(report::http(status)),
         }
     }
 }
