@@ -1,6 +1,10 @@
 //! TTL cache and flight admission share exactly one short critical section.
 //! No waiting, packet delivery or upstream I/O while holding the state lock.
-use super::{contract::Upstream, ttl_map::TtlMap};
+use super::{
+    contract::Upstream,
+    trace::{Cache, Trace},
+    ttl_map::TtlMap,
+};
 use crate::v1::dns_wire::{Lifetime, Verified};
 use std::{
     collections::BTreeMap,
@@ -102,7 +106,7 @@ pub(super) enum Delivery {
 type Outcome = Result<Stored, io::ErrorKind>;
 enum Follower {
     Waiting(mpsc::SyncSender<Outcome>),
-    Managed(Datagram),
+    Managed(Datagram, Trace),
 }
 
 impl Follower {
@@ -111,11 +115,16 @@ impl Follower {
             Self::Waiting(tx) => {
                 let _ = tx.try_send(result.clone());
             }
-            Self::Managed(to) => match result {
+            Self::Managed(to, trace) => match result {
                 Ok(stored) => {
-                    to.send(&stored.issue(to.id, Instant::now()).reply);
+                    let answer = stored.issue(to.id, Instant::now());
+                    to.send(&answer.reply);
+                    trace.finish(Ok(&answer.reply));
                 }
-                Err(_) => to.fail(),
+                Err(kind) => {
+                    to.fail();
+                    trace.finish(Err(*kind));
+                }
             },
         }
     }
@@ -156,20 +165,24 @@ pub(super) fn lookup(
     key: Key,
     id: [u8; 2],
     managed: Option<&Datagram>,
-    fetch: impl FnOnce() -> io::Result<Verified>,
+    trace: &mut Trace,
+    fetch: impl FnOnce(&mut Trace) -> io::Result<Verified>,
 ) -> io::Result<Delivery> {
     let mut guard = state.lock().map_err(|_| super::invalid())?;
     let now = Instant::now();
     if let Some(hit) = guard.entries.get(&key, now).cloned() {
         drop(guard);
+        trace.cache(Cache::Hit);
         return Ok(Delivery::Ready(hit.issue(id, now)));
     }
     if let Some(followers) = guard.pending.get_mut(&key) {
         if followers.len() >= MAX_FOLLOWERS {
+            trace.cache(Cache::Full);
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        trace.cache(Cache::Joined);
         if let Some(to) = managed {
-            followers.push(Follower::Managed(to.clone()));
+            followers.push(Follower::Managed(to.clone(), std::mem::take(trace)));
             return Ok(Delivery::Delegated);
         }
         let (tx, rx) = mpsc::sync_channel(1);
@@ -189,7 +202,8 @@ pub(super) fn lookup(
         state,
         key: Some(key),
     };
-    match fetch() {
+    trace.cache(Cache::Leader);
+    match fetch(trace) {
         Ok(reply) => {
             let stored = Stored {
                 reply: Arc::new(reply),
@@ -292,6 +306,16 @@ mod flight_tests {
     use crate::v1::dns_wire::{self, query, tests::reply_with, Question};
     use std::{panic::AssertUnwindSafe, thread};
 
+    fn lookup(
+        state: &Mutex<ResponseCache>,
+        key: Key,
+        id: [u8; 2],
+        managed: Option<&Datagram>,
+        fetch: impl FnOnce() -> io::Result<Verified>,
+    ) -> io::Result<Delivery> {
+        super::lookup(state, key, id, managed, &mut Trace::default(), |_| fetch())
+    }
+
     fn answer(q: &[u8], ttl: u32) -> io::Result<Verified> {
         Verified::new(q, reply_with(q, &[(1, ttl, &[192, 0, 2, 1])], None))
     }
@@ -353,6 +377,93 @@ mod flight_tests {
         let guard = state.lock().unwrap();
         assert!(guard.pending.is_empty());
         assert_eq!(guard.entries.len(), 0);
+    }
+
+    // Production diagnostics are process-wide. Run with the serialized fixtures.
+    #[test]
+    #[ignore = "requires exclusive access to the broker journal"]
+    fn dns_trace_follows_managed_replies_and_stops_at_level_changes() {
+        use crate::v1::{diagnostics, dns::set_trace, Dns, Route};
+        let name = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        let q = query(&name, 28).unwrap();
+        let question = Question::request(&q).unwrap();
+        let addresses = ["ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(); 7];
+        let wire = question.response(&q, &addresses, 0);
+        let reply = Arc::new(Verified::new(&q, wire.clone()).unwrap());
+        let state = Mutex::new(ResponseCache::new());
+        let key = key(&q, Via::Node("SECRET-NODE".into()));
+        state
+            .lock()
+            .unwrap()
+            .pending
+            .insert(key.clone(), Vec::new());
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let to = Datagram {
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            peer: udp.local_addr().unwrap(),
+            question,
+            id: [q[0], q[1]],
+        };
+
+        set_trace(true);
+        let delegated = Trace::begin("managed", &to.question, &q).run(|trace| {
+            trace.policy(&Route::Node("SECRET-NODE".into()), Dns::FollowRoute);
+            trace.upstream(&key.upstream);
+            super::lookup(&state, key.clone(), to.id, Some(&to), trace, |_| {
+                panic!("joined")
+            })
+        });
+        assert!(matches!(delegated, Ok(Delivery::Delegated)));
+        set_trace(true); // normal status poll while the leader is in flight
+        Leader {
+            state: &state,
+            key: Some(key),
+        }
+        .finish(Ok(Stored {
+            reply,
+            stored: Instant::now() - Duration::from_secs(5),
+        }));
+        let mut buf = [0; 2048];
+        let n = udp.recv(&mut buf).unwrap();
+        let ttl = dns_wire::inspect(&q, &buf[..n]).unwrap().addresses[0].1;
+        assert!(ttl <= 25);
+        let dns_events = || {
+            diagnostics::events()
+                .into_iter()
+                .filter(|e| e["component"] == "dns" && e["level"] == "TRACE")
+                .collect::<Vec<_>>()
+        };
+        let rows = dns_events();
+        assert_eq!(rows.len(), 5);
+        assert!(rows[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cache=joined"));
+        assert!(!format!("{rows:?}").contains("SECRET-"));
+        let pair = format!("{}@{ttl}", addresses[0]);
+        assert_eq!(
+            rows[2..]
+                .iter()
+                .map(|e| e["message"].as_str().unwrap().matches(&pair).count())
+                .sum::<usize>(),
+            7
+        );
+
+        let old = Trace::begin("managed", &to.question, &q);
+        set_trace(false);
+        let off = Trace::begin("managed", &to.question, &q);
+        set_trace(true);
+        old.finish(Ok(&wire));
+        off.finish(Ok(&wire));
+        set_trace(false);
+        assert_eq!(dns_events().len(), rows.len() + 1); // only the old start
     }
 
     #[test]

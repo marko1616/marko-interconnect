@@ -479,17 +479,13 @@ impl PortableBroker {
         }
     }
 
-    pub fn request(&mut self, action: &str, payload: &Value) -> Result<BackendReply, String> {
+    fn request(&mut self, action: &str, payload: &Value, dns_trace: bool) -> Result<BackendReply, String> {
         if !self.is_alive() {
             self.broken = true;
             let summary = self.exit_summary();
             return Err(lock_context(&self.exe, summary));
         }
-        let body = serde_json::to_vec(&json!({ "action": action, "payload": payload }))
-            .map_err(|e| e.to_string())?;
-        if body.len() > 4096 {
-            return Err("Portable control request exceeds 4096-byte limit".into());
-        }
+        let body = portable_frame(action, payload, dns_trace)?;
 
         #[cfg(windows)]
         {
@@ -539,7 +535,7 @@ impl PortableBroker {
     fn shutdown_for(&mut self, recover: bool) -> Result<(), String> {
         if !self.is_alive() { return Ok(()); }
         if !self.broken {
-            match self.request(if recover { "idle-shutdown" } else { "shutdown" }, &json!({})) {
+            match self.request(if recover { "idle-shutdown" } else { "shutdown" }, &json!({}), false) {
                 Ok(reply) if reply.ok => (),
                 Ok(reply) => return Err(reply.error),
                 Err(e) if !self.is_alive() => {
@@ -574,12 +570,33 @@ impl PortableBroker {
     }
 }
 
+// Keep the strict control payload unchanged. A large user operation must not
+// fail just because Trace is selected; the next status poll also sends the bit.
+fn portable_frame(action: &str, payload: &Value, dns_trace: bool) -> Result<Vec<u8>, String> {
+    let mut frame = json!({ "action": action, "payload": payload });
+    if dns_trace {
+        frame["dns_trace"] = Value::Bool(true);
+        let body = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+        if body.len() <= 4096 { return Ok(body); }
+        frame.as_object_mut().unwrap().remove("dns_trace");
+    }
+    let body = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+    if body.len() > 4096 {
+        return Err("Portable control request exceeds 4096-byte limit".into());
+    }
+    Ok(body)
+}
+
 #[derive(Default)]
 pub struct BrokerSlot {
+    dns_trace: std::sync::atomic::AtomicBool,
     suspended: std::sync::atomic::AtomicBool,
     child: Mutex<Option<PortableBroker>>,
 }
 impl BrokerSlot {
+    pub fn set_dns_trace(&self, enabled: bool) {
+        self.dns_trace.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
     pub fn suspend(&self, value: bool) {
         self.suspended.store(value, std::sync::atomic::Ordering::SeqCst);
     }
@@ -615,7 +632,8 @@ pub fn execute_portable(
         *guard = Some(fresh);
     }
     let broker = guard.as_mut().ok_or("Portable broker unavailable")?;
-    let res = broker.request(&action, &payload);
+    let trace = broker_slot.dns_trace.load(std::sync::atomic::Ordering::Relaxed);
+    let res = broker.request(&action, &payload, trace);
     if res.is_err() && !broker.is_alive() {
         *guard = None;
     }
@@ -624,7 +642,7 @@ pub fn execute_portable(
 
 pub fn execute_elevated_probe(exe: PathBuf) -> Result<BackendReply, String> {
     let mut probe = PortableBroker::start(&exe, true, true)?;
-    let res = probe.request("preflight", &json!({}));
+    let res = probe.request("preflight", &json!({}), false);
     let _ = probe.shutdown();
     res
 }
@@ -663,4 +681,18 @@ pub fn shutdown_shared_broker(broker_slot: SharedBroker) -> Result<(), String> {
     if let Some(b) = guard.as_mut() { b.shutdown()?; }
     guard.take();
     Ok(())
+}
+
+#[test]
+fn dns_trace_is_an_opt_in_envelope_hint_not_a_control_field() {
+    let payload = json!({"op": "status"});
+    for level in crate::model::LogLevel::ALL {
+        let body = portable_frame("control", &payload, level == crate::model::LogLevel::Trace).unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["payload"], payload);
+        assert_eq!(v["dns_trace"] == true, level.label() == "Trace");
+    }
+    let room = 4096 - portable_frame("install", &json!(""), false).unwrap().len();
+    assert_eq!(portable_frame("install", &json!("x".repeat(room)), true).unwrap().len(), 4096);
+    assert!(portable_frame("install", &json!("x".repeat(room + 1)), true).is_err());
 }

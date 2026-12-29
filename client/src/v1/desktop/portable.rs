@@ -2240,6 +2240,11 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
             let result = (|| {
                 let v = super::super::json_boundary::object(raw, "portable IPC")?;
                 let action = v["action"].as_str().ok_or("missing portable action")?;
+                // This is a portable UI preference, not part of the control protocol.
+                // Internal guardian health/resume messages must not reset it.
+                if matches!(action, "control" | "install") {
+                    crate::v1::dns::set_trace(v["dns_trace"] == true);
+                }
                 // Never log IPC data or arbitrary labels, including on invalid requests.
                 operation = crate::v1::status_log::operation(action, v["payload"]["op"].as_str());
                 if let Some(op) = operation {

@@ -220,8 +220,12 @@ pub(super) struct Answer {
 }
 pub(super) fn inspect(request: &[u8], reply: &[u8]) -> io::Result<Answer> {
     let q = Question::request(request)?;
+    inspect_question(q, [request[0], request[1]], reply)
+}
+
+pub(super) fn inspect_question(q: Question, id: [u8; 2], reply: &[u8]) -> io::Result<Answer> {
     let r = Question::parse(reply)?;
-    if request[..2] != reply[..2]
+    if id != reply[..2]
         || word(reply, 2)? & 0xfa00 != 0x8000
         || q.name != r.name
         || q.kind != r.kind

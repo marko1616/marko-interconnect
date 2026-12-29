@@ -680,6 +680,9 @@ fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
         serde_json::from_slice(&std::fs::read(root.join("policy.json")).unwrap()).unwrap();
     policy["dns"]["bootstrap"]["server"] = serde_json::json!("127.0.0.1");
     policy["dns"]["upstream"]["server"] = serde_json::json!("127.0.0.1");
+    policy["dns"]["hosts"]["host.invalid"] = serde_json::json!(["127.0.0.1"]);
+    policy["dns"]["bootstrap"]["path"] = serde_json::json!("/dns-query/SECRET-PATH");
+    policy["dns"]["upstream"]["path"] = serde_json::json!("/dns-query/SECRET-PATH");
     let pair = Pair::parse(
         &serde_json::to_vec(&policy).unwrap(),
         &std::fs::read(root.join("dial.json")).unwrap(),
@@ -698,7 +701,7 @@ fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
         // First connection supports two requests, then goes silently stale.
         for _ in 0..if index == 0 { 2 } else { 1 } {
             let (first, q) = http_request(&mut tls);
-            assert!(first.starts_with("POST /dns-query "));
+            assert!(first.starts_with("POST /dns-query/SECRET-PATH "));
             let mut body =
                 Question::request(&q)
                     .unwrap()
@@ -725,6 +728,14 @@ fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
     };
     let p = pair.policy();
     assert!(p.doh(Dns::FollowRoute,&Route::Direct).unwrap().0.is_loopback());
+    // The fixture suite runs serially: use the actual broker queue and JSON formatter.
+    let dir = tempfile::tempdir().unwrap();
+    let log = diagnostic_disk::start_disk(dir.path().to_owned(), "dns-fixture", |work| work());
+    let local = dns_wire::query("host.invalid", 1).unwrap();
+    let quiet = dns.answer(p, &dial, dial.endpoint(), &local).unwrap();
+    diagnostics::event("TRACE", "capture", "other.trace", "SECRET-OTHER".into());
+    dns::set_trace(true);
+    assert_eq!(dns.answer(p, &dial, dial.endpoint(), &local).unwrap(), quiet);
     for (name, count) in [("a.invalid", 1), ("b.invalid", 1), ("c.invalid", 2)] {
         assert_eq!(ask(p, name).unwrap().to_string(), "192.0.2.1");
         assert_eq!(connections.load(Ordering::SeqCst), count);
@@ -742,6 +753,53 @@ fn doh_keepalive_stale_reconnect_close_validation_and_epoch() {
     changed.rotate_dns_epoch();
     ask(&changed, "bad.invalid").unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 5);
+
+    let q = dns_wire::query("fixed.example.invalid", 28).unwrap();
+    let state = Selection::new(pair, Arc::new(dial)).unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(WAIT)).unwrap();
+    let tx = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    dns.managed(&state, &q, tx, udp.local_addr().unwrap());
+    let mut buf = [0; 512];
+    let n = udp.recv(&mut buf).unwrap();
+    let ip = dns_wire::validate(&q, &buf[..n]).unwrap()[0];
+    let (p, dial) = state.acquire().unwrap();
+    assert_eq!(dns.restore(&p, Target { host: Host::Ip(ip), port: 443 }).unwrap().host,
+               Host::Domain("fixed.example.invalid".into()));
+    dns::set_trace(false);
+    assert_eq!(dns.answer(&p, &dial, dial.endpoint(), &local).unwrap(), quiet);
+    drop(log);
+    let rows = std::fs::read_to_string(dir.path().join("broker.jsonl")).unwrap();
+    assert!(!rows.contains("SECRET-"));
+    let mut starts = std::collections::HashSet::new();
+    let mut results = std::collections::HashSet::new();
+    for line in rows.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let fields = &row["fields"];
+        if fields["component"] != "dns" { continue; }
+        assert_eq!(row["level"], "TRACE");
+        assert_eq!(fields["run_id"], "dns-fixture");
+        let msg = fields["message"].as_str().unwrap();
+        let id = msg.split_whitespace().next().unwrap().to_owned();
+        match fields["event"].as_str().unwrap() {
+            "query.start" => assert!(starts.insert(id)),
+            "query.result" => assert!(results.insert(id)),
+            "query.answers" => assert!(starts.contains(&id)),
+            "fakeip.restore" => assert!(msg.contains(&ip.to_string())),
+            _ => panic!("unexpected DNS event"),
+        }
+    }
+    assert_eq!(starts.len(), 9);
+    assert_eq!(starts, results);
+    assert_eq!(rows.matches("name=host.invalid ").count(), 2); // start + answer, only while enabled
+    for evidence in ["source=hosts", "name=a.invalid type=A", "cache=miss", "cache=hit",
+        "upstream=127.0.0.1 via=direct", "pool=new", "pool=reused", "pool=reconnected",
+        "http=200 stage=validate error=InvalidData", "ip_ttl=192.0.2.1@30",
+        "origin=managed name=fixed.example.invalid type=AAAA", "source=fakeip", "fakeip.restore"] {
+        assert!(rows.contains(evidence), "missing {evidence}");
+    }
+    assert!(rows.contains(&format!("ip_ttl={ip}@30")));
+    assert!(diagnostics::events().iter().any(|e| e["event"] == "query.answers"));
 }
 
 #[test]

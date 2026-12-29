@@ -36,4 +36,4 @@
 
 假設 a 和 b 都指向 X，應用只交給 Forward 一個 X。查過 a 再查 b，或反過來，都不能說明這條連線要去哪個網站。Windows 不建立真 IP 到歷史域名的反查表。讀不到本次流量的名稱時，域名欄缺失。請按[配置警告](Configuration.md)處理未知流量，而不是依靠快取。
 
-核對：[查詢與還原](../../client/src/v1/dns.rs#L100) · [回覆及剩餘 TTL](../../client/src/v1/dns/cache.rs) · [假地址](../../client/src/v1/dns/fake_ip.rs) · [DNS 回覆檢查](../../client/src/v1/dns_wire.rs#L221) · [共用 IP 回歸測試](../../client/src/v1/flow.rs#L456)
+核對：[查詢與還原](../../client/src/v1/dns.rs#L103) · [回覆及剩餘 TTL](../../client/src/v1/dns/cache.rs) · [假地址](../../client/src/v1/dns/fake_ip.rs) · [DNS 回覆檢查](../../client/src/v1/dns_wire.rs#L221) · [共用 IP 回歸測試](../../client/src/v1/flow.rs#L456)

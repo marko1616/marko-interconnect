@@ -1,5 +1,6 @@
 //! DNS-over-HTTPS transport: numeric, authenticated TLS endpoint; bounded HTTP/1.1 framing.
 use super::contract::{DnsRuntime, Upstream, Via};
+use super::trace::Trace;
 use crate::v1::{
     dns_wire,
     forward::{self, Host, Target},
@@ -79,6 +80,7 @@ pub(super) fn exchange(
     dial: &Dial,
     query: &[u8],
     mode: Mode,
+    trace: &mut Trace,
 ) -> io::Result<dns_wire::Verified> {
     let route = match &upstream.via {
         Via::Direct => Route::Direct,
@@ -97,7 +99,8 @@ pub(super) fn exchange(
         Mode::Pooled => Some(&runtime.pool),
     };
     if let Some(channel) = pool.and_then(|p| p.take(upstream)) {
-        match send(channel, upstream, query, pool) {
+        trace.pool("reused");
+        match send(channel, upstream, query, pool, trace) {
             // Only replay a DNS query on a stale *reused* transport. No
             // retry on protocol, validation, timeout or new-dial failures.
             Err(e)
@@ -110,14 +113,18 @@ pub(super) fn exchange(
                         | io::ErrorKind::NotConnected
                 ) =>
             {
-                ()
+                trace.pool("reconnected");
             }
             other => return other,
         }
+    } else {
+        trace.pool(if pool.is_some() { "new" } else { "fresh" });
     }
+    trace.stage("connect");
     let stream = forward::connect((route, target), dial, upstream.core)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    trace.stage("tls_setup");
     let conn = rustls::ClientConnection::new(
         Arc::clone(&runtime.tls),
         rustls::pki_types::ServerName::IpAddress(upstream.server.into()),
@@ -128,6 +135,7 @@ pub(super) fn exchange(
         upstream,
         query,
         pool,
+        trace,
     )
 }
 
@@ -136,18 +144,24 @@ fn send(
     upstream: &Upstream,
     query: &[u8],
     pool: Option<&Pool>,
+    trace: &mut Trace,
 ) -> io::Result<dns_wire::Verified> {
     // A peer that drips TLS or HTTP bytes cannot keep a worker alive indefinitely.
+    trace.stage("deadline");
     let deadline = Deadline::arm(tls.sock.try_clone()?, Duration::from_secs(10))?;
     let host = match upstream.server {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
+    trace.stage("tls_http_write");
     http1::write_doh(&mut tls, &host, &upstream.path, query, pool.is_some())?;
+    trace.stage("http_read");
     let response = http1::read_response(&mut tls, 65535, Some("application/dns-message"))?;
+    trace.http(response.status);
     if response.status != 200 {
         return Err(invalid());
     }
+    trace.stage("validate");
     let answer = dns_wire::Verified::new(query, response.body)?;
     // Join the watchdog before the next borrower can see this socket.
     drop(deadline);

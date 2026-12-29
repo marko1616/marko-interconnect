@@ -7,7 +7,10 @@ mod cache;
 mod contract;
 mod doh;
 mod fake_ip;
+mod trace;
 mod ttl_map;
+pub(super) use trace::set_trace;
+use trace::Trace;
 
 use super::{
     dns_wire::{self, Question},
@@ -105,10 +108,15 @@ impl DnsRuntime {
         let fake = self.fake.lock().map_err(|_| invalid())?;
         match fake.lookup(*ip, &policy.fake_pools()) {
             Lookup::Real => Ok(target),
-            Lookup::Domain(name) => Ok(Target {
-                host: Host::Domain(name.to_owned()),
-                port: target.port,
-            }),
+            Lookup::Domain(name) => {
+                let name = name.to_owned();
+                drop(fake);
+                trace::mapping("fakeip.restore", &name, *ip);
+                Ok(Target {
+                    host: Host::Domain(name),
+                    port: target.port,
+                })
+            }
             Lookup::Stale => {
                 super::diagnostics::forward_event(super::diagnostics::ForwardEvent::MissingFakeIp);
                 Err(denied())
@@ -149,10 +157,16 @@ impl DnsRuntime {
         route: &Route,
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
-        Question::request(query)?;
-        let upstream = Upstream::select(policy, dial, core, dns, route)?;
-        doh::exchange(self, &upstream, dial, query, doh::Mode::Fresh)
-            .map(dns_wire::Verified::into_wire)
+        let q = Question::request(query)?;
+        let mut trace = Trace::begin("probe", &q, query);
+        trace.policy(route, dns);
+        let result = Upstream::select(policy, dial, core, dns, route).and_then(|upstream| {
+            trace.upstream(&upstream);
+            doh::exchange(self, &upstream, dial, query, doh::Mode::Fresh, &mut trace)
+                .map(dns_wire::Verified::into_wire)
+        });
+        trace.finish(result.as_deref().map_err(io::Error::kind));
+        result
     }
 
     fn lookup(
@@ -162,17 +176,28 @@ impl DnsRuntime {
         query: &[u8],
         question: &Question,
         managed: Option<&Datagram>,
+        trace: &mut Trace,
     ) -> io::Result<Delivery> {
-        let fetch = || doh::exchange(self, &upstream, dial, query, doh::Mode::Pooled);
+        trace.upstream(&upstream);
+        let fetch = |trace: &mut Trace| {
+            doh::exchange(self, &upstream, dial, query, doh::Mode::Pooled, trace)
+        };
         if !question.shareable(query) {
-            let answer = fetch()?;
+            let answer = fetch(trace)?;
             return Ok(Delivery::Ready(Answered {
                 first_ip: answer.first_ip(),
                 reply: answer.into_wire(),
             }));
         }
         let key = Key::new(upstream.clone(), query);
-        cache::lookup(&self.cache, key, [query[0], query[1]], managed, fetch)
+        cache::lookup(
+            &self.cache,
+            key,
+            [query[0], query[1]],
+            managed,
+            trace,
+            fetch,
+        )
     }
 
     #[cfg(test)]
@@ -182,9 +207,14 @@ impl DnsRuntime {
         request: &[u8],
         fetch: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<Answered> {
-        match cache::lookup(&self.cache, key, [request[0], request[1]], None, || {
-            dns_wire::Verified::new(request, fetch()?)
-        })? {
+        match cache::lookup(
+            &self.cache,
+            key,
+            [request[0], request[1]],
+            None,
+            &mut Trace::default(),
+            |_| dns_wire::Verified::new(request, fetch()?),
+        )? {
             Delivery::Ready(answer) => Ok(answer),
             Delivery::Delegated => unreachable!(),
         }
@@ -201,13 +231,17 @@ impl DnsRuntime {
         domain: &str,
     ) -> io::Result<IpAddr> {
         if let Some(ip) = policy.hosts(domain).and_then(|v| v.first()) {
+            trace::mapping("hosts.resolve", domain, *ip);
             return Ok(*ip);
         }
         for kind in [1, 28] {
             let query = dns_wire::query(domain, kind)?;
-            let upstream = Upstream::select(policy, dial, core, dns, route)?;
-            let Delivery::Ready(answered) =
-                self.lookup(upstream, dial, &query, &Question::request(&query)?, None)?
+            let q = Question::request(&query)?;
+            let Delivery::Ready(answered) = Trace::begin("resolve", &q, &query).run(|trace| {
+                trace.policy(route, dns);
+                let upstream = Upstream::select(policy, dial, core, dns, route)?;
+                self.lookup(upstream, dial, &query, &q, None, trace)
+            })?
             else {
                 return Err(invalid());
             };
@@ -226,14 +260,10 @@ impl DnsRuntime {
         core: SocketAddr,
         request: &[u8],
     ) -> io::Result<Vec<u8>> {
-        match self.dispatch(
-            policy,
-            dial,
-            core,
-            request,
-            &Question::request(request)?,
-            None,
-        )? {
+        let q = Question::request(request)?;
+        match Trace::begin("proxy", &q, request)
+            .run(|trace| self.dispatch(policy, dial, core, request, &q, None, trace))?
+        {
             Delivery::Ready(answer) => Ok(answer.reply),
             Delivery::Delegated => Err(invalid()),
         }
@@ -257,7 +287,8 @@ impl DnsRuntime {
             question: q,
             id: [request[0], request[1]],
         };
-        match selection.acquire().and_then(|(policy, dial)| {
+        match Trace::begin("managed", &to.question, request).run(|trace| {
+            let (policy, dial) = selection.acquire()?;
             self.dispatch(
                 &policy,
                 &dial,
@@ -265,6 +296,7 @@ impl DnsRuntime {
                 request,
                 &to.question,
                 Some(&to),
+                trace,
             )
         }) {
             Ok(Delivery::Ready(answer)) => to.send(&answer.reply),
@@ -281,6 +313,7 @@ impl DnsRuntime {
         request: &[u8],
         q: &Question,
         managed: Option<&Datagram>,
+        trace: &mut Trace,
     ) -> io::Result<Delivery> {
         let local = |reply| {
             Ok(Delivery::Ready(Answered {
@@ -289,6 +322,7 @@ impl DnsRuntime {
             }))
         };
         if let Some(ips) = policy.hosts(&q.name) {
+            trace.local("hosts");
             return local(q.response(request, ips, 0));
         }
         let (route, dns) = match policy.decide(
@@ -300,10 +334,13 @@ impl DnsRuntime {
         ) {
             Decision::Route { route, dns, .. } | Decision::Resolve { route, dns } => (route, dns),
         };
+        trace.policy(&route, dns);
         if matches!(route, Route::Reject | Route::PrivateNetwork(_)) {
+            trace.local("refused");
             return local(q.response(request, &[], 5));
         }
         if matches!(q.kind, 1 | 28) && matches!(route, Route::Node(_)) {
+            trace.local("fakeip");
             let pool = policy.fake_pools()[usize::from(q.kind == 28)];
             let ip =
                 self.fake
@@ -313,7 +350,7 @@ impl DnsRuntime {
             return local(q.response(request, &[ip], 0));
         }
         let upstream = Upstream::select(policy, dial, core, dns, &route)?;
-        self.lookup(upstream, dial, request, q, managed)
+        self.lookup(upstream, dial, request, q, managed, trace)
     }
 }
 

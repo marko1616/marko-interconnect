@@ -319,9 +319,11 @@ impl InterconnApp {
         let saved_renderer = RendererChoice::from_key(&draft.renderer);
         let saved_refresh_route = RefreshRouteChoice::from_key(&draft.refresh_route);
 
+        let broker = Arc::new(backend::BrokerSlot::default());
+        broker.set_dns_trace(saved_level == LogLevel::Trace);
         let mut app = Self {
             exe: exe.clone(),
-            broker: Arc::new(backend::BrokerSlot::default()),
+            broker,
             dark_mode: false,
             mono_font: MonoFontChoice::from_key(&draft.mono_font),
             renderer_choice: saved_renderer,
@@ -1099,11 +1101,18 @@ impl InterconnApp {
                 scrollable::snap_to(scrollable::Id::new(LOG_LIST), scrollable::RelativeOffset::START)
             }
             Message::LogLevelChanged(l) => {
+                let changed = (self.log_level == LogLevel::Trace) != (l == LogLevel::Trace);
                 self.log_level = l;
+                self.broker.set_dns_trace(l == LogLevel::Trace);
                 backend::save_view_log_level(&self.exe, l.label());
                 self.refresh_log_rows();
                 self.log_viewport.y = 0.0;
-                scrollable::snap_to(scrollable::Id::new(LOG_LIST), scrollable::RelativeOffset::START)
+                let snap = scrollable::snap_to(scrollable::Id::new(LOG_LIST), scrollable::RelativeOffset::START);
+                if changed && self.installed && !self.service_mode {
+                    Task::batch([snap, self.update(Message::PollTick)])
+                } else {
+                    snap
+                }
             }
             Message::ToggleLogPause => {
                 self.log_paused = !self.log_paused;
@@ -1222,7 +1231,9 @@ impl InterconnApp {
                         "active_connections": self.traffic.active_connections,
                         "total_connections": self.traffic.total_connections,
                     },
-                    "recent_logs": self.logs.iter().map(LogEntry::formatted_line).collect::<Vec<_>>(),
+                    "recent_logs": self.logs.iter()
+                        .filter(|e| !(e.level == LogLevel::Trace && e.component == "dns"))
+                        .map(LogEntry::formatted_line).collect::<Vec<_>>(),
                     "no_kill_switch": true,
                 });
                 match backend::export_diagnostics(&self.exe, &payload) {
@@ -3743,7 +3754,11 @@ impl InterconnApp {
             .padding(10)
             .style(theme::card_container(p));
 
-        column![header, toolbar, log_card]
+        let mut logs = column![header, toolbar];
+        if self.log_level == LogLevel::Trace && !self.service_mode {
+            logs = logs.push(text("Trace saves DNS names and IPs to broker.jsonl, even while paused. Switch to Debug to stop.").size(12).color(p.text_muted));
+        }
+        logs.push(log_card)
             .spacing(12)
             .height(Length::Fill)
             .into()

@@ -60,7 +60,7 @@
 | domain | 明示或還原的域名；對真 IP，只接受本次 HTTP Host、TLS 或 QUIC SNI。UDP 同一關聯中已知目的地可以沿用首次提示。 |
 | ip | 原真 IP，或域名在 Hosts 的首地址；需要再判時才加入新解析出的 IP。 |
 
-[Fake-IP 還原](../src/v1/dns.rs#L80)會把假地址換回域名。池內無映射則失敗。相反，嗅探名只影響匹配和顯示，**不替換原真 IP**。名稱能讀到不等於已驗明對方身份。假地址、私網介面不可用等前置拒絕不算普通規則勝出。
+[Fake-IP 還原](../src/v1/dns.rs#L83)會把假地址換回域名。池內無映射則失敗。相反，嗅探名只影響匹配和顯示，**不替換原真 IP**。名稱能讀到不等於已驗明對方身份。假地址、私網介面不可用等前置拒絕不算普通規則勝出。
 
 ### 3. 哪一條勝出？
 
@@ -78,14 +78,14 @@
 
 ### 4. 誰允許了這次 DNS 或連線？
 
-商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L207)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L193) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
+商店例子裡，兩次 DNS 都走日本節點，但原因不同。[規劃器](../src/v1/flow.rs#L207)第一次走 Route，為已選定的規則取得地址（`Origin.action`）；第二次走 Resolve，所有普通規則落空，依 Final 解析以便再分類（`fallthrough`）。重新分類另起一輪。[應用 DNS](../src/v1/dns.rs#L223) 不做第二輪；Hosts 可直接回答，節點路由的 A/AAAA 可在本地分配 Fake-IP。
 
 核對 [Execution.lean](../../docs/modules/Execution.lean) 的 `Contracts` 時，從本輪還沒選中任何規則開始，按實際順序問四個問題：
 
 1. **當時已選中哪條規則？** 固定本輪的觀測和使用者手選（`Frame`）。先確定結果（`commit`），才可為這個分支發起操作（`Owns`）。較後規則可先算完，不能先發 DNS。Reject 不允許本輪查 DNS 或連線。
 2. **目標對嗎？** 用請求和當時已有的合法答案（`Subject`）核對查詢名稱與類型、或目的 IP 和埠（`SameSubject`）。事後得到的答案不能解釋先前的連線。
-3. **路徑對嗎？** 從同版本的組和使用者選擇推導合法節點（`Policy / Grants`）。核對[解析器與傳輸](../src/v1/dns.rs#L38)：Direct 直連 Bootstrap；節點預設經該節點用 Upstream，指定 bootstrap 則直連 Bootstrap。失敗不代表可以自行改走其他出口。
-4. **真的送出了什麼？** 在 [DoH](../src/v1/dns/doh.rs#L20)、[TCP](../src/v1/forward.rs#L159) 和 [UDP](../src/v1/udp.rs#L313) 檢查何時發起操作（`issue / Effect`）。命中本地快取不算外發，逾時仍算一次嘗試。Direct 也可能由本機核心代為連線。
+3. **路徑對嗎？** 從同版本的組和使用者選擇推導合法節點（`Policy / Grants`）。核對[解析器與傳輸](../src/v1/dns.rs#L41)：Direct 直連 Bootstrap；節點預設經該節點用 Upstream，指定 bootstrap 則直連 Bootstrap。失敗不代表可以自行改走其他出口。
+4. **真的送出了什麼？** 在 [DoH](../src/v1/dns/doh.rs#L21)、[TCP](../src/v1/forward.rs#L159) 和 [UDP](../src/v1/udp.rs#L313) 檢查何時發起操作（`issue / Effect`）。命中本地快取不算外發，逾時仍算一次嘗試。Direct 也可能由本機核心代為連線。
 
 ### 5. 換核心後，舊連線用哪份配置？
 
