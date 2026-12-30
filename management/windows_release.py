@@ -12,6 +12,7 @@ from server.contracts import Invalid
 from . import assets as _assets
 from .assets import ensure_iced_fonts, ensure_patched_winit, verified_asset as _verified_asset
 from .client_build import TARGETS, build_capture, build_clients
+from .release_paths import check_release_paths, configure_release
 
 CORE = 'sing-box-1.14.2-windows-amd64'
 ASSETS = (
@@ -52,13 +53,15 @@ def build_iced_ui(root):
     env['AR_' + target.replace('-', '_')] = str(ar)
     env['CARGO_TARGET_' + target.upper().replace('-', '_') + '_LINKER'] = str(wrapper)
     env['CC_' + target.replace('-', '_')] = str(wrapper)
-    env['CARGO_ENCODED_RUSTFLAGS'] = '-C\x1flink-self-contained=no'
+    configure_release(root, env, target, zig=True)
     env['ZIG_GLOBAL_CACHE_DIR'] = str(target_dir / 'zig-cache')
     args = ['rustup', 'run', version, 'cargo', 'build', '--release', '--manifest-path', str(manifest), '--target', target]
     if (manifest.with_name('Cargo.lock')).is_file():
         args.insert(5, '--locked')
     subprocess.run(args, cwd=root, env=env, check=True)
-    return target_dir / target / 'release' / ICED_UI
+    binary = target_dir / target / 'release' / ICED_UI
+    check_release_paths(binary.read_bytes(), ICED_UI, root, env)
+    return binary
 
 
 urlopen = _assets.urlopen
@@ -126,6 +129,9 @@ def build_windows_release(root, source_revision=None, output_name=RELEASE_ZIP):
         if hashlib.sha256((binaries / CLIENT).read_bytes()).hexdigest() != manifest[CLIENT]:
             raise Invalid('service changed while embedding GUI manifest')
         shutil.copy2(binaries / GUI, stage / GUI)
+        for binary in (stage / GUI, stage / 'bin' / CLIENT, stage / 'bin' / ICED_UI,
+                       stage / 'bin/marko-capture.exe'):
+            check_release_paths(binary.read_bytes(), binary.name, root, os.environ)
         (stage / 'bin/MANIFEST.json').write_text(manifest_json + '\n')
         shutil.copy2(root / 'docs/licenses/Inter-OFL.txt', stage / 'licenses/Inter-OFL.txt')
         shutil.copy2(root / 'docs/licenses/JetBrainsMono-OFL.txt', stage / 'licenses/JetBrainsMono-OFL.txt')

@@ -2,10 +2,16 @@
 
 import hashlib
 import json
+import os
 import re
 import sys
 from zipfile import ZipFile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+from management.release_paths import check_release_paths
 
 PAYLOAD = {
     "interconn-iced-ui.exe",
@@ -44,9 +50,12 @@ def check(archive, revision):
             ).read_bytes()
         ):
             raise ValueError("portable guide does not match this revision")
-        hashes = {
-            p: hashlib.sha256(z.read(p)).hexdigest() for p in EXPECTED - {"SHA256SUMS"}
-        }
+        hashes = {}
+        for p in EXPECTED - {"SHA256SUMS"}:
+            data = z.read(p)
+            if p.endswith(".exe") and p != "bin/sing-box.exe":
+                check_release_paths(data, p, ROOT, os.environ)
+            hashes[p] = hashlib.sha256(data).hexdigest()
         if sorted(z.read("SHA256SUMS").decode().splitlines()) != sorted(
             f"{h}  {p}" for p, h in hashes.items()
         ):

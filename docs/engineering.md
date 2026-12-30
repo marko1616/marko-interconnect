@@ -11,6 +11,33 @@ bash scripts/engineering.sh
 
 [腳本](../scripts/engineering.sh)使用 Git、Python 3.11+（含 venv）、rustup、Go 1.25、C 編譯器、OpenSSL、curl、tar、zstd、可用的非迴環 IPv4 介面及上網下載能力。缺少整套環境就用上面的 Actions，不要逐個猜依賴。腳本準備 Rust 1.85.1 與 Windows GNU 目標、Lean 4.19.0、Zig 0.14.1，然後執行測試、原生建置、Windows 打包及驗包。首次建置會使用本機 rustup 安裝工具鏈，缺少的 Lean、Zig 會安裝在 `client/target/engineering`。從來源封包建置須使用帶 `.source-revision` 的 git archive；無版本或工作樹未清理時請回到乾淨的提交。
 
+### 可選：用鎖定的 Nix 環境
+
+在 Linux x86-64 專案根目錄使用支援 Flake 的 Nix。只把 [環境配方](../scripts/build-env/flake.nix) 所在的小目錄交給 Nix，不把整個 checkout 或使用者資料送進 Store。兩種入口使用[同一份鎖](../scripts/build-env/flake.lock)和[同一份套件定義](../scripts/build-env/environment.nix)，進入時不更新鎖：
+
+```bash
+nix develop --no-update-lock-file "path:$PWD/scripts/build-env" -c bash scripts/build-env/probe.sh
+# 傳統入口（無需 channel），與上面二選一
+nix-shell -I nixpkgs=./scripts/build-env/nixpkgs.nix scripts/windows-build-shell.nix --run 'bash scripts/build-env/probe.sh'
+```
+
+探針在專案實例內準備 Rust 1.85.1（原生、Windows GNU、Linux musl），執行 Python CLI、Lean 公理審計、Go 封包轉送與 Rust 型別契約測試。應看到 `Interconn toolchain probe passed.`。這不是完整驗收。完整驗證和 Windows 交叉打包請把上面的 `scripts/build-env/probe.sh` 換成 `scripts/engineering.sh`；另測靜態 Linux 客戶端，在同一 shell 執行 `bash start.sh build-clients --platform linux --backend zig`。Windows 驅動、桌面和 Docker 執行環境不在此 shell 內。
+
+進入前可將 `INTERCONN_ENV` 指向專案專用的可寫絕對路徑（預設為 XDG 資料目錄下的 `interconn`）。兩種入口使用這裡的 rustup、Cargo、Go 和 Python 快取；Python venv 依解譯器和 `requirements-cli.lock` 分開。一般非 Nix 流程不變。產物及連結器仍由原建置流程在各 checkout 的 `target` 和 `dist` 中生成，勿同時建置同一份輸出。用乾淨的匯出目錄可避免使用舊建置結果。
+
+Go 1.25.0、Zig、Lean 原包和 [Rust 發行清單及組件](../scripts/build-env/rust-dist.nix) 均按 SHA-256 固定。仍使用原有的 Cargo 鎖、Go 模組校驗、[字型、winit 補丁和 GeoIP](../management/assets.py)、[Linux 夾具](../management/verify.py)與 [Windows 執行檔](../management/windows_release.py)來源。首次準備需要可達的上游及可信 CA，完整驗證還需可用的非迴環 IPv4 介面。下載失敗時核對來源和代理設定；校驗失敗不要略過或重解鎖。切換配方時先用空實例試跑，保留原實例和對應的 Nix profile，回退時配對使用。
+
+### 發佈檔的本機路徑
+
+請用專案的 build-clients 或 windows-release 入口建置。它們會在編譯時將
+Rust 的 checkout、Cargo 及 rustup 來源目錄映射成穩定的相對名稱，保留 crate
+名稱、版本及檔案位置；Go 助手使用 -trimpath。Linux 原生建置不保留
+Nix 開發殼的暫用輸出搜尋路徑，仍可依賴 Nix Store 的執行庫。
+
+發佈前檢查自建執行檔，若發現本機建置目錄或未映射的 Cargo 來源路徑就停止，
+不替換既有 ZIP。[驗包腳本](../scripts/verify_package.py)也檢查 ZIP 內的自建
+執行檔。這項檢查不改寫第三方二進位檔，也不保證不同建置的檔案逐位元相同。
+
 ## 三個一致性
 
 每次交付都要回答三個問題。未跑到的環節寫明「未驗證」、原因與重現步驟，不能用上一層通過代替下一層。

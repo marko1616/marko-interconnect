@@ -2,13 +2,13 @@
 import hashlib
 import json
 import os
-import shlex
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 from server.contracts import Invalid
+from .release_paths import check_release_paths, configure_release
 
 TARGETS = {'linux': 'x86_64-unknown-linux-musl', 'windows': 'x86_64-pc-windows-gnu'}
 
@@ -84,11 +84,8 @@ def build_clients(root, platform='all', backend='auto', install_targets=False, r
             wrapper.chmod(0o755)
             build_env['CARGO_TARGET_' + target.upper().replace('-', '_') + '_LINKER'] = str(wrapper)
             build_env['CC_' + target.replace('-', '_')] = str(wrapper)
-            flag_key = 'CARGO_TARGET_' + target.upper().replace('-', '_') + '_RUSTFLAGS'
-            flags = (build_env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') if 'CARGO_ENCODED_RUSTFLAGS' in build_env
-                     else shlex.split(build_env.get('RUSTFLAGS', build_env.get(flag_key, ''))))
-            build_env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags + ['-C', 'link-self-contained=no'])
             build_env['ZIG_GLOBAL_CACHE_DIR'] = str(target_dir / 'zig-cache')
+        configure_release(root, build_env, target, zig=backend == 'zig')
         args = [executable, 'build', '--locked', '--release', '--manifest-path', str(manifest)]
         if target:
             args += ['--target', target]
@@ -98,6 +95,7 @@ def build_clients(root, platform='all', backend='auto', install_targets=False, r
         windows = target == TARGETS['windows'] or (target is None and os.name == 'nt')
         filename = 'marko-interconnect-dispatcher-client' + ('.exe' if windows else '')
         source = target_dir / target / 'release' / filename if target else target_dir / 'release' / filename
+        check_release_paths(source.read_bytes(), filename, root, build_env)
         destination = root / 'dist' / (target or 'native') / filename
         completed.append((source, destination, target))
     # Publish artifacts only after every requested target built successfully.

@@ -1,6 +1,6 @@
 # Server tests
 
-For automatic tools and fixtures use [the engineering entrypoint](../../docs/engineering.md): `bash start.sh verify`. For focused runs, use `bash start.sh --help` then `source .venv/interconn/bin/activate` from the repository root. Keep `-t .` so discovery imports the two suites
+For automatic tools and fixtures use [the engineering entrypoint](../../docs/engineering.md): `bash start.sh verify`. For focused runs, use `bash start.sh --help` then `source "$(python3 -c 'from scripts.bootstrap import VENV; print(VENV)')/bin/activate"` from the repository root (resolves the project Nix venv or the usual `.venv/interconn`). Keep `-t .` so discovery imports the two suites
 under distinct package names, even when their test filenames match.
 
 ```sh

@@ -10,9 +10,14 @@ import urllib.request
 import venv
 
 ROOT = Path(__file__).resolve().parents[1]
-VENV = ROOT / ".venv/interconn"
-PY = VENV / "bin/python"
 LOCK = ROOT / "requirements-cli.lock"
+VENV = ROOT / ".venv/interconn"
+if base := os.environ.get("INTERCONN_PYTHON_ENVS"):
+    # Multiple clean checkouts may share an instance, never across pins or ABIs.
+    interpreter = os.fsencode(Path(sys.executable).resolve())
+    key = hashlib.sha256(interpreter + b"\0" + LOCK.read_bytes()).hexdigest()
+    VENV = Path(base).resolve() / key
+PY = VENV / "bin/python"
 PIP = "pip-25.3-py3-none-any.whl"
 URL = (
     "https://files.pythonhosted.org/packages/44/3c/d717024885424591d5376220b5e836c2d5293ce2011523c9de23ff7bf068/"
