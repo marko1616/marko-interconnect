@@ -829,11 +829,31 @@ pub(super) fn supervise_bound(
 #[cfg(any(windows, test))]
 struct CaptureJob(Option<std::thread::JoinHandle<Result<super::capture::Capture, &'static str>>>);
 #[cfg(any(windows, test))]
+impl CaptureJob {
+    fn drain(&mut self) {
+        // Joining drops any late successful lease before the caller can
+        // release the topology guard or clear the final owner receipt.
+        drop(self.0.take().map(|job| job.join()));
+    }
+}
+#[cfg(any(windows, test))]
 impl Drop for CaptureJob {
     fn drop(&mut self) {
-        // Reap the pending child before releasing the topology guard.
-        if let Some(join) = self.0.take() { let _ = join.join(); }
+        self.drain();
     }
+}
+
+#[test]
+fn disabling_waits_for_an_in_flight_retry_before_clearing_receipts() {
+    let (released, completed) = std::sync::mpsc::channel();
+    let mut pending = CaptureJob(Some(std::thread::spawn(move || {
+        released.send(()).unwrap();
+        Err("simulated retry")
+    })));
+    pending.drain();
+    assert!(pending.0.is_none());
+    completed.try_recv().unwrap();
+    pending.drain();
 }
 
 #[cfg(any(windows, test))]
@@ -943,7 +963,7 @@ pub(super) fn supervise_bound_with_options(
         (None, listen.get(), udp)
     };
     #[cfg(windows)]
-    let _topology_guard = if binding.is_some() {
+    let mut _topology_guard = if binding.is_some() {
         Some(marko_windows_selector_pipe::TakeoverGuard::acquire()?)
     } else {
         None
@@ -1022,6 +1042,10 @@ pub(super) fn supervise_bound_with_options(
     } else {
         None
     };
+    let disable = capture_control
+        .as_ref()
+        .filter(|_| capture_exe.is_some())
+        .map(|control| control.register_disable());
     ready()?;
     eprintln!(
         "v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}",
@@ -1054,7 +1078,7 @@ pub(super) fn supervise_bound_with_options(
             store: r.store,
         }
     });
-    let _monitor = binding.map(|b| b.observe_uplink("Forward"));
+    let mut _monitor = binding.map(|b| b.observe_uplink("Forward"));
     let mut pending = CaptureJob(None);
     let mut retry_at = Instant::now() + Duration::from_secs(2);
     let mut status_error_logged = false;
@@ -1108,6 +1132,35 @@ pub(super) fn supervise_bound_with_options(
             if let Some(r) = &refresh {
                 r.finish(applied, &revision, &documents);
             }
+        }
+        if let Some(done) = disable.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            // Quiesce retries first: a late successful launch must relinquish its
+            // lease before we clear receipts and acknowledge the disable.
+            retry_pair = None;
+            pending.drain();
+            drop(capture.take());
+            network.disable_capture()?;
+            if let Some(r) = &refresh {
+                r.control.capture_disabled.store(true, Ordering::Release);
+            }
+            if let Some(control) = &capture_control {
+                control.reset();
+            }
+            publish_capture(&on_runtime, core.0.id(), None);
+            drop(_monitor.take());
+            #[cfg(windows)]
+            drop(_topology_guard.take());
+            super::diagnostics::event(
+                "INFO",
+                "capture",
+                "capture.disabled",
+                format!(
+                    "core_pid={} mixed_port={} forward_preserved=true",
+                    core.0.id(),
+                    listen.get()
+                ),
+            );
+            let _ = done.send(());
         }
         if let Some(check) = capture.as_mut().map(|capture| capture.check()) {
             match check {
@@ -1314,7 +1367,11 @@ impl RefreshWorker {
         }
         .map_err(|e| failed(e.to_owned()))?;
         pair.wg_check = self.wg_check.clone();
-        if let Some(pinned) = &self.pinned_prefixes {
+        if let Some(pinned) = self
+            .pinned_prefixes
+            .as_ref()
+            .filter(|_| !self.control.capture_disabled.load(Ordering::Acquire))
+        {
             let next = pair.policy().private_prefixes();
             if &next != pinned {
                 return Err((

@@ -62,12 +62,25 @@ impl Drop for Permit {
 }
 
 pub(super) struct Running {
+    disable: std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
     stop: Arc<AtomicBool>,
     wake: Arc<Waker>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
 impl Running {
+    pub(super) fn disable_capture(&self) -> Result<(), &'static str> {
+        let (done, ack) = std::sync::mpsc::channel();
+        self.disable
+            .send(done)
+            .map_err(|_| "Forward ingress stopped")?;
+        self.wake
+            .wake()
+            .map_err(|_| "Forward ingress wake failed")?;
+        ack.recv()
+            .map_err(|_| "Forward ingress stopped before disabling capture")
+    }
+
     pub(super) fn check(&mut self) -> Result<(), &'static str> {
         if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
             match self.worker.take().unwrap().join() {
@@ -107,8 +120,8 @@ pub(super) struct Service {
 struct Reactor {
     poll: Poll,
     tcp: [Option<net::TcpListener>; 2],
-    dns: net::UdpSocket,
-    replies: Arc<UdpSocket>,
+    managed: Option<(net::UdpSocket, Arc<UdpSocket>)>,
+    disable: std::sync::mpsc::Receiver<std::sync::mpsc::Sender<()>>,
     ready: [bool; 3],
     handshake: Arc<Slots>,
     established: Arc<Slots>,
@@ -142,11 +155,12 @@ impl Service {
         poll.registry()
             .register(&mut dns, Token(DNS), Interest::READABLE)?;
         let stop = self.stop.clone();
+        let (disable, requests) = std::sync::mpsc::channel();
         let mut reactor = Reactor {
             poll,
             tcp,
-            dns,
-            replies,
+            managed: Some((dns, replies)),
+            disable: requests,
             ready: [false; 3],
             handshake: Slots::new(64, Some(wake.clone())),
             established: Slots::new(512, None),
@@ -162,6 +176,7 @@ impl Service {
                 result
             })?;
         Ok(Running {
+            disable,
             stop,
             wake,
             worker: Some(worker),
@@ -194,6 +209,22 @@ impl Reactor {
                     self.ready[event.token().0] = true;
                 }
             }
+            // Only the reactor mutates registrations. Discard stale events
+            // from this poll and later completions for the retired sockets.
+            while let Ok(done) = self.disable.try_recv() {
+                if let Some(mut tcp) = self.tcp[TUN].take() {
+                    let _ = self.poll.registry().deregister(&mut tcp);
+                    drop(tcp);
+                    if let Some((mut dns, replies)) = self.managed.take() {
+                        let _ = self.poll.registry().deregister(&mut dns);
+                        drop((dns, replies));
+                    }
+                    self.service.capture_auth = None;
+                }
+                let _ = done.send(());
+            }
+            self.ready[TUN] &= self.tcp[TUN].is_some();
+            self.ready[DNS] &= self.managed.is_some();
             for _ in 0..ROUNDS {
                 if self.service.stop.load(Ordering::Acquire) {
                     return Ok(());
@@ -245,7 +276,10 @@ impl Reactor {
 
     fn receive(&self) -> io::Result<()> {
         let mut query = [0u8; 4097];
-        let (n, peer) = match self.dns.recv_from(&mut query) {
+        let Some((dns, replies)) = &self.managed else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        let (n, peer) = match dns.recv_from(&mut query) {
             // Winsock discards a datagram larger than our buffer. A single
             // oversized request must not take down all TCP and DNS ingress.
             #[cfg(windows)]
@@ -256,7 +290,7 @@ impl Reactor {
             return Ok(());
         }
         let slot = self.queries.take()?;
-        let socket = self.replies.clone();
+        let socket = replies.clone();
         let router = self.service.router.clone();
         if thread::Builder::new()
             .spawn(move || {
@@ -356,6 +390,43 @@ mod tests {
         let mut b = [0; 2];
         s.read_exact(&mut b).unwrap();
         assert_eq!(b, [5, 0]);
+    }
+
+    #[test]
+    fn disabling_tun_keeps_mixed_handshakes_and_releases_private_sockets() {
+        let (pair, _) = super::super::tests::fixture_private(None, false);
+        let dial = Arc::new(pair.prepare_dial(1.try_into().unwrap()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let service = Service {
+            router: Router {
+                selection: Arc::new(Selection::new(pair, dial).unwrap()),
+                dns: Arc::new(DnsRuntime::new()),
+            },
+            auth: None,
+            capture_auth: None,
+            stop: stop.clone(),
+        };
+        let (mixed, tun) = (local(), local());
+        let managed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (m, t, d) = (
+            mixed.local_addr().unwrap(),
+            tun.local_addr().unwrap(),
+            managed.local_addr().unwrap(),
+        );
+        let mut running = service.start(mixed, Some(tun), managed).unwrap();
+        let mut prior = TcpStream::connect(m).unwrap();
+        prior
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        prior.write_all(&[5, 1]).unwrap();
+        running.disable_capture().unwrap();
+        assert!(!stop.load(Ordering::Acquire));
+        prior.write_all(&[0]).unwrap();
+        accepted(&prior);
+        accepted(&greet(m));
+        assert!(TcpStream::connect(t).is_err());
+        UdpSocket::bind(d).unwrap();
+        running.check().unwrap();
     }
 
     #[test]

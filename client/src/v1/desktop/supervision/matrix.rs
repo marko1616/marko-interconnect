@@ -191,3 +191,87 @@ fn inventory_requires_an_explicit_consistent_proof() {
         assert!(!detached_row(&t, &v));
     }
 }
+
+#[test]
+fn configured_tun_off_parks_a_retired_identity_without_retiring_forward() {
+    let old = Roles {
+        forward: true,
+        wg: false,
+        tun: true,
+    };
+    let proxy = Roles { tun: false, ..old };
+    let mut intent = plan(old);
+    let configure = json!({"action":"control","payload":{"op":"configure"}});
+    intent.roles.before(&configure);
+    let mut ack = result(proxy, true, true);
+    ack["identity"] = json!("proxy-profile");
+    ack["parked_proxy_wg"] = json!(false);
+    assert_eq!(
+        intent.finish(old, &configure, &ack).unwrap(),
+        Phase::Serving
+    );
+    assert_eq!(intent.roles, proxy);
+    for _ in 0..4 {
+        assert_eq!(intent.observe(&ack).unwrap(), Phase::Serving);
+    }
+    let parked = intent.parked_proxy(&ack).unwrap();
+    let parse = |v: Value| super::super::parse_request(v.to_string().as_bytes()).unwrap();
+    for op in [
+        "status",
+        "reload",
+        "reload_current",
+        "reload_direct",
+        "stop_all",
+        "start_latest",
+    ] {
+        assert!(!parked.needs_fresh_owner(&parse(json!({"op":op}))));
+    }
+    for tun in [true, false] {
+        let op = parse(json!({"op":"configure","preferences":{
+            "uplink":"Ethernet","profile":"blacklist-full","tun_capture":tun
+        }}));
+        assert_eq!(parked.needs_fresh_owner(&op), tun);
+    }
+    ack["parked_proxy_wg"] = json!(true);
+    for op in ["start_wg", "start", "start_cached", "start_latest"] {
+        assert!(intent
+            .parked_proxy(&ack)
+            .unwrap()
+            .needs_fresh_owner(&parse(json!({"op":op}))));
+    }
+    // Neither a real loss nor a foreign, incomplete or incompatible receipt
+    // is evidence of a usable proxy-only generation.
+    for wanted in [old, Roles { wg: true, ..proxy }] {
+        let mut required = plan(wanted);
+        required.identity = "proxy-profile".into();
+        assert_eq!(
+            required.observe(&ack).unwrap(),
+            Phase::Replacing(Change::RoleLost)
+        );
+    }
+    let mut lost = ack.clone();
+    lost["roles"]["forward"] = json!(false);
+    assert_eq!(
+        intent.observe(&lost).unwrap(),
+        Phase::Replacing(Change::RoleLost)
+    );
+    for key in ["identity", "parked_proxy_wg"] {
+        let mut invalid = ack.clone();
+        invalid[key] = Value::Null;
+        assert_eq!(
+            intent.observe(&invalid).unwrap(),
+            Phase::Replacing(Change::Detached)
+        );
+    }
+    assert_eq!(
+        intent
+            .finish(
+                proxy,
+                &json!({"action":"control","payload":{"op":"stop_all"}}),
+                &result(Roles::default(), true, true)
+            )
+            .unwrap(),
+        Phase::Replacing(Change::Detached)
+    );
+    assert!(intent.restore().is_none());
+}

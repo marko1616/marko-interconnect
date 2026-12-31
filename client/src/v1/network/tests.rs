@@ -230,3 +230,24 @@ fn a_process_receipt_is_not_a_capture_lease() {
     drop(w);
     assert!(!n.wireguard_ready());
 }
+
+#[test]
+fn retiring_capture_with_wg_keeps_its_pid_and_release_is_checked_only_at_last_drop() {
+    let n = Network::new().unwrap();
+    let d = helper();
+    let exe = d.path().join("helper");
+    let c = n.capture(&exe, json!({})).unwrap();
+    let (wg, _) = n.wireguard(&exe, &json!({}), UP, vec![]).unwrap();
+    let pid = c.pid();
+    fs::write(d.path().join("helper.shadow"), "").unwrap();
+    drop(c);
+    assert!(!n.capture_alive(pid));
+    assert!(n.wireguard_ready() && !wg.exited());
+    assert_eq!(wg.pid(), pid);
+    assert!(!n.detached());
+    assert!(!d.path().join("helper.probes").exists());
+    drop(wg);
+    assert!(n.detached());
+    assert!(n.capture(&exe, json!({})).is_err());
+    assert!(!n.wireguard_ready());
+}

@@ -55,7 +55,7 @@ impl Intent {
         {
             return Ok(Phase::Replacing(Change::RoleLost));
         }
-        if detached {
+        if detached && self.parked_proxy(response).is_none() {
             return Ok(Phase::Replacing(Change::Detached));
         }
         Ok(Phase::Serving)

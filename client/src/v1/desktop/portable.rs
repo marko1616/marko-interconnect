@@ -1935,7 +1935,6 @@ impl Broker {
                     .unwrap_or("interconn")
                     .to_owned();
                 let preferences = preferences.normalized(&default_user).map_err(error)?;
-                let (guid, families) = Self::selected_uplink(&preferences)?;
                 let new_pw_enc = if let Some(pw) = proxy_password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     super::super::validate_proxy_password(pw).map_err(error)?;
                     Some(user_crypto(pw.as_bytes(), true)?)
@@ -1949,6 +1948,40 @@ impl Broker {
                 let old_guid = self.guid.clone();
                 let was_f = self.forward.as_ref().is_some_and(Owned::running);
                 let was_w = self.wg.as_ref().is_some_and(Owned::running);
+                // No new topology is being acquired. Do not make release depend on
+                // an API fetch, re-probing a lost uplink, or stopping the mixed listener.
+                if old.withdraws_capture_only(&preferences, new_pw_enc.is_some()) {
+                    self.installation.as_mut().unwrap().preferences = preferences.clone();
+                    if let Err(e) = self.persist() {
+                        self.installation.as_mut().unwrap().preferences = old;
+                        return Err(e);
+                    }
+                    if was_f {
+                        if let Err(e) = self.capture_control.disable() {
+                            self.installation.as_mut().unwrap().preferences = old;
+                            self.storage = None;
+                            return Err(e.into());
+                        }
+                    }
+                    for ctl in [&self.refresh, &self.wg_refresh] {
+                        ctl.set_route(preferences.refresh_route);
+                        ctl.set_interval(preferences.refresh_interval_secs);
+                        ctl.set_retry(preferences.refresh_retry_secs);
+                    }
+                    if let Some(detail) = self.network.release_error() {
+                        // The preference and stop have committed. Keep the warning visible
+                        // without inviting an automatic rollback to capture.
+                        return Ok(json!(format!(
+                            "TUN disabled; adapter release unconfirmed. {detail}"
+                        )));
+                    }
+                    return if was_f {
+                        self.forward_reply()
+                    } else {
+                        Ok(json!("TUN disabled in settings"))
+                    };
+                }
+                let (guid, families) = Self::selected_uplink(&preferences)?;
                 let restart_needed = self
                     .refresh
                     .snapshot()
@@ -2186,8 +2219,14 @@ impl Broker {
             self.start_wg()?;
         }
         if wanted.forward {
+            // Only a Guardian-authored proxy handoff may request a cache-only resume.
+            let mode = if wanted.proxy_only() && input["cached_proxy"] == true {
+                StartMode::Cached
+            } else {
+                StartMode::Legacy
+            };
             self.start_forward_selected(
-                StartMode::Legacy,
+                mode,
                 serde_json::from_value(input["choices"].clone()).map_err(error)?,
             )?;
         }
@@ -2395,9 +2434,22 @@ fn run_worker(nonce: &str, sid: &str, parent: u32, manifest: &str) -> Result<(),
                 Ok(v) => json!({"ok":true,"value":v,"storage":storage}),
                 Err(e) => json!({"ok":false,"error":e,"storage":storage}),
             };
+            let roles = b.roles();
+            let detached = b.network.detached();
+            // Only acknowledge a parked adapter after Forward published the
+            // capture withdrawal. Never infer release merely from a Down row.
+            let parked = if detached
+                && roles.proxy_only()
+                && b.capture_control.status()["phase"] == "idle"
+                && b.live.lock().map_err(error)?.capture.is_none()
+            {
+                b.installation.as_ref().map(|i| i.wg)
+            } else {
+                None
+            };
             let response = serde_json::to_vec(&json!({
-                "reply":reply, "status":is_status, "roles":b.roles(), "identity":b.identity()?,
-                "detached":b.network.detached()
+                "reply":reply, "status":is_status, "roles":roles, "identity":b.identity()?,
+                "detached":detached, "parked_proxy_wg":parked
             }))
             .map_err(error)?;
             send(&mut output, &response).map_err(|e| Stage::PipePoll.format_error(e))?;

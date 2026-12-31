@@ -116,6 +116,17 @@ impl Preferences {
     pub fn tun_enabled(&self) -> bool {
         self.tun_capture.unwrap_or(self.mode == Mode::Capture)
     }
+    /// A pure capture withdrawal (possibly with new timer preferences)
+    /// must not invalidate the selected core, credentials or listener.
+    pub(super) fn withdraws_capture_only(&self, next: &Self, password_changed: bool) -> bool {
+        self.tun_enabled()
+            && !next.tun_enabled()
+            && !password_changed
+            && self.profile == next.profile
+            && self.uplink == next.uplink
+            && self.mixed == next.mixed
+    }
+
     pub fn normalized(mut self, default_user: &str) -> Result<Self, &'static str> {
         let v = VerifiedMixedListener::validate(&self.mixed, default_user)?;
         self.refresh_interval_secs = validate_refresh_interval_secs(self.refresh_interval_secs)?;
@@ -1141,4 +1152,30 @@ fn explicit_commands_are_closed_and_retry_settings_are_validated() {
         .unwrap()
         .normalized("tester")
         .is_err());
+}
+
+#[test]
+fn withdrawal_accepts_timer_edits_but_not_listener_or_route_changes() {
+    let p = serde_json::from_str::<Preferences>(
+        r#"{"profile":"blacklist-full","mode":"capture","uplink":"Ethernet"}"#,
+    )
+    .unwrap()
+    .normalized("interconn")
+    .unwrap();
+    let mut next = p.clone();
+    next.tun_capture = Some(false);
+    next = next.normalized("interconn").unwrap();
+    next.refresh_interval_secs = 0;
+    assert!(p.withdraws_capture_only(&next, false));
+    assert!(!next.withdraws_capture_only(&p, false));
+    assert!(!p.withdraws_capture_only(&next, true));
+    for field in 0..3 {
+        let mut changed = next.clone();
+        match field {
+            0 => changed.mixed.port = 2323,
+            1 => changed.uplink = "Wi-Fi".into(),
+            _ => changed.profile = "global-full".into(),
+        }
+        assert!(!p.withdraws_capture_only(&changed, false));
+    }
 }

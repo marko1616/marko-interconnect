@@ -95,6 +95,8 @@ impl WakeState {
 }
 
 pub(super) struct RefreshControl {
+    // One-shot release within this Forward generation, not a user preference.
+    pub(super) capture_disabled: AtomicBool,
     wake: Mutex<WakeState>,
     signal: Condvar,
     status: Mutex<RefreshStatus>,
@@ -109,6 +111,7 @@ fn now_ms() -> u64 {
 impl RefreshControl {
     pub(super) fn new(route: RefreshRoute, interval_secs: u64, revision: Option<String>) -> Arc<Self> {
         Arc::new(Self {
+            capture_disabled: AtomicBool::new(false),
             wake: Mutex::new(WakeState {
                 requests: Default::default(),
                 retry_secs: 0,

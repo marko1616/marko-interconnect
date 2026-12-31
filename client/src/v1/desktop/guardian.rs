@@ -1,6 +1,6 @@
 //! The GUI authenticates this process. Only the worker in the disposable Job
 //! sees business requests. Never replay a GUI request on transport failure.
-use super::super::super::supervision::{Budget, Change, Intent, Phase};
+use super::super::super::supervision::{Budget, Change, Intent, ParkedProxy, Phase};
 use super::super::super::PortableBrokerStage as Stage;
 use super::*;
 use marko_windows_selector_pipe::{system::KillOnCloseJob, ProcessWatch};
@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin};
 struct Worker {
     nonce: String,
     adapter: String,
-    job: KillOnCloseJob,
+    job: Option<KillOnCloseJob>,
     child: Child,
     tx: ChildStdin,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -50,7 +50,7 @@ impl Worker {
         let mut w = Self {
             adapter: String::new(),
             nonce,
-            job,
+            job: Some(job),
             child,
             tx,
             rx,
@@ -103,6 +103,39 @@ impl Worker {
         }
     }
 
+    /// Rotate *before* sending the GUI command. Never replay caller input.
+    /// The old pinned receipt is reconciled before admitting a fresh adapter.
+    fn renew_parked(
+        &mut self,
+        intent: &mut Intent,
+        sid: &str,
+        parent: u32,
+        watch: &ProcessWatch,
+        user: &UserFiles,
+        cached_only: bool,
+    ) -> Result<(), String> {
+        if !intent.roles.proxy_only() {
+            return Err("Adapter handoff requires a confirmed proxy-only session".into());
+        }
+        let mut resume = intent.restore().ok_or("Missing proxy session")?;
+        if cached_only {
+            resume["cached_proxy"] = json!(true);
+        }
+        record(user, "adapter.renew", json!({"pid":self.child.id()}));
+        let stopped = self.request(br#"{"action":"shutdown"}"#, watch)?;
+        if stopped["reply"]["ok"] != true {
+            return Err("Could not release the previous adapter owner".into());
+        }
+        self.wait_exit();
+        self.reclaim(user)?;
+        if !watch.alive() {
+            return Err("GUI closed during adapter handoff".into());
+        }
+        *self = Self::start(sid, parent)?;
+        let restored = self.request(resume.to_string().as_bytes(), watch)?;
+        intent.accept_restore(&restored)
+    }
+
     fn wait_exit(&mut self) {
         let start = Instant::now();
         while matches!(self.child.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(3)
@@ -111,8 +144,10 @@ impl Worker {
         }
     }
 
-    fn reclaim(mut self, user: &UserFiles) -> Result<(), String> {
-        self.job.reap().map_err(|e| Stage::Job.format_error(e))?;
+    fn reclaim(&mut self, user: &UserFiles) -> Result<(), String> {
+        // A failed handoff can reach the closing path with no Job left.
+        let Some(job) = self.job.take() else { return Ok(()) };
+        job.reap().map_err(|e| Stage::Job.format_error(e))?;
         let code = self.child.wait().map_err(error)?.code().unwrap_or(1) as u32;
         record(
             user,
@@ -189,6 +224,7 @@ fn supervise(
     let mut budget = Budget::default();
     let mut last_check = Instant::now();
     let mut recovered = None;
+    let mut parked: Option<ParkedProxy> = None;
     // Each generation owns a distinct channel. Dropping an interrupted worker
     // drops its receiver, so even an already queued reply cannot commit later.
     loop {
@@ -204,7 +240,10 @@ fn supervise(
                 last_check = Instant::now();
                 phase = worker
                     .request(br#"{"action":"health"}"#, &watch)
-                    .and_then(|v| intent.observe(&v))
+                    .and_then(|v| {
+                        parked = intent.parked_proxy(&v);
+                        intent.observe(&v)
+                    })
                     .unwrap_or(Phase::Replacing(Change::TransportLost));
             }
         }
@@ -246,6 +285,7 @@ fn supervise(
                 None => (),
             }
         } else if let Phase::Replacing(reason) = phase {
+            parked = None;
             recovered = None;
             record(
                 user,
@@ -283,11 +323,12 @@ fn supervise(
                 Ok(v) if !matches!(v["action"].as_str(), Some("resume-generation" | "health")) => v,
                 _ => return br#"{"ok":false,"error":"Invalid GUI request"}"#.to_vec(),
             };
-            if request["action"] == "control" {
-                if let Err(e) = super::super::super::parse_request(request["payload"].to_string().as_bytes()) {
-                    return json!({"ok":false,"error":e}).to_string().into_bytes();
+            let control = if request["action"] == "control" {
+                match super::super::super::parse_request(request["payload"].to_string().as_bytes()) {
+                    Ok(op) => Some(op),
+                    Err(e) => return json!({"ok":false,"error":e}).to_string().into_bytes(),
                 }
-            }
+            } else { None };
             if matches!(phase, Phase::Restoring(_)) {
                 return match intent.interrupt(&request) {
                     Ok(next) => {
@@ -302,6 +343,15 @@ fn supervise(
             }
             if request["action"] == "idle-shutdown" && intent.roles.active() {
                 return br#"{"ok":false,"error":"Runtime active. Nothing was stopped. Choose Stop All first."}"#.to_vec();
+            }
+            if parked.is_some_and(|p| request["action"] == "install"
+                || control.as_ref().is_some_and(|op| p.needs_fresh_owner(op))) {
+                parked = None;
+                let cached_only = matches!(control, Some(Request::StartCached | Request::Configure { start_mode: StartMode::Cached, .. }));
+                if let Err(e) = worker.renew_parked(&mut intent, sid, parent, &watch, user, cached_only) {
+                    phase = Phase::Closing;
+                    return json!({"ok":false,"error":format!("Adapter handoff failed: {e}. The requested change was not sent. Check runtime status.")}).to_string().into_bytes();
+                }
             }
             let before = intent.roles;
             intent.roles.before(&request);
@@ -321,6 +371,11 @@ fn supervise(
                     return json!({"ok":false,"error":e}).to_string().into_bytes();
                 }
             };
+            let next_parked = intent.parked_proxy(&v);
+            if parked.is_none() && next_parked.is_some() {
+                record(user, "adapter.parked", json!({"pid":worker.child.id(),"proxy_preserved":true}));
+            }
+            parked = next_parked;
             if v["status"] == true && matches!(phase, Phase::Replacing(Change::RoleLost)) {
                 return br#"{"ok":false,"error":"Network role lost. Restoring the confirmed session; traffic may bypass the proxy."}"#.to_vec();
             }

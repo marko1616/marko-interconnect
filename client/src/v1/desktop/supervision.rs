@@ -16,6 +16,10 @@ pub(super) struct Roles {
 }
 
 impl Roles {
+    pub fn proxy_only(self) -> bool {
+        self.forward && !self.tun && !self.wg
+    }
+
     pub fn active(self) -> bool {
         self.forward || self.wg
     }
@@ -39,6 +43,24 @@ impl Roles {
     }
 }
 
+/// A retired adapter cannot acquire another lease. A healthy mixed proxy
+/// does not need one; defer the costly Job handoff to the next user attach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ParkedProxy {
+    wg_configured: bool,
+}
+
+impl ParkedProxy {
+    pub fn needs_fresh_owner(self, request: &super::Request) -> bool {
+        use super::Request;
+        match request {
+            Request::Configure { preferences, .. } => preferences.tun_enabled(),
+            Request::StartWg | Request::Start | Request::StartLatest | Request::StartCached => self.wg_configured,
+            _ => false,
+        }
+    }
+}
+
 /// Only successful changes to user intent can commit a new restore plan.
 /// A status reply about a transient outage must never erase desired roles.
 #[derive(Default)]
@@ -49,6 +71,20 @@ pub(super) struct Intent {
 }
 
 impl Intent {
+    pub fn parked_proxy(&self, response: &Value) -> Option<ParkedProxy> {
+        if self.roles.proxy_only()
+            && !self.identity.is_empty()
+            && response["identity"] == self.identity
+            && response["detached"] == true
+            && serde_json::from_value::<Roles>(response["roles"].clone()).ok() == Some(self.roles)
+        {
+            return Some(ParkedProxy {
+                wg_configured: response["parked_proxy_wg"].as_bool()?,
+            });
+        }
+        None
+    }
+
     pub fn commit(&mut self, request: &Value, response: &Value) -> Result<(), String> {
         if response["reply"]["ok"] != true {
             return Ok(());

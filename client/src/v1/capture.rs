@@ -281,7 +281,9 @@ impl RetryLimit {
 }
 
 pub(super) struct CaptureControl(std::sync::Mutex<RetryState>);
+type DisableAck = std::sync::mpsc::Sender<()>;
 struct RetryState {
+    disable: Option<(std::thread::Thread, std::sync::mpsc::Sender<DisableAck>)>,
     limit: RetryLimit,
     manual: bool,
     attempts: std::collections::VecDeque<Instant>,
@@ -292,6 +294,7 @@ const WINDOW: Duration = Duration::from_secs(600);
 impl Default for CaptureControl {
     fn default() -> Self {
         Self(std::sync::Mutex::new(RetryState {
+            disable: None,
             limit: RetryLimit::DEFAULT,
             manual: false,
             attempts: Default::default(),
@@ -301,6 +304,29 @@ impl Default for CaptureControl {
     }
 }
 impl CaptureControl {
+    // The receiver belongs to one supervisor generation. A late request cannot
+    // disable a replacement, and a dying supervisor disconnects pending callers.
+    pub(super) fn register_disable(&self) -> std::sync::mpsc::Receiver<DisableAck> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.lock().unwrap().disable = Some((std::thread::current(), tx));
+        rx
+    }
+
+    pub(super) fn disable(&self) -> Result<(), &'static str> {
+        let (supervisor, tx) = self
+            .0
+            .lock()
+            .map_err(|_| "Capture state unavailable")?
+            .disable
+            .take()
+            .ok_or("Forward has no active capture controller")?;
+        let (done, ack) = std::sync::mpsc::channel();
+        tx.send(done)
+            .map_err(|_| "Forward exited before disabling TUN")?;
+        supervisor.unpark();
+        ack.recv().map_err(|_| "Forward exited during TUN shutdown")
+    }
+
     pub(super) fn set_limit(&self, limit: RetryLimit) {
         self.0.lock().unwrap().limit = limit;
     }
@@ -317,6 +343,7 @@ impl CaptureControl {
     }
     pub(super) fn reset(&self) {
         let mut s = self.0.lock().unwrap();
+        s.disable = None;
         s.manual = false;
         s.attempts.clear();
         s.phase = "idle";
@@ -404,4 +431,25 @@ fn startup_failure_and_graceful_eof_both_reap_helper() {
     let bad = prepare("bad", "wrong");
     assert!(Capture::start(&bad, 1234, "synthetic", vec![]).is_err());
     assert_eq!(fs::read(dir.path().join("bad.done")).unwrap(), b"done");
+}
+
+#[test]
+fn disable_ack_is_bound_to_one_forward_generation() {
+    let ctl = CaptureControl::default();
+    let retired = ctl.register_disable();
+    drop(retired);
+    assert!(ctl.disable().is_err());
+    let rx = ctl.register_disable();
+    ctl.phase("waiting", String::new());
+    ctl.request_retry().unwrap();
+    std::thread::scope(|s| {
+        let t = s.spawn(|| ctl.disable());
+        let done = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!t.is_finished());
+        ctl.reset();
+        done.send(()).unwrap();
+        t.join().unwrap().unwrap();
+    });
+    assert!(!ctl.begin_retry(Instant::now(), true));
+    assert!(ctl.disable().is_err());
 }
