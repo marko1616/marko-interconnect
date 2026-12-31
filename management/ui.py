@@ -1,6 +1,7 @@
 """Project ui responsibilities."""
 
 import os
+from enum import Enum
 import subprocess
 import sys
 from server.contracts import Invalid
@@ -16,6 +17,7 @@ from .migration import migrate_v2
 from .messages import explain
 
 
+# Single-step actions. Guided flows and navigation are composed separately below.
 MENU = [
     ("Set up or resume the publisher (recommended)", "setup",
      "Review settings first? Starting Docker requires a separate confirmation."),
@@ -64,6 +66,15 @@ MENU = [
 ]
 
 
+NETWORK_MENU = "Publisher IPv6 (check / enable / disable)"
+SECTIONS = {
+    "Service status and logs": ("status", "logs", "logs-follow", "diagnose"),
+    "Publisher service and settings": ("build", "up", "down", "render", "migrate-v2", "init"),
+    "Engineering checks and builds": ("verify", "fetch-assets", "windows-release",
+                                     "build-clients", "build-capture", "check-lean"),
+}
+
+
 def prepare_assets(geoip=True):
     from rich.console import Console
     fonts = ensure_iced_fonts(ROOT)
@@ -82,6 +93,47 @@ def prepare_assets(geoip=True):
             )
 
 
+class IPv6Action(str, Enum):
+    check = "check"
+    enable = "enable"
+    disable = "disable"
+
+
+def ipv6_action(action, console, questionary):
+    from .ipv6 import PublisherNetwork, NetworkError
+
+    def say(text):
+        console.print(text, markup=False, highlight=False)
+
+    def confirm(prompt):
+        return questionary.confirm(prompt, default=False).ask() is True
+
+    try:
+        return PublisherNetwork(ROOT, say, confirm).run(action)
+    except (KeyboardInterrupt, EOFError):
+        say("Interrupted. Check publisher status before retrying.")
+    except NetworkError as exc:
+        say(str(exc))
+    except Invalid as exc:
+        say("IPv6 check failed: " + explain(str(exc)))
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+        say("Cannot verify local Docker, network or runtime settings. Check permissions and bash start.sh status.")
+    return 1
+
+
+def ipv6_menu(console, questionary):
+    actions = {
+        "Check IPv6 connectivity": "check",
+        "Enable IPv6 dual-stack": "enable",
+        "Disable IPv6 dual-stack": "disable",
+    }
+    while True:
+        label = questionary.select("Publisher IPv6", choices=[*actions, "Back"]).ask()
+        if label not in actions:
+            return
+        ipv6_action(actions[label], console, questionary)
+
+
 def menu():
     try:
         import questionary
@@ -95,13 +147,23 @@ def menu():
     console = Console()
     while True:
         console.print("[bold]Interconn - local operations[/bold]")
-        labels = [entry[0] for entry in MENU]
-        label = questionary.select("Select an action", choices=labels).ask()
-        if not label or label == "Exit":
+        labels = {action: label for label, action, _ in MENU}
+        home = [labels["setup"], labels["pair"], NETWORK_MENU, *SECTIONS, labels[None]]
+        label = questionary.select("Select an action", choices=home).ask()
+        if not label or label == labels[None]:
             return 0
-        _, action, prompt = next(entry for entry in MENU if entry[0] == label)
-        if not questionary.confirm(prompt, default=True).ask():
+        if label == NETWORK_MENU:
+            ipv6_menu(console, questionary)
             continue
+        if label in SECTIONS:
+            options = [labels[key] for key in SECTIONS[label]]
+            label = questionary.select(label, choices=[*options, "Back"]).ask()
+            if not label or label == "Back":
+                continue
+        _, action, prompt = next(entry for entry in MENU if entry[0] == label)
+        if action not in ("status", "logs", "logs-follow"):
+            if not questionary.confirm(prompt, default=False).ask():
+                continue
         try:
             if action == "migrate-v2":
                 migration_wizard(console, questionary)
@@ -246,6 +308,13 @@ def main():
 
     for action in ("setup", "init", "pair", "verify", "render", "menu", *DEPLOY_ACTIONS):
         app.command(name=action)(command_for(action))
+
+    @app.command("ipv6")
+    def ipv6(action: IPv6Action = typer.Argument(IPv6Action.check)):
+        """Check publisher IPv6 (default), enable dual-stack or disable it."""
+        import questionary
+
+        raise typer.Exit(ipv6_action(action.value, Console(), questionary))
 
     @app.command("migrate-v2")
     def migrate():

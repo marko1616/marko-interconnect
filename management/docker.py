@@ -86,10 +86,13 @@ def _docker_target():
     return ['docker', '--config', config] + (['--context', context] if context else ['--host', host]), host
 
 
-def compose_prefix(root=ROOT):
+def docker_commands(root, *, local_only=False):
+    """Resolve and authorize one daemon for both Engine and Compose operations."""
     if not shutil.which('docker'):
         raise Invalid('compose_unavailable')
     docker, host = _docker_target()
+    if local_only and host not in ("unix:///var/run/docker.sock", "unix:///run/docker.sock"):
+        raise Invalid("ipv6_local_daemon")
     env = _child_environment()
     probe = subprocess.run(docker + ['info', '--format', '{{.ServerVersion}}'],
                            capture_output=True, text=True, env=env)
@@ -114,7 +117,13 @@ def compose_prefix(root=ROOT):
     if subprocess.run(docker + ['compose', 'exec', '-T', '--help'], capture_output=True, env=env).returncode:
         raise Invalid('compose_exec_probe_failed')
     print('Docker mode: ' + ('sudo (same daemon)' if elevated else 'current user'), file=sys.stderr)
-    return docker + ['compose', '--project-directory', str(root), '-f', str(root / 'compose.yml')], elevated
+    compose = docker + ['compose', '--project-directory', str(root), '-f', str(root / 'compose.yml')]
+    return docker, compose, elevated
+
+
+def compose_prefix(root=ROOT):
+    _, compose, elevated = docker_commands(root)
+    return compose, elevated
 
 
 def deploy(action, root=ROOT, run=subprocess.run, *, wait=0):

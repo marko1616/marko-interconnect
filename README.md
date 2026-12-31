@@ -33,6 +33,10 @@ git clone https://github.com/marko1616/marko-interconnect.git && cd marko-interc
 
 Already in the repository? Just run `bash start.sh setup`. Paste your domain, then your HTTPS subscription (hidden). Confirm the v2 settings and separately confirm the Docker build/start. No JSON or manual keys. Existing settings are reused. Wait for **Ready**. If pending, run `bash start.sh status`; for stale data run `bash start.sh diagnose`.
 
+For IPv6 node checks, choose **Publisher IPv6 (check / enable / disable)** in
+the local menu or run `bash start.sh ipv6 check`. See
+[dual-stack preflight and recovery](docs/server-v2.md#ipv6-node-probes).
+
 In a private terminal, choose **Pair → windows**, confirm and copy the entire `interconn://` line. To repeat, run `bash start.sh pair`. For Android, choose **phone** and paste the resulting URL into SFA as a remote profile. Both are reusable credentials: keep them out of chat, logs and screenshots.
 
 ### 2. Windows Portable Client

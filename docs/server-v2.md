@@ -80,24 +80,46 @@ or the receiving device. A missing IPv6 route here can remove otherwise healthy
 nodes from every published profile. With INTERCONN_IPV6 unset, the original
 project network and IPv4 behavior are unchanged.
 
-For a Linux Engine with IPv6 bridge support (Engine 27+ for automatic ULA
-allocation), first check host IPv6 and both transport protocols on an isolated
-dual-stack bridge. Verify that the host can forward and masquerade IPv6 without
-losing its default route: enabling forwarding can change router advertisement
-handling. Do not disable packet filtering or switch to host mode. A bridge
-address, a local route or an HTTPS response alone does not prove tunnel health.
+Use **Publisher IPv6 (check / enable / disable)** in the local menu, or
+run the equivalent commands as the project owner on the Linux publisher:
 
-After a successful preflight, set `INTERCONN_IPV6=true` in the project .env file.
-This switches to a distinct dual-stack network and keeps the published API
-on 127.0.0.1:8787 only. Remove that setting to return to the original network.
-For either transition, recreate only the publisher with the existing matching
-image (a restart alone does not change network attachment):
+    bash start.sh ipv6 check
+    bash start.sh ipv6 enable
+    bash start.sh ipv6 disable
 
-    docker compose -f compose.yml up -d --no-deps --force-recreate --no-build --pull never config
-    bash start.sh status
+The project Python environment also supports the same arguments via cli.py.
+The CLI probes the local system Docker socket and may request sudo for Docker
+only. It refuses remote contexts and shell overrides for INTERCONN_IPV6.
 
-Wait for a fresh publication and verify the actual profile membership before
-relying on IPv6. Keep the separate local proxy running throughout.
+- **Check** (also the default without an action) compares the configured bridge
+  and running container, asks the kernel for a public IPv6 route on both host
+  and publisher, and checks TCP ports of eligible static endpoints. No test
+  bridge, switch or subscription refresh. Exit 2 means the container lacks an
+  IPv6 route (Linux errno 101: network unreachable), 1 an execution error.
+  Exit 0 only establishes a route; TCP reachability does not test Hysteria2.
+- **Enable** needs a running publisher, Engine 27+ with automatic IPv6 subnet
+  allocation, iproute2 and at least one public IPv6 literal VLESS or Hysteria2
+  static node. First confirm a temporary dual-stack bridge. Docker may change
+  forwarding or firewall policy even after the bridge is removed. Verify an
+  independent SSH rescue path, especially with dynamic router advertisements.
+  Do not disable packet filtering or enable forwarding blindly.
+  The same local image receives only eligible static outbounds on stdin,
+  without host mounts or Docker logs. Google and CacheFly must both pass for
+  at least one IPv6 node and one IPv4 fallback per region with IPv4 candidates.
+  The results of this isolated test do not override normal publisher health checks.
+- After successful preflight, a separate confirmation sets INTERCONN_IPV6=true
+  in the project .env file and recreates only config on a distinct bridge with
+  the current image. The API briefly goes offline and remains bound to
+  127.0.0.1:8787. No pull, build, daemon restart, local proxy or routing edits.
+  A restart alone would not change network attachment.
+- **Disable** removes the project switch and recreates config on the original
+  network. It works without an IPv6 route, including recovery when config was
+  left stopped. It does not undo Docker-wide forwarding or firewall changes.
+
+After either change, use **bash start.sh status** and wait for a fresh, Ready
+publication before refreshing clients. If recreation failed, inspect status
+before retrying; use **bash start.sh ipv6 disable** to restore the original
+bridge. No ambiguous recreation is retried automatically.
 
 ## Safety & Failure Behavior
 
