@@ -103,6 +103,13 @@ only. It refuses remote contexts and shell overrides for INTERCONN_IPV6.
   forwarding or firewall policy even after the bridge is removed. Verify an
   independent SSH rescue path, especially with dynamic router advertisements.
   Do not disable packet filtering or enable forwarding blindly.
+  When forwarding is off and a default route comes from RA, the CLI
+  distinguishes kernel RA from NetworkManager's userspace client. For
+  `accept_ra=0`, it requires nmcli to confirm an active connection on
+  that interface, automatic IPv6 routes and the same default gateway.
+  Kernel-dependent `accept_ra=1` still blocks a forwarding change. These
+  checks run again after confirmation. No sysctl or NetworkManager settings
+  are written by the CLI. Do not change RA settings to bypass the guard.
   The same local image receives only eligible static outbounds on stdin,
   without host mounts or Docker logs. Google and CacheFly must both pass for
   at least one IPv6 node and one IPv4 fallback per region with IPv4 candidates.

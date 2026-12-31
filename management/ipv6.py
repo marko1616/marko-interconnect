@@ -56,6 +56,45 @@ def command(argv, root, label, *, payload=None, timeout=30):
     return reply.stdout.decode().strip()
 
 
+def verify_nm_ra(root, row):
+    """Only trust the active NM profile on this exact RA default, never a daemon name."""
+    dev = row["dev"]
+    check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}", dev),
+          "Cannot identify the RA uplink safely. Check the network interface.")
+
+    def get(field, *args):
+        # Query just the required, non-secret properties. No saved profile dump.
+        try:
+            return command(["env", "LC_ALL=C", "nmcli", "--colors", "no", "--escape", "no",
+                            "--get-values", field, *args], root, "NetworkManager RA inspection",
+                           timeout=6)
+        except NetworkError:
+            raise NetworkError(f"Unable to query NetworkManager ({field}) on {dev}. "
+                               "Check nmcli and the active uplink; no RA override.") from None
+
+    device = ("device", "show", dev)
+    state = get("GENERAL.STATE", *device)
+    check(state in ("100", "100 (connected)"),
+          f"NetworkManager does not report an active managed connection on {dev}.")
+    uuid = get("GENERAL.CON-UUID", *device)
+    check(re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid),
+          f"Cannot identify the active NetworkManager profile on {dev}.")
+    profile = ("connection", "show", "uuid", uuid)
+    check(get("ipv6.method", *profile) == "auto"
+          and get("ipv6.ignore-auto-routes", *profile) in ("no", "false", "0"),
+          f"NetworkManager on {dev} is not accepting automatic IPv6 routes.")
+    gateway, _, scope = get("IP6.GATEWAY", *device).partition("%")
+    try:
+        matches = (not scope or scope == dev) and (
+            ipaddress.IPv6Address(gateway) == ipaddress.IPv6Address(row.get("gateway", "")))
+    except ValueError:
+        matches = False
+    check(matches and get("GENERAL.CON-UUID", *device) == uuid,
+          f"NetworkManager gateway or active connection differs from the RA uplink on {dev}. "
+          "Check the current IPv6 default route.")
+    return dev
+
+
 def require_safe_uplink(root, say):
     def ip(*args):
         return json.loads(command(["ip", "-j", "-6", *args], root, "iproute2 IPv6 inspection"))
@@ -73,7 +112,14 @@ def require_safe_uplink(root, say):
     for row in routes:
         dev = row["dev"]
         accept = flag(dev, "accept_ra")
-        dynamic = row.get("protocol") in ("ra", 9, "9") or "expires" in row
+        ra = row.get("protocol") in ("ra", 9, "9")
+        # accept_ra=0 disables only the kernel RA client. NetworkManager can
+        # learn the default itself; a kernel-dependent accept_ra=1 is distinct.
+        if not forward and accept == 0 and ra:
+            verified = verify_nm_ra(root, row)
+            say(f"{verified}: NetworkManager IPv6 auto, RA gateway matches (accept_ra=0).")
+            continue
+        dynamic = ra or "expires" in row
         if not forward and accept == 1 and not dynamic:
             dynamic = any(
                 a.get("dynamic") or a.get("temporary")
@@ -265,6 +311,9 @@ class PublisherNetwork:
                  "Keep an independent SSH connection available.")
         if not self.confirm("Run the temporary bridge test?"):
             return False
+        # A connection may have changed while the operator reviewed the prompt.
+        check(require_safe_uplink(self.root, lambda _: None) == before,
+              "IPv6 forwarding changed during confirmation. Check the uplink again.")
         doc = model.document()
         nodes = []
         credentials = model.credentials()
@@ -297,6 +346,8 @@ class PublisherNetwork:
 
     def apply(self, enabled, original, current, image, stamp):
         """Recheck after user input. Never blindly retry a possibly successful up."""
+        if enabled:
+            require_safe_uplink(self.root, lambda _: None)
         check(self.current() == current and self.image(current) == image and self.plan() == original,
               "Publisher changed during review. Check again.")
         check(self.stamp() == stamp, "Runtime or Compose inputs changed. Check again.")
