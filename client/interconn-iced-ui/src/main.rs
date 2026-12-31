@@ -1,6 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+mod dashboard;
+mod source_menu;
+mod i18n;
+mod settings;
+mod motion;
+mod telemetry;
+mod skins;
+mod receipts;
+mod shell;
+mod art;
 mod backend;
 mod chart;
 mod forward_state;
@@ -32,7 +42,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use theme::{font_ui, ui_text as text, BannerKind, MonoFontChoice, Palette};
 
-const MAX_HISTORY_SAMPLES: usize = 60;
 const MAX_LOGS_RETAINED: usize = 500;
 const ALL_PROFILES: [&str; 6] = [
     "global-full",
@@ -55,7 +64,14 @@ enum ConfirmAction {
 #[derive(Debug, Clone)]
 enum Message {
     Navigate(NavPage),
+    SettingsTab(settings::Tab),
+    Language(i18n::Language),
+    AdjustTheme(skins::Adjust),SaveLook,
+    PickSkin(skins::Choice), RescanThemes, ExportTheme, ThemeFolder,
+    CheckLock, FocusOther, FoldReceipt, ReceiptDetails, CopyReceipt, RouteOnce(Reload),
     ToggleDark,
+    ReduceMotion(bool),
+    ChartRange(telemetry::Range),
     MonoFontSelected(MonoFontChoice),
     RendererChoiceSelected(RendererChoice),
     // Onboarding & credentials
@@ -67,6 +83,8 @@ enum Message {
     ChangeCredentialsClicked,
     CancelCredentialsEdit,
     // Primary runtime controls
+    ChooseSource(Launch),
+    StartSelected(Launch),
     StartPrimary(Launch),
     StopForwardKeepWg,
     StopAll,
@@ -142,7 +160,6 @@ enum Message {
 
 const LOG_ROW: f32 = 26.0;
 /// Dashboard and Traffic share one chart height so the same samples look the same.
-const CHART_HEIGHT: f32 = 120.0;
 const CONNECTION_ROW: f32 = 28.0;
 const PROXY_CARD_HEIGHT: f32 = 72.0;
 const PROXY_ROW_GAP: f32 = 10.0;
@@ -198,6 +215,13 @@ fn truncate_display(s: &str, max_chars: usize) -> String {
 }
 
 struct InterconnApp {
+    settings_tab:settings::Tab,
+    skins:skins::Library,
+    once:Reload,
+    tunnel:model::Tunnel,
+    receipt:Option<model::Receipt>,
+    lock_hint:Option<String>,
+    startup_collision:bool,
     exe: PathBuf,
     broker: SharedBroker,
     dark_mode: bool,
@@ -251,6 +275,8 @@ struct InterconnApp {
     refresh_retry: String,
     refresh_after_cached: bool,
     cache_saved_ms: Option<u64>,
+    launch_choice: Option<Launch>,
+    reported_profile: String,
     forward_refresh: Option<RefreshState>,
     wg_refresh: Option<RefreshState>,
     last_refresh_revision: String,
@@ -270,9 +296,7 @@ struct InterconnApp {
 
     // Traffic & Connections
     traffic: TrafficSnapshot,
-    down_history: VecDeque<f64>,
-    up_history: VecDeque<f64>,
-    chart_y_scale: f64,
+    history: telemetry::History,
     last_traffic_sample: Option<(Instant, u64, u64)>,
     current_down_rate: f64,
     current_up_rate: f64,
@@ -319,6 +343,7 @@ struct InterconnApp {
 
 impl InterconnApp {
     fn boot(exe: PathBuf) -> (Self, Task<Message>) {
+        let (skins,dark_mode)=skins::Library::for_ui(&exe);
         let draft = backend::load_draft(&exe);
         let saved_level = LogLevel::parse(&backend::load_view_log_level(&exe));
         let saved_renderer = RendererChoice::from_key(&draft.renderer);
@@ -329,7 +354,8 @@ impl InterconnApp {
         let mut app = Self {
             exe: exe.clone(),
             broker,
-            dark_mode: false,
+            settings_tab:settings::Tab::default(),
+            skins,dark_mode,once:Reload::Current,tunnel:model::Tunnel::Unknown,receipt:None,lock_hint:None,startup_collision:false,
             mono_font: MonoFontChoice::from_key(&draft.mono_font),
             renderer_choice: saved_renderer,
             boot_renderer_choice: saved_renderer,
@@ -381,6 +407,8 @@ impl InterconnApp {
             refresh_retry: draft.refresh_retry_secs.to_string(),
             refresh_after_cached: draft.refresh_after_cached_start,
             cache_saved_ms: None,
+            launch_choice: None,
+            reported_profile: String::new(),
             forward_refresh: None,
             wg_refresh: None,
             last_refresh_revision: String::new(),
@@ -398,9 +426,7 @@ impl InterconnApp {
             proxy_search: String::new(),
 
             traffic: TrafficSnapshot::default(),
-            down_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
-            up_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
-            chart_y_scale: 4096.0,
+            history: telemetry::History::default(),
             last_traffic_sample: None,
             current_down_rate: 0.0,
             current_up_rate: 0.0,
@@ -448,11 +474,8 @@ impl InterconnApp {
     }
 
     fn palette(&self) -> Palette {
-        if self.dark_mode {
-            Palette::dark()
-        } else {
-            Palette::light()
-        }
+        self.skins.palette(self.dark_mode)
+
     }
 
     fn push_local_log(&mut self, level: LogLevel, component: &str, event: &str, msg: impl Into<String>) {
@@ -569,6 +592,7 @@ impl InterconnApp {
         // Single-flight status requests made before a mutation cannot certify its result.
         self.discard_status = self.status_started.is_some();
         self.forward_state = ForwardState::Checking;
+        self.receipt=None;
     }
 
     fn start_recover(&mut self) -> Task<Message> {
@@ -691,7 +715,7 @@ impl InterconnApp {
     }
 
     fn title(&self) -> String {
-        let mode = if self.service_mode { "Windows Service" } else { "Portable" };
+        let mode = if self.service_mode { self.tr("Windows Service","Windows 服务") } else { self.tr("Portable","便携模式") };
         if self.installed {
             format!("Interconn — {} — {mode}", self.forward_label(self.palette()).0)
         } else {
@@ -704,7 +728,7 @@ impl InterconnApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let close = iced::window::close_requests().map(Message::CloseRequested);
+        let close = Subscription::batch([iced::window::close_requests().map(Message::CloseRequested), self.settings_shortcuts()]);
         if (self.installed || self.lock_notice.is_some()) && !self.closing {
             let interval = if self.forward_running {
                 Duration::from_secs(1)
@@ -738,13 +762,70 @@ impl InterconnApp {
                     self.pending_confirm = None;
                 }
                 self.page = p;
+                if p == NavPage::Settings {return self.open_settings_tab(settings::Tab::Network);}
                 if p == NavPage::Logs {
                     self.error_count = 0;
                 }
                 Task::none()
             }
+            Message::CheckLock => {self.next_poll=None;self.lock_hint=Some(self.tr("Checking…","正在检查…").into());self.update(Message::PollTick)}
+            Message::FocusOther => {
+                #[cfg(windows)]
+                let focused=marko_windows_selector_pipe::switch_to_peer();
+                #[cfg(not(windows))]
+                let focused=false;
+                self.lock_hint=if focused{None}else{Some(self.tr("Use Alt+Tab to find the original window or check folder permissions.","请按 Alt+Tab 切回原窗口，或检查目录权限。").into())};
+                Task::none()
+            }
+            Message::SettingsTab(tab) => self.open_settings_tab(tab),
+            Message::Language(language) => {
+                self.skins.set_language(language);
+                self.save_appearance();
+                Task::none()
+            }
+            Message::AdjustTheme(v)=>{
+                if let Err(reason)=self.skins.adjust(v){self.banner=Some((BannerKind::Warning,"Theme".into(),reason))}
+                else if matches!(v,skins::Adjust::Tint(_)|skins::Adjust::Reset){self.save_appearance()}
+                Task::none()
+            }
+            Message::SaveLook=>{self.save_appearance();Task::none()}
+            Message::PickSkin(c)=>{self.skins.selected=c;self.save_appearance();Task::none()}
+            Message::ThemeFolder=>{
+                #[cfg(windows)]
+                if let Err(e)=marko_windows_selector_pipe::system_directory().and_then(|mut dir|{
+                    if !dir.pop(){return Err(std::io::Error::other("Invalid Windows system directory"))}
+                    std::process::Command::new(dir.join("explorer.exe")).arg(skins::folder(&self.exe)).spawn()
+                }){
+                    self.banner=Some((BannerKind::Warning,"Themes".into(),e.to_string()));
+                }
+                Task::none()
+            }
+            Message::RescanThemes=>{
+                self.skins=skins::Library::for_ui(&self.exe).0;
+                self.banner=Some(if self.skins.warning.is_empty(){(BannerKind::Info,"Themes loaded".into(),format!("{} · data/themes",self.skins.choices().len()))}else{(BannerKind::Warning,"Invalid theme skipped".into(),self.skins.warning.clone())});Task::none()
+            }
+            Message::ExportTheme=>{
+                match self.skins.export(&self.exe){
+                    Ok(path)=>{self.skins=skins::Library::for_ui(&self.exe).0;self.banner=Some((BannerKind::Success,"Theme exported".into(),path.display().to_string()))}
+                    Err(e)=>self.banner=Some((BannerKind::Warning,"Theme".into(),e))
+                }Task::none()
+            }
+            Message::FoldReceipt=>{if let Some(r)=&mut self.receipt{r.collapsed=!r.collapsed;r.expanded=false}Task::none()}
+            Message::ReceiptDetails=>{if let Some(r)=&mut self.receipt{r.expanded=!r.expanded}Task::none()}
+            Message::CopyReceipt=>if let Some(r)=&self.receipt{iced::clipboard::write(r.localized_detail(self.zh()))}else{Task::none()},
+            Message::RouteOnce(value)=>{if !self.reload_busy(){self.once=value} Task::none()}
+            Message::ReduceMotion(reduce) => {
+                self.skins.reduced = reduce;
+                self.save_appearance();
+                Task::none()
+            }
+            Message::ChartRange(range) => {
+                self.history.range = range;
+                Task::none()
+            }
             Message::ToggleDark => {
                 self.dark_mode = !self.dark_mode;
+                self.save_appearance();
                 Task::none()
             }
             Message::MonoFontSelected(choice) => {
@@ -801,6 +882,7 @@ impl InterconnApp {
                 )
             }
             Message::ChangeCredentialsClicked => {
+                self.launch_choice = None;
                 self.editing_credentials = true;
                 self.connected_preview = false;
                 self.banner = None;
@@ -812,6 +894,11 @@ impl InterconnApp {
                 self.token_input.clear();
                 Task::none()
             }
+            Message::ChooseSource(source) => {
+                self.choose_source(source);
+                Task::none()
+            }
+            Message::StartSelected(source) => self.start_selected(source),
             Message::StartPrimary(mode) => {
                 if mode == Launch::Cached && (!self.installed || self.connected_preview) {
                     self.banner = Some((
@@ -879,6 +966,7 @@ impl InterconnApp {
                 self.spawn_portable_or_service("control", json!({"op": "stop_all"}), "changed", false)
             }
             Message::ToggleWg => {
+                if !matches!(self.tunnel,model::Tunnel::Running|model::Tunnel::Stopped){return Task::none();}
                 if self.busy_label.is_some() {
                     return Task::none();
                 }
@@ -940,6 +1028,7 @@ impl InterconnApp {
             }
             Message::ProfileSelected(p) => {
                 if self.selected_profile != p {
+                    self.launch_choice = None;
                     self.selected_profile = p;
                     self.dirty = self.installed;
                     self.persist_draft();
@@ -993,10 +1082,12 @@ impl InterconnApp {
                 Task::none()
             }
             Message::ReloadConfig(route) => {
-                if self.busy_label.is_some() || (!self.forward_running && !self.wg_running) {
-                    return Task::none();
-                }
-                self.busy_label = Some("Requesting configuration reload from publisher…".into());
+                if !self.can_send() || (route==Reload::Legacy)==self.forward_running{return Task::none()}
+                self.once=Reload::Current;
+                self.receipt=Some(model::Receipt::begin(route,now_epoch_ms(),self.forward_running,self.wg_running&&(!self.forward_running||!self.service_mode)));
+                self.banner=None;self.details_open=false;
+                self.busy_label=Some("Requesting configuration reload from publisher…".into());
+
                 self.spawn_portable_or_service(
                     "control",
                     json!({"op": route.op()}),
@@ -1072,6 +1163,7 @@ impl InterconnApp {
                 Task::none()
             }
             Message::DiscardSettings => {
+                self.launch_choice = None;
                 self.dirty = false;
                 self.proxy_pass.clear();
                 self.spawn_portable_or_service("control", json!({"op": "status"}), "status", false)
@@ -1233,8 +1325,8 @@ impl InterconnApp {
                     .unwrap_or("Inspect runtime-state.json for this folder only, stop verified leftover processes or owned capture adapters, and preserve preferences and credentials.");
                 self.pending_confirm = Some((
                     ConfirmAction::Recover,
-                    "Run Folder Recovery?".into(),
-                    if self.service_mode { summary.to_owned() } else {
+                    if self.service_mode { "Restore service installation?" } else { "Run Folder Recovery?" }.into(),
+                    if self.service_mode { "Restore the Windows service installation. Windows may ask for administrator approval.".into() } else {
                         format!("Windows may ask for administrator approval to recheck a leftover adapter. Only verified devices can be removed.\n{summary}")
                     },
                 ));
@@ -1245,6 +1337,7 @@ impl InterconnApp {
                     return Task::none();
                 }
                 if let Some((action, payload, kind)) = self.last_action.clone() {
+                    if kind=="reload"{let route=match payload["op"].as_str(){Some("reload_direct")=>Reload::Direct,Some("reload_current")=>Reload::Current,_=>Reload::Legacy};return self.update(Message::ReloadConfig(route))}
                     if action == "debug-force" { return Task::none(); }
                     if action == "debug-inspect" { return self.start_debug_inspect(); }
                     if action == "preflight_admin" && !self.service_mode {
@@ -1386,7 +1479,8 @@ impl InterconnApp {
             }
             Message::DebugOpenAndInspect => {
                 self.page = NavPage::Settings;
-                self.start_debug_inspect()
+                let scroll = self.open_settings_tab(settings::Tab::Debug);
+                Task::batch([scroll, self.start_debug_inspect()])
             }
             Message::DebugInspectClicked => self.start_debug_inspect(),
             Message::ManualClicked(target) => {
@@ -1416,6 +1510,12 @@ impl InterconnApp {
                 self.spawn_oneshot("debug-force", payload, "debug-force")
             }
             Message::PollTick => {
+                self.expire_receipt();
+                if self.startup_collision{
+                    if self.closing||self.busy_label.is_some()||self.next_poll.is_some_and(|t|Instant::now()<t){return Task::none()}
+                    self.busy_label=Some("Checking folder".into());
+                    return self.spawn_oneshot("preflight",json!({"startup":true}),"preflight");
+                }
                 if self.status_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
                     self.forward_state = ForwardState::Unknown;
                 }
@@ -1430,7 +1530,7 @@ impl InterconnApp {
                 }
                 self.closing = true;
                 self.broker.suspend(true);
-                self.persist_draft();
+                if self.lock_notice.is_none(){self.persist_draft();}
                 self.push_local_log(LogLevel::Info, "gui", "app.stop", "Closing Interconn UI");
                 if !self.service_mode {
                     let slot = Arc::clone(&self.broker);
@@ -1484,6 +1584,7 @@ impl InterconnApp {
         action: String,
         result: Result<BackendReply, String>,
     ) -> Task<Message> {
+        if kind=="reload"&&!matches!(&result,Ok(reply) if reply.ok){self.receipt=None;}
         let status_elapsed = if kind == "status" { self.status_started.take().map(|t| t.elapsed()) } else { None };
         if kind == "status" && std::mem::take(&mut self.discard_status) {
             if self.busy_label.is_none() {
@@ -1503,6 +1604,7 @@ impl InterconnApp {
             if result.is_err() { self.broker.suspend(false); }
             if result.is_ok() && !self.closing {
                 self.service_mode = true;
+                self.receipt=None;
                 self.installed = false;
                 self.connected_preview = false;
                 self.editing_credentials = false;
@@ -1532,11 +1634,15 @@ impl InterconnApp {
                 if self.lock_notice.is_none() {
                     self.push_local_log(LogLevel::Warn, "gui", "runtime_lock.failed", e.clone());
                 }
+                self.startup_collision=kind=="preflight";
+                self.lock_hint=None;self.receipt=None;
                 self.lock_notice = Some(e.clone());
                 if kind != "status" && kind != "nodes" { self.busy_label = None; }
                 return Task::none();
             }
-        } else if kind == "status" && self.lock_notice.take().is_some() {
+        } else if (kind=="status" || (kind=="preflight" && self.startup_collision)) && self.lock_notice.take().is_some(){
+            self.startup_collision=false;
+            self.lock_hint=None;self.details_open=false;
             self.next_poll = None;
             self.lock_failures = 0;
             self.push_local_log(LogLevel::Info, "gui", "runtime_lock.available", "Portable directory is available again");
@@ -1556,7 +1662,7 @@ impl InterconnApp {
                 if !is_bg {
                     self.banner = Some((
                         BannerKind::Danger,
-                        format!("Operation Failed ({action})"),
+                        if kind=="reload"{"Reload request failed · not confirmed".into()}else{format!("{} ({action})",self.tr("Operation Failed","操作失败"))},
                         e,
                     ));
                 }
@@ -1579,7 +1685,7 @@ impl InterconnApp {
                 self.recovery_needed = true;
             }
             if !is_bg || !self.forward_running {
-                self.banner = Some((BannerKind::Danger, format!("Failed: {action}"), err));
+                self.banner=Some((BannerKind::Danger,if kind=="reload"{"Reload failed".into()}else{format!("{}: {action}",self.tr("Failed","操作失败"))},err));
             }
             return Task::none();
         }
@@ -1750,8 +1856,10 @@ impl InterconnApp {
                 }
                 self.banner = Some((
                     BannerKind::Success,
-                    format!("Connected as {}", self.device_name),
-                    format!(
+                    format!("{}{}", self.tr("Connected as ", "已连接："), self.device_name),
+                    if self.zh() {
+                        format!("{} 个可用配置 · WireGuard：{}", self.available_profiles.len(), if self.wg_configured {"已配置（共享令牌）"} else {"不适用"})
+                    }else{format!(
                         "{} ready profile(s) · WireGuard: {}",
                         self.available_profiles.len(),
                         if self.wg_configured {
@@ -1759,7 +1867,7 @@ impl InterconnApp {
                         } else {
                             "not configured"
                         }
-                    ),
+                    )},
                 ));
                 self.push_local_log(
                     LogLevel::Info,
@@ -1874,7 +1982,7 @@ impl InterconnApp {
                     .unwrap_or("Configuration reload requested")
                     .to_owned();
                 self.push_local_log(LogLevel::Info, "refresh", "reload.requested", msg.clone());
-                self.banner = Some((BannerKind::Info, "Reload Requested".into(), msg));
+
                 return self.spawn_portable_or_service(
                     "control",
                     json!({"op": "status"}),
@@ -1983,6 +2091,11 @@ impl InterconnApp {
         self.installed = true;
         self.forward_running = v["forward"].as_str() == Some("Running");
         self.wg_running = v["wg"].as_str() == Some("Running");
+        let profile = v["preferences"]["profile"].as_str().unwrap_or_default();
+        if self.forward_running || self.reported_profile != profile {
+            self.launch_choice = None;
+        }
+        self.reported_profile = profile.to_owned();
         self.cache_saved_ms = v["cache_saved_ms"].as_u64();
         self.wg_configured = v["wg_configured"].as_bool().unwrap_or(self.wg_configured);
         if let Some(dev) = v["device"].as_str() {
@@ -2015,6 +2128,12 @@ impl InterconnApp {
         self.capture_adapter = v["capture_adapter"].as_str().unwrap_or("").to_owned();
         self.forward_refresh = RefreshState::parse(&v["refresh"]);
         self.wg_refresh = RefreshState::parse(&v["wg_refresh"]);
+        self.track(v);
+        if self.tunnel==model::Tunnel::Blocked{
+            if let Some(e)=v["wg_status_error"].as_str().filter(|s|!s.is_empty()){
+                if self.banner.is_none(){self.banner=Some((BannerKind::Warning,"WireGuard service unavailable".into(),e.to_owned()));}
+            }
+        }
         if let Some(ref r) = self.forward_refresh {
             if !r.revision.is_empty() {
                 self.last_refresh_revision = r.revision.clone();
@@ -2101,14 +2220,7 @@ impl InterconnApp {
                 if let Some((up, down)) = chart::sample_rates(previous, counters) {
                     self.current_up_rate = up;
                     self.current_down_rate = down;
-                    if self.up_history.len() >= MAX_HISTORY_SAMPLES {
-                        self.up_history.pop_front();
-                        self.down_history.pop_front();
-                    }
-                    self.up_history.push_back(up);
-                    self.down_history.push_back(down);
-                    let peak = self.up_history.iter().chain(&self.down_history).copied().fold(0.0, f64::max);
-                    self.chart_y_scale = update_chart_scale(self.chart_y_scale, peak);
+                    self.history.push(now, up, down);
                 } else {
                     self.clear_throughput();
                     self.last_traffic_sample = Some(counters);
@@ -2176,47 +2288,13 @@ impl InterconnApp {
 
     fn clear_throughput(&mut self) {
         self.last_traffic_sample = None;
-        self.up_history.clear();
-        self.down_history.clear();
+        self.history.clear();
         self.current_up_rate = 0.0;
         self.current_down_rate = 0.0;
-        self.chart_y_scale = 4096.0;
     }
 
     fn displayed_rate(&self, rate: f64) -> String {
-        if self.down_history.is_empty() || !self.forward_running { "—".into() } else { format_rate(rate) }
-    }
-
-    /// One legend for both pages: solid = download, dashed = upload, with live values
-    /// so an overlapping curve never hides the number.
-    fn throughput_legend(&self, p: Palette) -> Element<'_, Message> {
-        row![
-            container(Space::new(14, 3)).style(theme::status_dot(p.primary)),
-            text(format!("Down {}", self.displayed_rate(self.current_down_rate))).size(11).color(p.text_secondary),
-            Space::with_width(8),
-            text("- -").size(11).font(font_ui(Weight::Bold)).color(p.success),
-            text(format!("Up {}", self.displayed_rate(self.current_up_rate))).size(11).color(p.text_secondary),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn throughput_plot(&self, p: Palette, height: f32) -> Element<'_, Message> {
-        let running = self.forward_running;
-        let plot = canvas(ThroughputChart {
-            down_history: if running { self.down_history.iter().copied().collect() } else { Vec::new() },
-            up_history: if running { self.up_history.iter().copied().collect() } else { Vec::new() },
-            y_scale: self.chart_y_scale,
-            palette: p,
-        }).width(Length::Fill).height(Length::Fixed(height));
-        let mut layers = stack([plot.into()]);
-        if !running || self.down_history.is_empty() {
-            let label = if running { "Waiting for traffic samples…" } else { "Forward is stopped" };
-            layers = layers.push(container(text(label).size(12).color(p.text_secondary))
-                .center_x(Length::Fill).center_y(Length::Fixed(height)));
-        }
-        layers.into()
+        if self.history.is_empty() || !self.forward_running { "—".into() } else { format_rate(rate) }
     }
 
     fn refresh_log_rows(&mut self) {
@@ -2274,7 +2352,12 @@ impl InterconnApp {
     // VIEW LAYER — Modern 5-Page Sidebar Architecture (sing-box / COSMIC style)
     // =========================================================================
     fn view(&self) -> Element<'_, Message> {
+        theme::with_language(self.zh(), || self.view_localized())
+    }
+
+    fn view_localized(&self) -> Element<'_, Message> {
         let p = self.palette();
+        if let Some(notice)=&self.lock_notice{return self.conflict(p,notice)}
 
         let main_content: Element<'_, Message> = if self.page == NavPage::Dashboard && (!self.installed || self.editing_credentials) {
             self.view_onboarding(p)
@@ -2287,18 +2370,20 @@ impl InterconnApp {
                 NavPage::Settings => self.view_settings(p),
             };
             let mut root_col = column![]
-                .spacing(14)
-                .padding(Padding::from([20, 24]))
+                .spacing(p.skin.map_or(14.,|s|s.gap))
+                .padding(Padding::from([20.,p.skin.map_or(24.,|s|s.gutter)]))
+
                 .width(Length::Fill)
                 .height(Length::Fill);
+            root_col=root_col.push(self.header(p));
             if let Some(banner) = self.view_dynamic_banners(p) {
                 root_col = root_col.push(banner);
             }
-            root_col = root_col.push(body);
+            root_col = root_col.push(motion::page(p, self.page, body));
             if self.dirty {
                 root_col = root_col.push(self.view_dirty_bar(p));
             }
-            container(root_col)
+            container(stack![art::ground(p,false),root_col])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(theme::canvas_container(p))
@@ -2318,103 +2403,6 @@ impl InterconnApp {
         layout.into()
     }
 
-    fn view_sidebar(&self, p: Palette) -> Element<'_, Message> {
-        let (_, dot_color) = self.forward_label(p);
-        let header = column![
-            row![
-                container(Space::new(10, 10)).style(theme::status_dot(dot_color)),
-                text("Interconn")
-                    .size(20)
-                    .color(p.text_primary)
-                    .font(font_ui(Weight::Bold)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text(if self.service_mode {
-                "Windows Service"
-            } else {
-                "Portable Mode"
-            })
-            .size(12)
-            .color(p.text_muted),
-        ]
-        .spacing(4)
-        .padding(Padding::from([18, 16]));
-
-        let nav_item = |label: &'static str, page: NavPage, badge: Option<String>| -> Element<'_, Message> {
-            let active = self.page == page;
-            let mut r = row![text(label).size(14)].align_y(Alignment::Center);
-            if let Some(b) = badge {
-                r = r.push(horizontal_space()).push(
-                    container(text(b).size(11).color(if active {
-                        p.primary
-                    } else {
-                        p.text_secondary
-                    }))
-                    .padding(Padding::from([2, 7]))
-                    .style(theme::pill_badge(
-                        if active { p.primary_soft } else { p.border },
-                        p.text_secondary,
-                    )),
-                );
-            }
-            let btn = button(r)
-                .width(Length::Fill)
-                .padding(Padding::from([9, 12]))
-                .style(theme::sidebar_nav_btn(p, active));
-            btn.on_press(Message::Navigate(page)).into()
-        };
-
-        let conn_badge = (self.traffic.active_connections > 0)
-            .then(|| self.traffic.active_connections.to_string());
-        let err_badge = (self.error_count > 0).then(|| self.error_count.to_string());
-        let dirty_badge = self.dirty.then(|| "•".to_owned());
-
-        let nav = column![
-            nav_item("Dashboard", NavPage::Dashboard, None),
-            nav_item("Proxies", NavPage::Proxies, None),
-            nav_item("Traffic", NavPage::Traffic, conn_badge),
-            nav_item("Logs", NavPage::Logs, err_badge),
-            nav_item("Settings", NavPage::Settings, dirty_badge),
-        ]
-        .spacing(4)
-        .padding(Padding::from([0, 10]));
-
-        let footer = column![
-            container(Space::with_height(1))
-                .width(Length::Fill)
-                .style(theme::divider_line(p)),
-            Space::with_height(8),
-            button(
-                text(if self.dark_mode {
-                    "Light Theme"
-                } else {
-                    "Dark Theme"
-                })
-                .size(12)
-            )
-            .width(Length::Fill)
-            .padding(Padding::from([7, 10]))
-            .style(theme::secondary_btn(p))
-            .on_press(Message::ToggleDark),
-            Space::with_height(6),
-            text(if self.device_name.is_empty() {
-                "Not connected".into()
-            } else {
-                format!("Device: {}", self.device_name)
-            })
-            .size(11)
-            .color(p.text_muted),
-        ]
-        .padding(Padding::from([12, 14]));
-
-        container(column![header, nav, Space::with_height(Length::Fill), footer])
-            .width(Length::Fixed(196.0))
-            .height(Length::Fill)
-            .style(theme::sidebar_container(p))
-            .into()
-    }
-
     fn view_dynamic_banners(&self, p: Palette) -> Option<Element<'_, Message>> {
         let mut stack = column![].spacing(8);
         let mut any = false;
@@ -2424,13 +2412,13 @@ impl InterconnApp {
             any = true;
         }
 
-        if let Some(ref busy) = self.busy_label {
+        if let Some(busy) = self.busy_label.as_ref().filter(|_| !self.is_sending()) {
             any = true;
             stack = stack.push(
                 container(
                     row![
                         container(Space::new(8, 8)).style(theme::status_dot(p.primary)),
-                        text(busy).size(13).color(p.text_primary),
+                        text(self.operation_label(busy)).size(13).color(p.text_primary),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -2442,9 +2430,13 @@ impl InterconnApp {
         }
 
         if let Some((action, title, desc)) = &self.pending_confirm {
+            let (title, desc) = self.confirmation_copy(action, title, desc);
             let (confirm_text, proceed) = match action {
-                ConfirmAction::Manual(t) => (t.action.verb(), Message::ManualProceed(t.clone())),
-                _ => ("Confirm", Message::ConfirmProceed),
+                ConfirmAction::Manual(t) => (
+                    self.tr(t.action.verb(), Self::manual_verb_zh(t)),
+                    Message::ManualProceed(t.clone()),
+                ),
+                _ => (self.tr("Confirm", "确认"), Message::ConfirmProceed),
             };
             any = true;
             stack = stack.push(
@@ -2457,11 +2449,11 @@ impl InterconnApp {
                         .spacing(4)
                         .width(Length::Fill),
                         row![
-                            button(text("Cancel").size(12))
+                            motion::control(p, text(self.tr("Cancel", "取消")).size(12))
                                 .padding(Padding::from([7, 12]))
                                 .style(theme::secondary_btn(p))
                                 .on_press(Message::ConfirmCancel),
-                            button(text(confirm_text).size(12))
+                            motion::control(p, text(confirm_text).size(12))
                                 .padding(Padding::from([7, 14]))
                                 .style(theme::danger_btn(p, true))
                                 .on_press(proceed),
@@ -2477,18 +2469,18 @@ impl InterconnApp {
                 .style(theme::banner_container(p, BannerKind::Warning)),
             );
         }
-
-        if let Some(notice) = &self.lock_notice {
-            any = true;
-            stack = stack.push(container(text(notice).size(12)).width(Length::Fill)
-                .padding(12).style(theme::banner_container(p, BannerKind::Warning)));
+        if let Some(receipt)=&self.receipt {
+            if self.installed&&!self.editing_credentials{
+                stack=stack.push(self.receipt_view(p,receipt));any=true;
+            }
         }
+
         if let Some(ref r) = self.forward_refresh {
             if self.forward_running && r.outcome == "restart_required" {
                 any = true;
-                let mut restart_btn = button(text("Apply / Restart Forward").size(12))
+                let mut restart_btn = motion::control(p, text(self.tr("Apply / Restart Forward", "应用并重启 Forward")).size(12))
                     .padding(Padding::from([6, 12]))
-                    .style(theme::primary_btn(p));
+                    .primary().style(theme::primary_btn(p));
                 if self.busy_label.is_none() {
                     restart_btn = restart_btn.on_press(Message::ApplySettings);
                 }
@@ -2496,11 +2488,11 @@ impl InterconnApp {
                     container(
                         row![
                             column![
-                                text("TUN Routes Require Forward Restart")
+                                text(self.tr("TUN Routes Require Forward Restart", "需重启 Forward 才能更新 TUN 路由"))
                                     .size(13)
                                     .font(font_ui(Weight::Semibold)),
                                 text(if r.detail.is_empty() {
-                                    "Private network prefixes changed while TUN capture is active. Existing TUN routes were kept to avoid silent route drift."
+                                    self.tr("Private network prefixes changed while TUN capture is active. Existing TUN routes were kept to avoid silent route drift.", "TUN 接管期间，内网网段发生了变化。为避免流量路径在你不知情时改变，当前仍沿用原有路由。")
                                 } else {
                                     &r.detail
                                 })
@@ -2527,11 +2519,11 @@ impl InterconnApp {
                     container(
                         row![
                             column![
-                                text("WireGuard Configuration Removed on Server")
+                                text(self.tr("WireGuard Configuration Removed on Server", "服务器已移除 WireGuard 配置"))
                                     .size(13)
                                     .font(font_ui(Weight::Semibold)),
                                 text(if r.detail.is_empty() {
-                                    "WireGuard is no longer configured for this device; stop WireGuard to release its private addresses."
+                                    self.tr("WireGuard is no longer configured for this device; stop WireGuard to release its private addresses.", "此设备已不再分配 WireGuard 配置。请停止 WireGuard 以释放内网地址。")
                                 } else {
                                     &r.detail
                                 })
@@ -2555,11 +2547,11 @@ impl InterconnApp {
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
             let summary = summarize(body);
             if matches!(kind, BannerKind::Danger | BannerKind::Warning) {
-                if self.last_action.is_some() {
-                    actions = actions.push(button(text("Retry").size(12))
+                if self.last_action.as_ref().is_some_and(|(_,_,kind)|kind!="reload") {
+                    actions = actions.push(motion::control(p, text(self.tr("Retry", "重试")).size(12))
                         .padding(Padding::from([5, 10])).style(theme::secondary_btn(p)).on_press(Message::RetryLast));
                 }
-                actions = actions.push(button(text(if self.details_open { "Hide details" } else { "Details" }).size(12))
+                actions = actions.push(motion::control(p, text(if self.details_open { self.tr("Hide details", "收起详情") } else { self.tr("Details", "查看详情") }).size(12))
                     .style(theme::secondary_btn(p)).on_press(Message::ToggleDetails));
                 let suggest_recover = self.recovery_needed
                     || (!self.service_mode
@@ -2569,7 +2561,7 @@ impl InterconnApp {
                             || summary.contains("Recover")));
                 if suggest_recover && !self.service_mode {
                     actions = actions.push(
-                        button(text("Debug").size(12))
+                        motion::control(p, text(self.tr("Debug", "调试")).size(12))
                             .padding(Padding::from([5, 10]))
                             .style(theme::secondary_btn(p))
                             .on_press(Message::DebugOpenAndInspect),
@@ -2577,7 +2569,7 @@ impl InterconnApp {
                 }
                 if suggest_recover {
                     actions = actions.push(
-                        button(text("Recover").size(12))
+                        motion::control(p, text(self.tr("Recover", "恢复")).size(12))
                             .padding(Padding::from([5, 10]))
                             .style(theme::danger_btn(p, false))
                             .on_press(Message::RecoverClicked),
@@ -2585,7 +2577,7 @@ impl InterconnApp {
                 }
             }
             actions = actions.push(
-                button(text("Dismiss").size(12))
+                motion::control(p, text(self.tr("Dismiss", "关闭")).size(12))
                     .padding(Padding::from([5, 10]))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::DismissBanner),
@@ -2594,8 +2586,8 @@ impl InterconnApp {
                 container(
                     row![
                         column![
-                            text(title).size(13).font(font_ui(Weight::Semibold)),
-                            text(summary).size(12).color(p.text_secondary),
+                            text(i18n::notice(p.zh,title)).size(13).font(font_ui(Weight::Semibold)),
+                            text(i18n::notice(p.zh,&summary)).size(12).color(p.text_secondary),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
@@ -2612,7 +2604,7 @@ impl InterconnApp {
 
         if self.details_open && self.banner.is_some() {
             stack = stack.push(container(column![
-                button(text("Copy full diagnostic").size(12)).on_press(Message::CopyDetails),
+                motion::control(p, text(self.tr("Copy full diagnostic", "复制完整诊断")).size(12)).on_press(Message::CopyDetails),
                 scrollable(
                     container(text(self.details_text()).size(12).font(self.mono_font.font()))
                         .padding(Padding { top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 }),
@@ -2625,6 +2617,110 @@ impl InterconnApp {
         any.then(|| stack.into())
     }
 
+    fn operation_label(&self, label: &str) -> String {
+        if !self.zh() { return label.to_owned(); }
+        match label {
+            "Running network & topology preflight..." => "正在检查网络和拓扑…",
+            "Running crash & leftover recovery..." => "正在恢复异常退出后残留的运行状态…",
+            "Inspecting runtime processes and adapters..." => "正在检查运行中的进程和网卡…",
+            "Running elevated topology check (UAC)..." => "正在以管理员权限检查网络拓扑…",
+            "Connecting to server and fetching device catalog..." => "正在连接服务器并获取设备配置列表…",
+            "Validating cached configuration and starting…" => "正在校验缓存配置并启动…",
+            "Fetching latest configuration and starting…" => "正在获取最新配置并启动…",
+            "Initializing runtime & verifying bridge path (UAC)..." => "正在以管理员权限初始化并验证桥接路径…",
+            "Initializing portable runtime..." => "正在初始化便携模式…",
+            "Stopping Forward (keeping WireGuard running)..." => "正在停止 Forward，WireGuard 将继续运行…",
+            "Stopping Forward and WireGuard..." => "正在停止 Forward 和 WireGuard…",
+            "Stopping WireGuard..." => "正在停止 WireGuard…",
+            "Starting WireGuard (elevation required)..." => "正在启动 WireGuard，需要管理员授权…",
+            "Removing Windows services and credentials..." => "正在移除 Windows 服务和凭据…",
+            "Stopping runtime and clearing saved credentials..." => "正在停止运行并清除已保存的凭据…",
+            "Requesting configuration reload from publisher…" => "正在向发布端请求重载配置…",
+            "Validating uplink path and applying settings..." => "正在验证上行路径并应用设置…",
+            "Scanning local network adapters and routes..." => "正在扫描本机网卡和路由…",
+            "Running elevated service preflight (UAC)..." => "正在以管理员权限检查服务…",
+            "Verifying package file integrity..." => "正在验证程序文件的完整性…",
+            "Scanning runtime mode..." => "正在检查运行模式…",
+            "Requesting TUN restart…" => "正在请求重启 TUN…",
+            "Updating capture retry limit…" => "正在更新系统接管的重试上限…",
+            "Check the target in the administrator dialog…" => "请在管理员对话框中核对操作目标…",
+            "Checking folder" => "正在检查目录…",
+            "Stopping portable runtime and restoring routes..." => "正在停止便携实例并恢复路由…",
+            "Stopping the portable runtime before switching…" => "正在停止便携实例，随后将切换模式…",
+            "Scanning Windows Service Mode state…" => "正在检查 Windows 服务模式状态…",
+            "Starting Forward with updated settings..." => "正在使用新设置启动 Forward…",
+            "No usable uplink found. Check network connection or run Elevated Check." => "未找到可用的上行网卡。请检查网络连接，或运行管理员检查。",
+            _ => {
+                if let Some(group) = label.strip_prefix("Switching node in `").and_then(|s| s.strip_suffix("`...")) {
+                    return format!("正在切换“{group}”中的节点…");
+                }
+                if let Some(action) = label.strip_prefix("Retrying `").and_then(|s| s.strip_suffix("`...")) {
+                    return format!("正在重试：{action}…");
+                }
+                if let Some(uplink) = label.strip_prefix("Ready · Uplink: ") {
+                    return format!("就绪 · 上行网卡：{uplink}");
+                }
+                if let Some(n) = label.strip_prefix("Found ").and_then(|s| s.strip_suffix(" usable uplink(s) — select one below.")) {
+                    return format!("找到 {n} 个可用的上行接口，请在下方选择。");
+                }
+                label
+            }
+        }.to_owned()
+    }
+
+    fn confirmation_copy(&self, action: &ConfirmAction, title: &str, desc: &str) -> (String, String) {
+        if !self.zh() { return (title.to_owned(), desc.to_owned()); }
+        match action {
+            ConfirmAction::StopWg => (
+                "停止 WireGuard 内网连接？".into(),
+                if self.service_mode {
+                    "系统会先停止 Forward，再停止 WireGuard。现有内网连接将中断。"
+                } else {
+                    "现有内网连接将中断。Forward 会继续运行，但会阻止新的内网请求。"
+                }.into(),
+            ),
+            ConfirmAction::ClearCredentials if self.service_mode => (
+                "移除服务和凭据？".into(),
+                "将移除 Interconn 的 Windows 服务和受保护的凭据，不影响其他目录。".into(),
+            ),
+            ConfirmAction::ClearCredentials => (
+                "清除已保存的凭据？".into(),
+                "将停止此便携实例，并清除 data/session.json 中保存的凭据。偏好设置会保留。".into(),
+            ),
+            ConfirmAction::SwitchToServiceMode => (
+                "切换到 Windows 服务模式？".into(),
+                "系统会先正常停止当前便携实例，再切换到 Windows 服务模式。".into(),
+            ),
+            ConfirmAction::Recover if self.service_mode => (
+                "恢复服务安装？".into(), "恢复 Windows 服务安装状态。Windows 可能要求管理员授权。".into()
+            ),
+            ConfirmAction::Recover => {
+                let prefix = "Windows may ask for administrator approval to recheck a leftover adapter. Only verified devices can be removed.\n";
+                let (prompt, summary) = match desc.strip_prefix(prefix) {
+                    Some(raw) => ("复查残留网卡时，Windows 可能要求管理员授权。只会移除已核实归属的设备。\n", raw),
+                    None => ("", desc),
+                };
+                let summary = match summary {
+                    "Inspect runtime-state.json for this folder only, stop verified leftover processes or owned capture adapters, and preserve preferences and credentials." =>
+                        "只检查当前目录的 runtime-state.json，停止已核实的残留进程或接管网卡，保留偏好设置和凭据。",
+                    raw => raw,
+                };
+                ("恢复此目录的运行状态？".into(), format!("{prompt}{summary}"))
+            }
+            ConfirmAction::Manual(target) => (
+                format!("{} · 风险自负", Self::manual_verb_zh(target)),
+                format!("{}\n此操作可能影响其他 VPN，导致断网、流量直连、远程访问中断或数据丢失，还可能需要重新安装或重启。操作不可撤销。请先尝试“全部停止”或在所属应用中停止。下一步需要管理员确认。", target.label),
+            ),
+        }
+    }
+
+    fn manual_verb_zh(target: &ManualTarget) -> &'static str {
+        match target.action {
+            model::ManualAction::Kill => "强制结束",
+            model::ManualAction::Remove => "强制移除",
+        }
+    }
+
     fn details_text(&self) -> &str {
         self.banner.as_ref().map_or("", |(_, _, body)| body)
     }
@@ -2632,17 +2728,17 @@ impl InterconnApp {
     fn view_dirty_bar(&self, p: Palette) -> Element<'_, Message> {
         container(
             row![
-                text("You have unapplied configuration changes.")
+                text(self.tr("You have unapplied configuration changes.", "有未应用的设置更改。"))
                     .size(13)
                     .color(p.text_primary),
                 horizontal_space(),
-                button(text("Discard").size(13))
+                motion::control(p, text(self.tr("Discard", "放弃更改")).size(13))
                     .padding(Padding::from([7, 14]))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::DiscardSettings),
-                button(text("Apply Settings").size(13))
+                motion::control(p, text(self.tr("Apply Settings", "应用设置")).size(13))
                     .padding(Padding::from([7, 16]))
-                    .style(theme::primary_btn(p))
+                    .primary().style(theme::primary_btn(p))
                     .on_press(Message::ApplySettings),
             ]
             .spacing(10)
@@ -2666,16 +2762,16 @@ impl InterconnApp {
 
         let heading = column![
             text(if self.connected_preview {
-                "Ready to Start Interconn"
+                self.tr("Ready to Start Interconn", "准备启动 Interconn")
             } else {
-                "Connect to Your Server"
+                self.tr("Connect to Your Server", "连接到服务器")
             })
             .size(22)
             .font(font_ui(Weight::Bold)),
             text(if self.connected_preview {
-                "Review detected topology and defaults, then launch with one click."
+                self.tr("Review detected topology and defaults, then launch with one click.", "请确认检测到的网络环境和默认设置，然后启动。")
             } else {
-                "Paste an interconn:// link or enter your server URL and device token (shared by Forward and WireGuard)."
+                self.tr("Paste an interconn:// link or enter your server URL and device token (shared by Forward and WireGuard).", "粘贴 interconn:// 链接，或输入服务器地址和设备令牌。Forward 与 WireGuard 共用此令牌。")
             })
             .size(13)
             .color(p.text_secondary),
@@ -2692,15 +2788,15 @@ impl InterconnApp {
                         p.success
                     }
                 )),
-                text(&self.preflight_summary)
+                text(self.operation_label(&self.preflight_summary))
                     .size(12)
                     .color(p.text_secondary)
                     .width(Length::Fill),
-                button(text("Rescan").size(12))
+                motion::control(p, text(self.tr("Rescan", "重新扫描")).size(12))
                     .padding(Padding::from([4, 10]))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::RescanUplinks),
-                button(text("Elevated Check").size(12))
+                motion::control(p, text(self.tr("Elevated Check", "管理员检查")).size(12))
                     .padding(Padding::from([4, 10]))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::ElevatedCheck),
@@ -2715,23 +2811,23 @@ impl InterconnApp {
         let step_card: Element<'_, Message> = if !self.connected_preview {
             let mut card_col = column![
                 column![
-                    text("Server URL or Connection String").size(13).color(p.text_primary),
-                    text_input("interconn://... or https://your-server.example", &self.api_input)
+                    text(self.tr("Server URL or Connection String", "服务器地址或连接字符串")).size(13).color(p.text_primary),
+                    text_input(self.tr("interconn://... or https://your-server.example", "interconn://… 或 https://your-server.example"), &self.api_input)
                         .on_input(Message::ApiChanged)
                         .padding(10)
                         .style(theme::input_style(p)),
                 ]
                 .spacing(6),
                 column![
-                    text("Device Token").size(13).color(p.text_primary),
+                    text(self.tr("Device Token", "设备令牌")).size(13).color(p.text_primary),
                     row![
-                        text_input("Leave blank when using an interconn:// link", &self.token_input)
+                        text_input(self.tr("Leave blank when using an interconn:// link", "使用 interconn:// 链接时请留空"), &self.token_input)
                             .secure(!self.show_token)
                             .on_input(Message::TokenChanged)
                             .padding(10)
                             .style(theme::input_style(p))
                             .width(Length::Fill),
-                        button(text(if self.show_token { "Hide" } else { "Show" }).size(12))
+                        motion::control(p, text(if self.show_token { self.tr("Hide", "隐藏") } else { self.tr("Show", "显示") }).size(12))
                             .padding(Padding::from([10, 12]))
                             .style(theme::secondary_btn(p))
                             .on_press(Message::ToggleShowToken),
@@ -2747,13 +2843,13 @@ impl InterconnApp {
             {
                 card_col = card_col.push(
                     column![
-                        text("Network Uplink").size(13).color(p.text_primary),
+                        text(self.tr("Network Uplink", "上行网卡")).size(13).color(p.text_primary),
                         pick_list(
                             self.candidates.clone(),
                             self.selected_uplink.clone(),
                             Message::UplinkSelected,
                         )
-                        .placeholder("Select uplink adapter...")
+                        .placeholder(self.tr("Select uplink adapter...", "请选择上行网卡…"))
                         .text_shaping(iced::widget::text::Shaping::Advanced)
                         .width(Length::Fill)
                         .padding(9)
@@ -2765,7 +2861,8 @@ impl InterconnApp {
 
             if self.service_mode {
                 card_col = card_col.push(
-                    checkbox("Adopt previously registered Windows services", self.adopt_legacy)
+                    checkbox(self.tr("Adopt previously registered Windows services", "接管已注册的 Windows 服务"), self.adopt_legacy).style(theme::check(p))
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
                         .on_toggle(Message::AdoptLegacyToggled)
                         .size(16)
                         .text_size(13),
@@ -2775,16 +2872,16 @@ impl InterconnApp {
             let mut footer = row![].spacing(10).align_y(Alignment::Center);
             if self.installed {
                 footer = footer.push(
-                    button(text("Cancel").size(13))
+                    motion::control(p, text(self.tr("Cancel", "取消")).size(13))
                         .padding(Padding::from([9, 16]))
                         .style(theme::secondary_btn(p))
                         .on_press(Message::CancelCredentialsEdit),
                 );
             }
             footer = footer.push(horizontal_space());
-            let mut connect_btn = button(text("Connect & Verify ->").size(13))
+            let mut connect_btn = motion::control(p, text(self.tr("Connect & Verify ->", "连接并验证 →")).size(13))
                 .padding(Padding::from([10, 20]))
-                .style(theme::primary_btn(p));
+                .primary().style(theme::primary_btn(p));
             if self.busy_label.is_none() && !self.api_input.trim().is_empty() {
                 connect_btn = connect_btn.on_press(Message::ConnectClicked);
             }
@@ -2800,22 +2897,22 @@ impl InterconnApp {
             // Step 2: Clean Ready-to-Start Summary Card
             let summary_card = column![
                 row![
-                    text("Device").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(self.tr("Device", "设备")).size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
                     text(&self.device_name).size(13).font(font_ui(Weight::Semibold)),
                 ]
                 .align_y(Alignment::Center),
                 row![
                     text("WireGuard").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
                     text(if self.wg_configured {
-                        "Configured — starts automatically with shared token"
+                        self.tr("Configured — starts automatically with shared token", "已配置，将使用共用令牌自动启动")
                     } else {
-                        "Not configured for this device"
+                        self.tr("Not applicable · no tunnel assigned", "不适用 · 此设备未分配隧道")
                     })
                     .size(13),
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text("Profile").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(self.tr("Profile", "配置方案")).size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
                     pick_list(
                         self.available_profiles.clone(),
                         Some(self.selected_profile.clone()),
@@ -2828,13 +2925,13 @@ impl InterconnApp {
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text("Uplink").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(self.tr("Uplink", "上行网卡")).size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
                     pick_list(
                         self.candidates.clone(),
                         self.selected_uplink.clone(),
                         Message::UplinkSelected,
                     )
-                    .placeholder("Select uplink...")
+                    .placeholder(self.tr("Select uplink...", "请选择上行网卡…"))
                     .text_shaping(iced::widget::text::Shaping::Advanced)
                     .width(Length::Fill)
                     .padding(8)
@@ -2842,13 +2939,14 @@ impl InterconnApp {
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text("System Capture").size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
+                    text(self.tr("System Capture", "系统接管")).size(13).color(p.text_secondary).width(Length::Fixed(130.0)),
                     column![
-                        checkbox("Enable TUN system-wide capture (requires UAC)", self.tun_capture)
+                        checkbox(self.tr("Enable TUN system-wide capture (requires UAC)", "启用 TUN 接管系统流量（需管理员授权）"), self.tun_capture).style(theme::check(p))
+                    .text_shaping(iced::widget::text::Shaping::Advanced)
                             .on_toggle(Message::TunToggled)
                             .size(16)
                             .text_size(13),
-                        text("Local HTTP/SOCKS5 proxy on 127.0.0.1:10808 stays active in both modes.")
+                        text(self.tr("Local HTTP/SOCKS5 proxy on 127.0.0.1:10808 stays active in both modes.", "无论是否接管，本地 HTTP/SOCKS5 代理均监听 127.0.0.1:10808。"))
                             .size(11)
                             .color(p.text_muted),
                     ]
@@ -2857,15 +2955,15 @@ impl InterconnApp {
                 .align_y(Alignment::Start),
                 Space::with_height(6),
                 row![
-                    button(text("<- Back").size(13))
+                    motion::control(p, text(self.tr("<- Back", "← 返回")).size(13))
                         .padding(Padding::from([9, 16]))
                         .style(theme::secondary_btn(p))
                         .on_press(Message::ChangeCredentialsClicked),
                     horizontal_space(),
                     {
-                        let mut start_btn = button(text("Start Interconn").size(14))
+                        let mut start_btn = motion::control(p, text(self.tr("Start Interconn", "启动 Interconn")).size(14))
                             .padding(Padding::from([10, 24]))
-                            .style(theme::primary_btn(p));
+                            .primary().style(theme::primary_btn(p));
                         if self.busy_label.is_none() && self.selected_uplink.is_some() {
                             start_btn = start_btn.on_press(Message::StartPrimary(Launch::Latest));
                         }
@@ -2914,409 +3012,171 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     // PAGE 1: DASHBOARD (Clean Happy Path Control Center)
     // -------------------------------------------------------------------------
-    fn reload_controls(&self, p: Palette, reloading: bool) -> Element<'_, Message> {
-        let btn = |label: &'static str, route| {
-            let b = button(text(label).size(12))
-                .padding(Padding::from([7, 12]))
-                .style(theme::secondary_btn(p));
-            if self.busy_label.is_none() && !reloading && (self.forward_running || self.wg_running)
-            {
-                b.on_press(Message::ReloadConfig(route))
-            } else {
-                b
-            }
-        };
-        if !self.forward_running {
-            return btn("Reload WG", Reload::Legacy).into();
-        }
-        column![
-            btn(
-                if reloading {
-                    "Reloading…"
-                } else {
-                    "Reload via Current Config"
-                },
-                Reload::Current
-            ),
-            btn("Direct Reload", Reload::Direct)
-        ]
-        .spacing(4)
-        .into()
-    }
 
     fn view_dashboard(&self, p: Palette) -> Element<'_, Message> {
-        let (state_label, state_color) = self.forward_label(p);
-        // State-driven primary CTA (never mix Start with 3 Stops!)
-        let mut primary_controls = row![].spacing(8).align_y(Alignment::Center);
-        let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress)
-            || self.wg_refresh.as_ref().is_some_and(|r| r.in_progress);
-        // Never derive actions from the last good sample during outage.
-        let uncertain = !self.service_mode && matches!(self.forward_state,
-            ForwardState::Unknown | ForwardState::Checking);
-        if !uncertain && (self.forward_running || self.wg_running) {
-            primary_controls = primary_controls.push(self.reload_controls(p, reloading));
-        }
-        if uncertain {
-            let mut stop = button(text("Stop All").size(13))
-                .padding(Padding::from([9, 14]))
-                .style(theme::danger_btn(p, false));
-            if self.busy_label.is_none() {
-                stop = stop.on_press(Message::StopAll);
-            }
-            primary_controls = primary_controls.push(stop);
-        } else if self.forward_running {
-            let mut stop_btn = button(text(if self.wg_running {
-                "Stop Forward (Keep WG)"
-            } else {
-                "Stop"
-            }).size(13))
-            .padding(Padding::from([9, 16]))
-            .style(theme::secondary_btn(p));
-            if self.busy_label.is_none() {
-                stop_btn = stop_btn.on_press(Message::StopForwardKeepWg);
-            }
-            primary_controls = primary_controls.push(stop_btn);
+        iced::widget::responsive(move |size| {
+            theme::with_language(p.zh, || self.dashboard_body(p, size))
+        }).into()
+    }
 
-            if self.wg_running {
-                let mut stop_all = button(text("Stop All").size(13))
-                    .padding(Padding::from([9, 14]))
-                    .style(theme::danger_btn(p, false));
-                if self.busy_label.is_none() {
-                    stop_all = stop_all.on_press(Message::StopAll);
-                }
-                primary_controls = primary_controls.push(stop_all);
-            }
-        } else {
-            let has_cache = self.cache_saved_ms.is_some();
-            let start = |title: &'static str, mode: Launch, primary: bool| {
-                let b = button(text(title).size(13)).padding(Padding::from([9, 14]));
-                let b = if primary {
-                    b.style(theme::primary_btn(p))
-                } else {
-                    b.style(theme::secondary_btn(p))
-                };
-                if self.busy_label.is_none()
-                    && (mode == Launch::Latest
-                        || (self.installed && !self.connected_preview && (has_cache || self.dirty)))
-                {
-                    b.on_press(Message::StartPrimary(mode))
-                } else {
-                    b
-                }
-            };
-            let latest = start("Start with Latest Config", Launch::Latest, !has_cache);
-            let cached = start("Start with Cached Config", Launch::Cached, has_cache);
-            let actions = if has_cache {
-                column![cached, latest]
-            } else {
-                column![latest, cached]
-            };
-            primary_controls = primary_controls.push(actions.spacing(4));
-        }
+    fn dashboard_body(&self, p: Palette, size: Size) -> Element<'_, Message> {
+        let uncertain = matches!(self.forward_state, ForwardState::Unknown | ForwardState::Checking);
+        let dual = !uncertain && matches!(self.tunnel, model::Tunnel::Running | model::Tunnel::Stopped);
+        let gap = p.skin.map_or(12., |s| s.gap);
+        let roles = self.component_cards(p, gap, dual, uncertain, size.width);
 
         let uplink_short = self
             .selected_uplink
             .as_ref()
             .map(UplinkCandidate::compact_label)
-            .unwrap_or_else(|| "Not selected".into());
+            .unwrap_or_else(|| self.tr("Not selected", "未选择").into());
 
-        let mut hero_col = column![
-            row![
-                column![
-                    row![
-                        container(Space::new(10, 10)).style(theme::status_dot(state_color)),
-                        text(state_label).size(16).font(font_ui(Weight::Bold)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(format!("Uplink: {uplink_short}"))
-                        .size(12)
-                        .color(p.text_secondary),
-                    {
-                        let (line, color) = match self.forward_refresh.as_ref().filter(|_| self.forward_running) {
-                            Some(r) => {
-                                let c = match r.outcome.as_str() {
-                                    "offline_fallback" | "restart_required" => p.warning,
-                                    "failed" => p.danger,
-                                    "applied" => p.success,
-                                    _ => p.text_muted,
-                                };
-                                (format!("Config: {}", r.summary()), c)
-                            }
-                            None => {
-                                let interval_label = validate_refresh_interval_input(&self.refresh_interval)
-                                    .map(format_interval_short)
-                                    .unwrap_or_else(|_| "Invalid interval".into());
-                                (
-                                    format!(
-                                        "{} · Refresh: {} · {}",
-                                        if self.dirty {
-                                            "Cache checked on start".into()
-                                        } else {
-                                            cache_age(self.cache_saved_ms, now_epoch_ms())
-                                        },
-                                        self.refresh_route.short_label(),
-                                        interval_label
-                                    ),
-                                    p.text_muted,
-                                )
-                            }
-                        };
-                        text(line).size(11).color(color)
-                    },
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                primary_controls,
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            container(Space::with_height(1))
-                .width(Length::Fill)
-                .style(theme::divider_line(p)),
-            row![
-                row![
-                    text("Profile").size(12).color(p.text_secondary),
-                    pick_list(
-                        self.available_profiles.clone(),
-                        Some(self.selected_profile.clone()),
-                        Message::ProfileSelected,
-                    )
-                    .text_shaping(iced::widget::text::Shaping::Advanced)
-                    .padding(Padding::from([6, 10]))
-                    .text_size(13)
-                    .style(theme::pick_style(p)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                Space::with_width(12),
-                checkbox("TUN System Capture", self.tun_capture)
-                    .on_toggle(Message::TunToggled)
-                    .size(16)
-                    .text_size(13),
-                horizontal_space(),
-                text(format!(
-                    "Proxy: {}:{}",
-                    self.active_listen_addr, self.active_port
-                ))
-                .size(12)
-                .font(self.mono_font.font())
+        let interval = validate_refresh_interval_input(&self.refresh_interval)
+            .map(|secs| match secs {
+                _ if !self.zh() => format_interval_short(secs),
+                0 => "手动".into(),
+                n if n % 3600 == 0 => format!("{} 小时", n / 3600),
+                n if n % 60 == 0 => format!("{} 分钟", n / 60),
+                n => format!("{n} 秒"),
+            })
+            .unwrap_or_else(|_| self.tr("Invalid interval", "间隔无效").into());
+        let show_stop_all = self.forward_running && self.wg_running && !uncertain;
+        let proxy = format!("{}:{}", self.active_listen_addr, self.active_port);
+        let wide = size.width >= (if show_stop_all { 864. } else { 776. })
+            + proxy.len().saturating_sub(16) as f32 * 8.;
+        let mut quick = row![
+            text(self.tr("Profile", "配置方案")).size(13).font(font_ui(Weight::Medium))
                 .color(p.text_secondary),
-                button(text("Copy URL").size(12))
-                    .padding(Padding::from([5, 10]))
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::CopyProxyUrl),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(12);
-
-        if self.wg_configured {
-            let wg_dot = if uncertain { p.warning } else if self.wg_running {
-                p.success
-            } else {
-                p.text_muted
-            };
-            let mut wg_btn = button(text(if uncertain { "Checking…" } else if self.wg_running {
-                "Stop WireGuard"
-            } else {
-                "Start WireGuard"
-            }).size(12))
-            .padding(Padding::from([6, 12]));
-            wg_btn = if self.wg_running {
-                wg_btn.style(theme::secondary_btn(p))
-            } else {
-                wg_btn.style(theme::primary_btn(p))
-            };
-            if !uncertain && self.busy_label.is_none() {
-                wg_btn = wg_btn.on_press(Message::ToggleWg);
-            }
-            hero_col = hero_col
-                .push(
-                    container(Space::with_height(1))
-                        .width(Length::Fill)
-                        .style(theme::divider_line(p)),
-                )
-                .push(
-                    row![
-                        container(Space::new(8, 8)).style(theme::status_dot(wg_dot)),
-                        text("WireGuard Intranet").size(13).font(font_ui(Weight::Medium)),
-                        text(if uncertain { "Status unconfirmed".into() } else if self.wg_running {
-                            match self.wg_refresh.as_ref() {
-                                Some(r) if !r.revision.is_empty() => format!(
-                                    "Running · stays up when stopping Forward · {}",
-                                    r.summary()
-                                ),
-                                _ => "Running · stays up when stopping Forward".into(),
-                            }
-                        } else {
-                            "Stopped".into()
-                        })
-                        .size(12)
-                        .color(p.text_secondary),
-                        horizontal_space(),
-                        wg_btn,
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
-        }
-
-        let hero_card = container(hero_col)
-            .width(Length::Fill)
-            .padding(14)
-            .style(theme::card_container(p));
-
-        // 3 Real-Time Metric Cards (Inter SemiBold: clean tabular digits, zero dot gap!)
-        let metric_card = |label: &'static str, big: String, sub: String, accent: Color| {
-            container(
-                column![
-                    row![
-                        container(Space::new(7, 7)).style(theme::status_dot(accent)),
-                        text(label).size(12).color(p.text_secondary),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    text(big)
-                        .size(20)
-                        .font(font_ui(Weight::Semibold))
-                        .color(p.text_primary),
-                    text(sub).size(11).color(p.text_muted),
-                ]
-                .spacing(3),
+            pick_list(
+                self.available_profiles.clone(),
+                Some(self.selected_profile.clone()),
+                Message::ProfileSelected,
             )
-            .width(Length::Fill)
-            .padding(12)
-            .style(theme::card_container(p))
-        };
-
-        let kpi_row = row![
-            metric_card(
-                "Download",
-                self.displayed_rate(self.current_down_rate),
-                format!("Total: {}", format_bytes(self.traffic.download_bytes)),
-                p.primary,
-            ),
-            metric_card(
-                "Upload",
-                self.displayed_rate(self.current_up_rate),
-                format!("Total: {}", format_bytes(self.traffic.upload_bytes)),
-                p.success,
-            ),
-            metric_card(
-                "Connections",
-                format!("{}", self.traffic.active_connections),
-                format!("{} total sessions", self.traffic.total_connections),
-                p.warning,
-            ),
-        ]
-        .spacing(12);
-
-        // Live Throughput Mini-Chart
-        let chart_card = container(
-            column![
-                row![
-                    text("Live Throughput").size(13).font(font_ui(Weight::Semibold)),
-                    horizontal_space(),
-                    row![
-                        self.throughput_legend(p),
-                        Space::with_width(10),
-                        button(text("View Connections ->").size(12))
-                            .padding(Padding::from([4, 10]))
-                            .style(theme::secondary_btn(p))
-                            .on_press(Message::Navigate(NavPage::Traffic)),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                ]
-                .align_y(Alignment::Center),
-                self.throughput_plot(p, CHART_HEIGHT),
-            ]
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(14)
-        .style(theme::card_container(p));
-
-        // Quick Selector Overview
-        let mut quick_nodes = column![
-            row![
-                text("Active Selectors").size(13).font(font_ui(Weight::Semibold)),
-                horizontal_space(),
-                button(text("All Proxies ->").size(12))
-                    .padding(Padding::from([4, 10]))
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::Navigate(NavPage::Proxies)),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(8);
-
-        if let Some(ref nodes) = self.nodes {
-            for (gname, group) in nodes.ordered().take(4) {
-                let resolved = nodes.resolve_label(&group.selected);
-                let gclone = gname.clone();
-                quick_nodes = quick_nodes.push(
-                    button(
-                        row![
-                            text(group.label(gname)).size(13).font(font_ui(Weight::Medium)),
-                            horizontal_space(),
-                            text(resolved).size(13).color(p.primary),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding(Padding::from([7, 12]))
-                    .style(theme::node_card_btn(p, false))
-                    .on_press(Message::OpenProxyGroup(gclone)),
-                );
-            }
+            .font(theme::latin(Weight::Medium))
+            .text_shaping(iced::widget::text::Shaping::Advanced)
+            .padding([6, 10])
+            .text_size(13)
+            .style(theme::pick_style(p)),
+        ].spacing(12).align_y(Alignment::Center);
+        if wide {
+            quick = quick.push(container(Space::new(1, 16)).style(theme::divider_line(p)));
         } else {
-            quick_nodes = quick_nodes.push(
-                text(if self.forward_running {
-                    "Loading selector groups..."
-                } else {
-                    "Start Interconn to inspect and switch proxy nodes."
-                })
-                .size(12)
-                .color(p.text_muted),
+            quick = quick.push(horizontal_space());
+        }
+        quick = quick.push(
+            checkbox(self.tr("TUN capture", "TUN 接管"), self.tun_capture)
+                .style(theme::check(p))
+                .font(font_ui(Weight::Medium))
+                .text_shaping(iced::widget::text::Shaping::Advanced)
+                .on_toggle(Message::TunToggled)
+                .size(16)
+                .text_size(13)
+        );
+        if show_stop_all {
+            quick = quick.push(
+                motion::control(p, text(self.tr("Stop all", "全部停止")).size(13).font(font_ui(Weight::Medium)))
+                    .padding([6, 12])
+                    .style(theme::danger_btn(p, false))
+                    .on_press_maybe(self.busy_label.is_none().then_some(Message::StopAll)),
             );
         }
-
-        let quick_card = container(quick_nodes)
-            .width(Length::Fill)
-            .padding(14)
-            .style(theme::card_container(p));
-
-        // Pin Hero Card at top so Running status & primary Start/Stop buttons NEVER scroll out of sight.
-        column![
-            hero_card,
-            scrollable(
-                column![kpi_row, chart_card, quick_card]
-                    .spacing(10)
-                    .padding(Padding { top: 0.0, right: 0.0, bottom: 16.0, left: 0.0 }),
+        let details = format!(
+            "{}: {}\n{}: {}   ·   {}",
+            self.tr("Uplink", "上行网卡"),
+            uplink_short,
+            self.tr("Auto-refresh", "刷新间隔"),
+            interval,
+            if self.zh() {
+                match self.refresh_route {
+                    RefreshRouteChoice::Uplink => "上行网卡（绕过 TUN）",
+                    RefreshRouteChoice::System => "系统路由（经 TUN）",
+                    RefreshRouteChoice::Current => "当前配置",
+                    RefreshRouteChoice::CurrentThenDirect => "当前配置 → 直连",
+                }
+            } else {
+                self.refresh_route.short_label()
+            }
+        );
+        let network = iced::widget::tooltip(
+            telemetry::link(p, "Network settings", NavPage::Settings),
+            text(details).size(13),
+            iced::widget::tooltip::Position::Bottom,
+        ).style(theme::card_container(p)).gap(4).padding(10).snap_within_viewport(true);
+        let mut address = row![
+            text(self.tr("Proxy", "代理")).size(13).color(p.text_secondary),
+            text(proxy).size(13).font(theme::latin(Weight::Semibold)),
+            motion::control(
+                p, text(self.tr("Copy URL", "复制地址")).size(12).font(font_ui(Weight::Medium))
+                    .wrapping(iced::widget::text::Wrapping::None)
             )
-            .height(Length::Fill)
-            .direction(theme::overlay_v_direction())
-            .style(theme::overlay_scrollable(p)),
-        ]
-        .spacing(12)
-        .height(Length::Fill)
-        .into()
+            .padding([5, 10])
+            .style(theme::secondary_btn(p))
+            .on_press(Message::CopyProxyUrl)
+        ].spacing(10).align_y(Alignment::Center);
+        if !wide {
+            address = address.push(horizontal_space());
+        }
+        address = address.push(network);
+        let mut settings = if wide {
+            column![quick.push(horizontal_space()).push(address)]
+        } else {
+            column![quick, container(Space::new(Length::Fill, 1)).style(theme::divider_line(p)), address]
+        }.spacing(9);
+        if !dual {
+            settings = settings.push(self.tunnel_line(p));
+        }
+        let quick_card = container(settings)
+            .width(Length::Fill)
+            .padding([10, if wide { 21 } else { 14 }])
+            .style(theme::card_container(p));
+        let mut fixed = column![].spacing(gap);
+        let mut flow = column![].spacing(gap);
+        // Expanded diagnostics may leave too little room for a pinned header.
+        if size.height >= 300. {
+            fixed = fixed.push(roles);
+        } else {
+            flow = flow.push(roles);
+        }
+        flow = flow.push(quick_card).padding(Padding {
+            bottom: 16.,
+            ..Padding::ZERO
+        });
+        if self.forward_running && !uncertain {
+            flow = flow
+                .push(self.traffic_card(p, true))
+                .push(self.selectors_card(p));
+        } else {
+            let hint = if uncertain {
+                self.tr("Waiting for Forward status.", "正在确认 Forward 状态。")
+            } else if self.tunnel == model::Tunnel::Stopped {
+                self.tr("Forward starts WireGuard first. Use the right card for the tunnel alone.", "启动 Forward 时会先启动 WireGuard。只需隧道时，请在右侧启动。")
+            } else if self.cache_saved_ms.is_some() {
+                self.tr("Choose a source, then start Forward.", "选择启动来源后，点击启动。")
+            } else {
+                self.tr("Start Forward to see live traffic and active selectors.", "启动 Forward 后可查看实时流量和当前选择组。")
+            };
+            flow = flow.push(
+                row![
+                    container(Space::new(5, 5)).style(theme::solid(p.text_secondary)),
+                    text(hint).size(13).color(p.text_secondary)
+                ].spacing(8).align_y(Alignment::Center)
+            );
+        }
+        fixed.push(
+            scrollable(flow)
+                .height(Length::Fill)
+                .direction(theme::overlay_v_direction())
+                .style(theme::overlay_scrollable(p))
+        ).height(Length::Fill).into()
     }
 
     // -------------------------------------------------------------------------
     // PAGE 2: PROXIES (sing-box / Clash Card Grid)
     // -------------------------------------------------------------------------
     fn view_proxies(&self, p: Palette) -> Element<'_, Message> {
-        let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress);
-        let reload_btn = self.reload_controls(p, reloading);
         let header = row![
-            text("Proxies").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
-            reload_btn,
-            text_input("Search nodes...", &self.proxy_search)
+            text_input(self.tr("Search nodes...", "搜索节点…"), &self.proxy_search)
                 .on_input(Message::ProxySearchChanged)
                 .padding(8)
                 .width(Length::Fixed(240.0))
@@ -3330,9 +3190,9 @@ impl InterconnApp {
                 header,
                 container(
                     text(if self.forward_running {
-                        "Fetching selector groups from Forward..."
+                        self.tr("Fetching selector groups from Forward...", "正在从 Forward 读取选择组…")
                     } else {
-                        "Forward is stopped. Start Interconn on the Dashboard to manage nodes."
+                        self.tr("Forward is stopped. Start Interconn on the Dashboard to manage nodes.", "Forward 已停止。请到概览页启动 Interconn，再管理代理节点。")
                     })
                     .size(13)
                     .color(p.text_secondary),
@@ -3350,7 +3210,11 @@ impl InterconnApp {
         for (gname, group) in nodes.ordered() {
             let active = *gname == self.selected_group;
             group_pills = group_pills.push(
-                button(text(group.label(gname)).size(13))
+                motion::control(p, text(if self.zh() && !group.referenced {
+                    format!("{gname} · 未引用")
+                } else {
+                    group.label(gname)
+                }).size(13))
                     .padding(Padding::from([6, 14]))
                     .style(theme::filter_pill_btn(p, active))
                     .on_press(Message::SelectProxyGroup(gname.clone())),
@@ -3371,9 +3235,9 @@ impl InterconnApp {
                 container(
                     row![
                         text(if group.referenced {
-                            "Selected Path"
+                            self.tr("Selected Path", "当前路径")
                         } else {
-                            "Preselected · no route uses this group"
+                            self.tr("Preselected · no route uses this group", "已预选 · 暂无路由使用此组")
                         })
                         .size(12)
                         .color(p.text_secondary),
@@ -3414,7 +3278,12 @@ impl InterconnApp {
                 let mut r = Row::new().spacing(10).width(Length::Fill);
                 for &m in chunk {
                     let is_selected = *m == group.selected;
-                    let (title, sub) = nodes.leaf_title(m);
+                    let (mut title, sub) = nodes.leaf_title(m);
+                    if self.zh() && sub.is_some() {
+                        if let Some(name) = m["group"].as_str() {
+                            title = format!("选择组：{name}");
+                        }
+                    }
                     let mut card_inner = column![row![
                         text(truncate_display(&title, 34))
                             .size(13)
@@ -3425,7 +3294,7 @@ impl InterconnApp {
                                 Weight::Normal
                             }))
                             .width(Length::Fill),
-                        text(if is_selected { "Active" } else { "" })
+                        text(if is_selected { self.tr("Active", "已选中") } else { "" })
                             .size(11)
                             .wrapping(iced::widget::text::Wrapping::None)
                             .color(p.primary),
@@ -3440,7 +3309,7 @@ impl InterconnApp {
                                 .color(p.text_muted),
                         );
                     }
-                    let btn = button(card_inner)
+                    let btn = motion::control(p, card_inner)
                         .width(Length::Fill)
                         .height(Length::Fixed(PROXY_CARD_HEIGHT))
                         .padding(14)
@@ -3486,9 +3355,14 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_traffic(&self, p: Palette) -> Element<'_, Message> {
         let header = row![
-            text("Traffic & Connections").size(20).font(font_ui(Weight::Bold)),
-            horizontal_space(),
-            text_input("Filter host, route, or process...", &self.traffic_search)
+            text(format!(
+                "{} {} / {} {}   ·   {} {}   /   {} {}",
+                self.traffic.active_connections, self.tr("active", "活跃"),
+                self.traffic.total_connections, self.tr("total", "总计"),
+                format_bytes(self.traffic.download_bytes), self.tr("down", "下载"),
+                format_bytes(self.traffic.upload_bytes), self.tr("up", "上传")
+            )).size(13).width(Length::Fill),
+            text_input(self.tr("Filter host, route, or process...", "筛选目标、路由或进程…"), &self.traffic_search)
                 .on_input(Message::TrafficSearchChanged)
                 .padding(8)
                 .width(Length::Fixed(240.0))
@@ -3496,68 +3370,18 @@ impl InterconnApp {
         ]
         .align_y(Alignment::Center);
 
-        let stat = |label: &'static str, val: String, color: Color| {
-            container(
-                column![
-                    text(label).size(11).color(p.text_secondary),
-                    text(val).size(17).font(font_ui(Weight::Semibold)).color(color),
-                ]
-                .spacing(3),
-            )
-            .width(Length::Fill)
-            .padding(12)
-            .style(theme::card_container(p))
-        };
-
-        let kpis = row![
-            stat("Download Speed", self.displayed_rate(self.current_down_rate), p.primary),
-            stat("Upload Speed", self.displayed_rate(self.current_up_rate), p.success),
-            stat(
-                "Total Transfer",
-                format!(
-                    "{} / {}",
-                    format_bytes(self.traffic.download_bytes),
-                    format_bytes(self.traffic.upload_bytes)
-                ),
-                p.text_primary,
-            ),
-            stat(
-                "Active / Total",
-                format!(
-                    "{} / {}",
-                    self.traffic.active_connections, self.traffic.total_connections
-                ),
-                p.warning,
-            ),
-        ]
-        .spacing(10);
-
-        let chart_card = container(
-            column![
-                row![
-                    text("Throughput (60s window)").size(13).font(font_ui(Weight::Semibold)),
-                    horizontal_space(),
-                    self.throughput_legend(p),
-                ]
-                .align_y(Alignment::Center),
-                self.throughput_plot(p, CHART_HEIGHT),
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding(14)
-        .style(theme::card_container(p));
+        let chart_card = self.traffic_card(p, false);
 
         let filter_row = row![
-            button(text("All").size(12))
+            motion::control(p, text(self.tr("All", "全部")).size(12))
                 .padding(Padding::from([5, 12]))
                 .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::All))
                 .on_press(Message::TrafficFilterChanged(TrafficFilter::All)),
-            button(text("Active").size(12))
+            motion::control(p, text(self.tr("Active", "活跃")).size(12))
                 .padding(Padding::from([5, 12]))
                 .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::Active))
                 .on_press(Message::TrafficFilterChanged(TrafficFilter::Active)),
-            button(text("Closed").size(12))
+            motion::control(p, text(self.tr("Closed", "已关闭")).size(12))
                 .padding(Padding::from([5, 12]))
                 .style(theme::filter_pill_btn(p, self.traffic_filter == TrafficFilter::Closed))
                 .on_press(Message::TrafficFilterChanged(TrafficFilter::Closed)),
@@ -3567,13 +3391,13 @@ impl InterconnApp {
         let mut table = Column::new().spacing(4);
         table = table.push(
             row![
-                text("State").size(11).color(p.text_muted).width(Length::Fixed(50.0)),
-                text("Process").size(11).color(p.text_muted).width(Length::FillPortion(2)),
-                text("Destination").size(11).color(p.text_muted).width(Length::FillPortion(4)),
-                text("Route").size(11).color(p.text_muted).width(Length::FillPortion(3)),
-                text("In").size(11).color(p.text_muted).width(Length::Fixed(52.0)),
-                text("Down / Up").size(11).color(p.text_muted).width(Length::Fixed(116.0)),
-                text("Time").size(11).color(p.text_muted).width(Length::Fixed(50.0)),
+                text(self.tr("State", "状态")).size(11).color(p.text_muted).width(Length::Fixed(50.0)),
+                text(self.tr("Process", "进程")).size(11).color(p.text_muted).width(Length::FillPortion(2)),
+                text(self.tr("Destination", "目标地址")).size(11).color(p.text_muted).width(Length::FillPortion(4)),
+                text(self.tr("Route", "路由")).size(11).color(p.text_muted).width(Length::FillPortion(3)),
+                text(self.tr("In", "入站")).size(11).color(p.text_muted).width(Length::Fixed(52.0)),
+                text(self.tr("Down / Up", "下载 / 上传")).size(11).color(p.text_muted).width(Length::Fixed(116.0)),
+                text(self.tr("Time", "时长")).size(11).color(p.text_muted).width(Length::Fixed(50.0)),
             ]
             .spacing(6)
             .padding(Padding::from([4, 8])),
@@ -3592,7 +3416,7 @@ impl InterconnApp {
         if filtered.is_empty() {
             chunks_col = chunks_col.push(
                 container(
-                    text("No connections recorded yet. Traffic through HTTP/SOCKS5 or TUN appears here live.")
+                    text(self.tr("No connections recorded yet. Traffic through HTTP/SOCKS5 or TUN appears here live.", "暂无连接记录。通过 HTTP、SOCKS5 或 TUN 的连接会实时显示在这里。"))
                         .size(12)
                         .color(p.text_muted),
                 )
@@ -3606,7 +3430,7 @@ impl InterconnApp {
                     .map(|(index, route_label)| (&self.traffic.connections[*index], route_label.as_str()))
                     .collect();
                 let chunk_view = lazy(
-                    (chunk_start, items, mono.key(), dark),
+                    (chunk_start, items, mono.key(), (dark, p.zh)),
                     move |(_, entries, _, _)| -> Element<'static, Message> {
                         let font = mono.font();
                         let mut col = Column::new().width(Length::Fill);
@@ -3623,7 +3447,7 @@ impl InterconnApp {
                             };
                             let (proc_display, proc_color, proc_full) = match c.process.as_deref() {
                                 Some(name) => (truncate_display(name, 16), p.text_primary, name),
-                                None => ("null".to_owned(), p.text_muted, "null"),
+                                None => (crate::i18n::pick(p.zh, "null", "未知").to_owned(), p.text_muted, "null"),
                             };
                             let copy_line = format!(
                                 "{} {} process={} dest={} route={} down={} up={} time={}",
@@ -3636,8 +3460,19 @@ impl InterconnApp {
                                 format_bytes(c.up),
                                 format_duration_ms(c.elapsed_ms),
                             );
+                            let state = match (p.zh, c.state.as_str()) {
+                                (true, "active") => "活跃",
+                                (true, "closed") => "已关闭",
+                                (true, "error") => "错误",
+                                (_, other) => other,
+                            };
+                            let shown_route = match (p.zh, c.route.as_str()) {
+                                (true, "direct") => "直连",
+                                (true, "reject") => "已拦截",
+                                _ => *route_label,
+                            };
                             let row_view = row![
-                                text(c.state.clone())
+                                text(state.to_owned())
                                     .size(11)
                                     .wrapping(iced::widget::text::Wrapping::None)
                                     .color(st_color)
@@ -3652,12 +3487,16 @@ impl InterconnApp {
                                     .wrapping(iced::widget::text::Wrapping::None)
                                     .font(font)
                                     .width(Length::FillPortion(4)),
-                                text(truncate_display(route_label, 22))
+                                text(truncate_display(shown_route, 22))
                                     .size(11.5)
                                     .wrapping(iced::widget::text::Wrapping::None)
                                     .color(p.primary)
                                     .width(Length::FillPortion(3)),
-                                text(c.inbound.clone())
+                                text(if p.zh && c.inbound == "proxy" {
+                                    "代理".to_owned()
+                                } else {
+                                    c.inbound.clone()
+                                })
                                     .size(11)
                                     .wrapping(iced::widget::text::Wrapping::None)
                                     .color(in_color)
@@ -3711,7 +3550,7 @@ impl InterconnApp {
             .padding(10)
             .style(theme::card_container(p));
 
-        column![header, kpis, chart_card, filter_row, table_card]
+        column![header, chart_card, filter_row, table_card]
             .spacing(12)
             .height(Length::Fill)
             .into()
@@ -3722,21 +3561,20 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_logs(&self, p: Palette) -> Element<'_, Message> {
         let header = row![
-            text("Logs").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
-            button(text(if self.log_paused { "Resume" } else { "Pause" }).size(12))
+            motion::control(p, text(if self.log_paused { self.tr("Resume", "继续") } else { self.tr("Pause", "暂停") }).size(12))
                 .padding(Padding::from([6, 12]))
                 .style(theme::secondary_btn(p))
                 .on_press(Message::ToggleLogPause),
-            button(text("Copy").size(12))
+            motion::control(p, text(self.tr("Copy", "复制")).size(12))
                 .padding(Padding::from([6, 12]))
                 .style(theme::secondary_btn(p))
                 .on_press(Message::CopyAllLogs),
-            button(text("Clear").size(12))
+            motion::control(p, text(self.tr("Clear", "清空")).size(12))
                 .padding(Padding::from([6, 12]))
                 .style(theme::secondary_btn(p))
                 .on_press(Message::ClearLogs),
-            button(text("Export Diagnostics").size(12))
+            motion::control(p, text(self.tr("Export Diagnostics", "导出诊断")).size(12))
                 .padding(Padding::from([6, 12]))
                 .style(theme::secondary_btn(p))
                 .on_press(Message::ExportDiagnostics),
@@ -3746,8 +3584,20 @@ impl InterconnApp {
 
         let mut level_pills = Row::new().spacing(6);
         for lvl in LogLevel::ALL {
+            let label = if self.zh() {
+                match lvl {
+                    LogLevel::Trace => "跟踪",
+                    LogLevel::Debug => "调试",
+                    LogLevel::Info => "信息",
+                    LogLevel::Warn => "警告",
+                    LogLevel::Error => "错误",
+                    LogLevel::Off => "关闭",
+                }
+            } else {
+                lvl.label()
+            };
             level_pills = level_pills.push(
-                button(text(lvl.label()).size(12))
+                motion::control(p, text(label).size(12))
                     .padding(Padding::from([5, 11]))
                     .style(theme::filter_pill_btn(p, self.log_level == lvl))
                     .on_press(Message::LogLevelChanged(lvl)),
@@ -3755,7 +3605,7 @@ impl InterconnApp {
         }
 
         let toolbar = row![
-            text_input("Search logs...", &self.log_search)
+            text_input(self.tr("Search logs...", "搜索日志…"), &self.log_search)
                 .on_input(Message::LogSearchChanged)
                 .padding(8)
                 .width(Length::Fill)
@@ -3773,7 +3623,7 @@ impl InterconnApp {
         if filtered.is_empty() {
             chunks_col = chunks_col.push(
                 container(
-                    text("No log entries match the current level and search filter. (Click any log line to copy it.)")
+                    text(self.tr("No log entries match the current level and search filter. (Click any log line to copy it.)", "没有符合当前级别和搜索条件的日志。点击任意日志行即可复制。"))
                         .size(12)
                         .color(p.text_muted),
                 )
@@ -3857,7 +3707,7 @@ impl InterconnApp {
 
         let mut logs = column![header, toolbar];
         if self.log_level == LogLevel::Trace && !self.service_mode {
-            logs = logs.push(text("Trace saves DNS names and IPs to broker.jsonl, even while paused. Switch to Debug to stop.").size(12).color(p.text_muted));
+            logs = logs.push(text(self.tr("Trace saves DNS names and IPs to broker.jsonl, even while paused. Switch to Debug to stop.", "跟踪级别会将 DNS 域名和 IP 地址写入 broker.jsonl，暂停显示也会继续记录。切换到调试级别可停止记录。")).size(12).color(p.text_muted));
         }
         logs.push(log_card)
             .spacing(12)
@@ -3865,485 +3715,6 @@ impl InterconnApp {
             .into()
     }
 
-    // -------------------------------------------------------------------------
-    // PAGE 5: SETTINGS & TOOLS (Clean Grouped Cards, Single Recover, Danger Zone)
-    // -------------------------------------------------------------------------
-    fn view_settings(&self, p: Palette) -> Element<'_, Message> {
-        let header = text("Settings & Tools").size(20).font(font_ui(Weight::Bold));
-
-        // Card 1: Routing & Network Uplink
-        let routing_card = container(
-            column![
-                text("Routing & Network Uplink").size(14).font(font_ui(Weight::Semibold)),
-                row![
-                    column![
-                        text("Profile").size(12).color(p.text_secondary),
-                        pick_list(
-                            self.available_profiles.clone(),
-                            Some(self.selected_profile.clone()),
-                            Message::ProfileSelected,
-                        )
-                        .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .width(Length::Fill)
-                        .padding(8)
-                        .style(theme::pick_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(2)),
-                    column![
-                        text("Uplink Adapter").size(12).color(p.text_secondary),
-                        pick_list(
-                            self.candidates.clone(),
-                            self.selected_uplink.clone(),
-                            Message::UplinkSelected,
-                        )
-                        .placeholder("Select uplink...")
-                        .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .width(Length::Fill)
-                        .padding(8)
-                        .style(theme::pick_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(3)),
-                ]
-                .spacing(12),
-                row![
-                    column![
-                        checkbox("Enable TUN System Capture", self.tun_capture)
-                            .on_toggle(Message::TunToggled)
-                            .size(16)
-                            .text_size(13),
-                        text("Captures system traffic via Wintun (requires UAC). Local HTTP/SOCKS5 stays active alongside TUN.")
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
-                    button(text("Rescan").size(12))
-                        .padding(Padding::from([7, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::RescanUplinks),
-                    button(text("Elevated Check").size(12))
-                        .padding(Padding::from([7, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::ElevatedCheck),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    column![
-                        text("Automatic Reload Route")
-                            .size(12)
-                            .color(p.text_secondary),
-                        pick_list(
-                            RefreshRouteChoice::ALL.to_vec(),
-                            Some(self.refresh_route),
-                            Message::RefreshRouteSelected,
-                        )
-                        .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .width(Length::Fill)
-                        .padding(8)
-                        .style(theme::pick_style(p)),
-                        text(match self.refresh_route {
-                            RefreshRouteChoice::Uplink => "Pinned to the selected physical uplink via Forward's bound direct outbound (bypasses TUN & FakeIP).",
-                            RefreshRouteChoice::System => "Windows routing, which may bypass your policy when TUN is off.",
-                            RefreshRouteChoice::Current => "Follow the running policy, even with TUN off. Reject stays blocked.",
-                            RefreshRouteChoice::CurrentThenDirect => "Allow direct retry if the selected node cannot connect. Never overrides Reject.",
-                        })
-                        .size(11)
-                        .color(p.text_muted),
-                        checkbox("Reload after cached start", self.refresh_after_cached)
-                            .on_toggle(Message::RefreshAfterCached).text_size(13),
-                        text("Runs in the background once Forward is ready. Manual reload never changes this setting.")
-                            .size(11).color(p.text_muted),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(3)),
-                    column![
-                        text("Auto-Refresh Interval (sec, 0 = manual)")
-                            .size(12)
-                            .color(p.text_secondary),
-                        text_input("60", &self.refresh_interval)
-                            .on_input(Message::RefreshIntervalChanged)
-                            .padding(8)
-                            .style(theme::input_style(p)),
-                        {
-                            let parsed = validate_refresh_interval_input(&self.refresh_interval).ok();
-                            let mut presets = Row::new().spacing(5);
-                            for (secs, label) in REFRESH_INTERVAL_PRESETS {
-                                presets = presets.push(
-                                    button(text(label).size(11))
-                                        .padding(Padding::from([3, 7]))
-                                        .style(theme::filter_pill_btn(p, parsed == Some(secs)))
-                                        .on_press(Message::RefreshIntervalPreset(secs)),
-                                );
-                            }
-                            presets
-                        },
-                        text("Retry after failure (sec, 0 = normal interval)").size(12).color(p.text_secondary),
-                        text_input("0", &self.refresh_retry)
-                            .on_input(Message::RefreshRetryChanged)
-                            .padding(8).style(theme::input_style(p)),
-                        text("Set Auto-Refresh Interval to 0 to turn off all automatic checks. Nonzero intervals: 10–86400 seconds.")
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(2)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Start),
-            ]
-            .spacing(12),
-        )
-        .width(Length::Fill)
-        .padding(18)
-        .style(theme::card_container(p));
-
-        // Card 2: Local HTTP / SOCKS5 Proxy Listener
-        let mixed_card = container(
-            column![
-                row![
-                    column![
-                        text("Local HTTP / SOCKS5 Proxy").size(14).font(font_ui(Weight::Semibold)),
-                        text("Always active while Forward runs. LAN sharing requires authentication.")
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(text("Local Defaults").size(12))
-                        .padding(Padding::from([6, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::ResetLocalDefaults),
-                    button(text("Copy Proxy URL").size(12))
-                        .padding(Padding::from([6, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::CopyProxyUrl),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    column![
-                        text("Listen IP").size(12).color(p.text_secondary),
-                        text_input("127.0.0.1", &self.listen_addr)
-                            .on_input(Message::ListenIpChanged)
-                            .padding(8)
-                            .style(theme::input_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(2)),
-                    column![
-                        text("Port (0 = auto)").size(12).color(p.text_secondary),
-                        text_input("10808", &self.listen_port)
-                            .on_input(Message::ListenPortChanged)
-                            .padding(8)
-                            .style(theme::input_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(1)),
-                    column![
-                        text("Username").size(12).color(p.text_secondary),
-                        text_input("interconn", &self.proxy_user)
-                            .on_input(Message::ProxyUserChanged)
-                            .padding(8)
-                            .style(theme::input_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(2)),
-                    column![
-                        text("Password").size(12).color(p.text_secondary),
-                        text_input("Blank = keep / auto", &self.proxy_pass)
-                            .secure(true)
-                            .on_input(Message::ProxyPassChanged)
-                            .padding(8)
-                            .style(theme::input_style(p)),
-                    ]
-                    .spacing(5)
-                    .width(Length::FillPortion(2)),
-                ]
-                .spacing(10),
-                row![
-                    checkbox("Allow LAN sharing (non-loopback)", self.allow_lan)
-                        .on_toggle(Message::AllowLanToggled)
-                        .size(16)
-                        .text_size(13),
-                    Space::with_width(16),
-                    checkbox("Require proxy authentication", self.auth_required)
-                        .on_toggle(Message::AuthReqToggled)
-                        .size(16)
-                        .text_size(13),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(12),
-        )
-        .width(Length::Fill)
-        .padding(18)
-        .style(theme::card_container(p));
-
-        // Card 3: Runtime Mode, Appearance, Credentials & Maintenance Tools
-        let tools_card = container(
-            column![
-                text("Runtime, Typography & Tools").size(14).font(font_ui(Weight::Semibold)),
-                row![
-                    column![
-                        text("Monospace Font (Logs, IPs, Connections)")
-                            .size(12)
-                            .color(p.text_secondary),
-                        pick_list(
-                            MonoFontChoice::ALL.to_vec(),
-                            Some(self.mono_font),
-                            Message::MonoFontSelected,
-                        )
-                        .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .width(Length::Fixed(270.0))
-                        .padding(8)
-                        .style(theme::pick_style(p)),
-                    ]
-                    .spacing(5),
-                    column![
-                        text("Graphics Renderer")
-                            .size(12)
-                            .color(p.text_secondary),
-                        pick_list(
-                            RendererChoice::ALL.to_vec(),
-                            Some(self.renderer_choice),
-                            Message::RendererChoiceSelected,
-                        )
-                        .width(Length::Fixed(240.0))
-                        .padding(8)
-                        .style(theme::pick_style(p)),
-                        {
-                            let active = ACTIVE_RENDERER
-                                .get()
-                                .map(|(b, a)| format!("{b} · {a}"))
-                                .unwrap_or_else(|| "Detecting…".into());
-                            let restart = self.renderer_choice != self.boot_renderer_choice;
-                            text(if restart {
-                                format!("Active: {active} (restart to apply)")
-                            } else {
-                                format!("Active: {active}")
-                            })
-                            .size(11)
-                            .color(if restart { p.warning } else { p.text_muted })
-                        },
-                    ]
-                    .spacing(5),
-                ]
-                .spacing(16)
-                .align_y(Alignment::Start),
-                column![
-                    checkbox("Windows Service Mode (Opt-In)", self.service_mode)
-                        .on_toggle(Message::ToggleServiceMode)
-                        .size(16)
-                        .text_size(13),
-                    text("Portable mode runs from this folder without Windows services.")
-                        .size(11)
-                        .color(p.text_muted),
-                ]
-                .spacing(4),
-                row![
-                    button(text("Change Credentials").size(12))
-                        .padding(Padding::from([8, 14]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::ChangeCredentialsClicked),
-                    button(text("Verify Files").size(12))
-                        .padding(Padding::from([8, 14]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::VerifyFiles),
-                    {
-                        let rec_btn = button(text("Recover Leftover State").size(12))
-                            .padding(Padding::from([8, 14]))
-                            .on_press(Message::RecoverClicked);
-                        if self.recovery_needed {
-                            rec_btn.style(theme::danger_btn(p, false))
-                        } else {
-                            rec_btn.style(theme::secondary_btn(p))
-                        }
-                    },
-                    button(text("Export Diagnostics").size(12))
-                        .padding(Padding::from([8, 14]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::ExportDiagnostics),
-                ]
-                .spacing(8),
-            ]
-            .spacing(12),
-        )
-        .width(Length::Fill)
-        .padding(18)
-        .style(theme::card_container(p));
-
-        // Card 4: Isolated Danger Zone
-        let danger_card = container(
-            row![
-                column![
-                    text(if self.service_mode {
-                        "Remove Windows Services & Credentials"
-                    } else {
-                        "Clear Saved Credentials"
-                    })
-                    .size(13)
-                    .color(p.danger)
-                    .font(font_ui(Weight::Semibold)),
-                    text("Stops active runtime and removes stored token credentials for this instance. Preferences remain intact.")
-                        .size(11)
-                        .color(p.text_secondary),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                button(text(if self.service_mode {
-                    "Remove Services"
-                } else {
-                    "Clear Credentials"
-                }).size(12))
-                .padding(Padding::from([8, 14]))
-                .style(theme::danger_btn(p, false))
-                .on_press(Message::ClearCredentialsClicked),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding(16)
-        .style(theme::danger_card_container(p));
-
-        let mut debug = column![
-            text("Debug — Processes, Recovery & TUN")
-                .size(14)
-                .font(font_ui(Weight::Semibold)),
-            text("Inspect is read-only. Recover checks this folder only. Manual actions below can affect other VPNs, including active connections.")
-                .size(12)
-                .color(p.text_secondary),
-            row![
-                button(text("Inspect Processes & Adapters").size(12))
-                    .padding(Padding::from([7, 12]))
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::DebugInspectClicked),
-                button(text("Recover Leftover State").size(12))
-                    .padding(Padding::from([7, 12]))
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::RecoverClicked),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(8);
-
-        if let Some(report) = &self.debug_report {
-            if report.processes.is_empty() && report.targets.is_empty() && report.notes.is_empty() {
-                debug = debug.push(
-                    text("No matching processes or adapters found.")
-                        .size(12)
-                        .color(p.success),
-                );
-            } else {
-                let mut list = column![].spacing(6);
-                for proc_item in &report.processes {
-                    let mut tags = Vec::new();
-                    if proc_item.active_broker {
-                        tags.push("active broker");
-                    } else if proc_item.tracked {
-                        tags.push("tracked");
-                    }
-                    tags.push(if proc_item.path_unknown {
-                        "path unavailable"
-                    } else if proc_item.owned_folder {
-                        "this folder"
-                    } else {
-                        "other folder"
-                    });
-                    list = list.push(
-                        text(format!("PID {}  {}  [{}]", proc_item.pid, proc_item.name, tags.join(", ")))
-                            .size(12)
-                            .font(self.mono_font.font())
-                            .color(p.text_primary),
-                    );
-                }
-                for note in &report.notes {
-                    list = list.push(text(note).size(12).color(p.warning));
-                }
-                if !report.targets.is_empty() {
-                    list = list.push(text("Manual actions • one target at a time • may disconnect other VPNs")
-                        .font(font_ui(Weight::Semibold)).size(13).color(p.warning));
-                }
-                for target in &report.targets {
-                    let enabled = self.busy_label.is_none() && self.pending_confirm.is_none()
-                        && !self.service_mode && !self.closing && report.contains(target);
-                    list = list.push(row![
-                        text(&target.label).size(12).width(Length::Fill),
-                        button(text(target.action.verb()).size(12))
-                            .padding(Padding::from([7, 12]))
-                            .style(theme::danger_btn(p, enabled))
-                            .on_press_maybe(enabled.then(|| Message::ManualClicked(target.clone()))),
-                    ].spacing(8).align_y(Alignment::Center));
-                }
-                debug = debug.push(
-                    container(list)
-                        .width(Length::Fill)
-                        .padding(10)
-                        .style(theme::canvas_container(p)),
-                );
-            }
-        }
-
-        if self.installed {
-            debug = debug
-                .push(iced::widget::horizontal_rule(1))
-                .push(
-                    text("TUN Capture Auto-Restart (per 10 min; 0 disables auto-retry)")
-                        .size(12)
-                        .color(p.text_secondary),
-                )
-                .push(
-                    row![
-                        pick_list(
-                            RETRY_OPTIONS.to_vec(),
-                            Some(self.capture_retries),
-                            Message::SetCaptureRetries,
-                        ),
-                        text(format!(
-                            "State: {}  •  Attempts: {}",
-                            if self.capture_phase.is_empty() {
-                                "idle"
-                            } else {
-                                &self.capture_phase
-                            },
-                            self.capture_attempts
-                        ))
-                        .size(12),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                );
-            if matches!(self.capture_phase.as_str(), "stopped" | "waiting") && self.forward_running {
-                debug = debug.push(
-                    button(text("Restart TUN only").size(12))
-                        .padding(Padding::from([6, 12]))
-                        .style(theme::secondary_btn(p))
-                        .on_press(Message::RestartCapture),
-                );
-            }
-        }
-        let mut content = column![header, routing_card, mixed_card, tools_card].spacing(14);
-        if !self.service_mode {
-            content = content.push(
-                container(debug)
-                    .width(Length::Fill)
-                    .padding(16)
-                    .style(theme::card_container(p)),
-            );
-        }
-        let content = content
-            .push(danger_card)
-            .padding(Padding { top: 0.0, right: 0.0, bottom: 16.0, left: 0.0 });
-        scrollable(content)
-            .height(Length::Fill)
-            .direction(theme::overlay_v_direction())
-            .style(theme::overlay_scrollable(p))
-            .into()
-    }
 }
 
 fn summarize(body: &str) -> String {
@@ -4528,10 +3899,9 @@ fn main() -> iced::Result {
         prior(info);
     }));
     let window_settings = iced::window::Settings {
-        size: Size::new(1020.0, 680.0),
+        size: Size::new(1160.0, 780.0),
         min_size: Some(Size::new(860.0, 580.0)),
         exit_on_close_request: false,
-        icon: theme::app_icon(),
         ..Default::default()
     };
 
@@ -4539,11 +3909,21 @@ fn main() -> iced::Result {
         .subscription(InterconnApp::subscription)
         .theme(InterconnApp::theme)
         .window(window_settings)
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Saira-Regular.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Saira-Medium.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Saira-SemiBold.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Saira-Bold.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Saira-SemiExpandedBold.ttf")).as_slice())
         .font(theme::FONT_INTER_REGULAR)
         .font(theme::FONT_INTER_MEDIUM)
         .font(theme::FONT_INTER_SEMIBOLD)
         .font(theme::FONT_INTER_BOLD)
         .font(theme::FONT_JETBRAINS_MONO)
+        .antialiasing(true)
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/HarmonyOS_Sans_SC_Regular.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/HarmonyOS_Sans_SC_Medium.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/HarmonyOS_Sans_SC_Bold.ttf")).as_slice())
+        .font(include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/HarmonyOS_Sans_SC_Black.ttf")).as_slice())
         .default_font(font_ui(Weight::Normal))
         .run_with(move || InterconnApp::boot(exe))
 }

@@ -1,6 +1,15 @@
 use std::path::PathBuf;
 
-const REQUIRED_FONTS: [&str; 5] = [
+const REQUIRED_FONTS: &[&str] = &[
+    "HarmonyOS_Sans_SC_Regular.ttf",
+    "HarmonyOS_Sans_SC_Medium.ttf",
+    "HarmonyOS_Sans_SC_Bold.ttf",
+    "HarmonyOS_Sans_SC_Black.ttf",
+    "Saira-Regular.ttf",
+    "Saira-Medium.ttf",
+    "Saira-SemiBold.ttf",
+    "Saira-Bold.ttf",
+    "Saira-SemiExpandedBold.ttf",
     "Inter-Regular.ttf",
     "Inter-Medium.ttf",
     "Inter-SemiBold.ttf",
@@ -18,7 +27,7 @@ fn main() {
         .unwrap_or_else(|| manifest_dir.join("../target/fonts"));
     let fonts_dir = fonts_dir.canonicalize().unwrap_or(fonts_dir);
 
-    for name in REQUIRED_FONTS {
+    for &name in REQUIRED_FONTS {
         let path = fonts_dir.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         if !path.is_file() {

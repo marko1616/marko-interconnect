@@ -634,6 +634,55 @@ mod native {
         let image = String::from_utf16_lossy(&buf[..len as usize]);
         Some((ct, image))
     }
+    /// Best-effort foreground handoff. Match the full executable path, never the window title.
+    pub fn switch_to_peer() -> bool {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetTopWindow(parent: Handle) -> Handle;
+            fn GetWindow(w: Handle, cmd: u32) -> Handle;
+            fn GetWindowThreadProcessId(w: Handle, pid: *mut u32) -> u32;
+            fn IsWindowVisible(w: Handle) -> i32;
+            fn IsIconic(w: Handle) -> i32;
+            fn ShowWindowAsync(w: Handle, cmd: i32) -> i32;
+            fn SetForegroundWindow(w: Handle) -> i32;
+        }
+        let own = std::process::id();
+        let current = inspect_process(own);
+        if current.image.is_empty() {
+            return false;
+        }
+        // SAFETY: user32 owns these borrowed HWNDs. Invalidated handles return failure.
+        // The only output pointer refers to a live local u32 for this synchronous call.
+        unsafe {
+            let mut window = GetTopWindow(null_mut());
+            for _ in 0..2048 {
+                if window.is_null() {
+                    break;
+                }
+                let mut pid = 0;
+                if IsWindowVisible(window) != 0
+                    && GetWindowThreadProcessId(window, &mut pid) != 0
+                    && pid != own
+                    && pid != 0
+                {
+                    let other = inspect_process(pid);
+                    if other.alive
+                        && other.create_time != 0
+                        && other.create_time < current.create_time
+                        && other.image.eq_ignore_ascii_case(&current.image)
+                    {
+                        if IsIconic(window) != 0 {
+                            ShowWindowAsync(window, 9);
+                        }
+                        return SetForegroundWindow(window) != 0;
+                    }
+                }
+                window = GetWindow(window, 2);
+            }
+        }
+        false
+    }
+
     pub fn inspect_process(pid: u32) -> ProcessIdentity {
         if pid == 0 {
             return ProcessIdentity {
@@ -1014,7 +1063,8 @@ mod native {
 pub use native::{
     create_private_file, dialog, elevate, exchange, exchange_manager, exchange_portable,
     exchange_portable_wait, exchange_wg, inspect_process, installation_active, service_error,
-    spawn_elevated, system_directory, takeover_active, terminate_verified_process, ElevatedChild,
+    spawn_elevated, switch_to_peer, system_directory, takeover_active, terminate_verified_process,
+    ElevatedChild,
     InstallationGuard, Pipe, ProcessWatch, TakeoverGuard,
 };
 

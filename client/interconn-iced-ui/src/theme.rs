@@ -11,8 +11,10 @@ pub const FONT_INTER_SEMIBOLD: &[u8] =
     include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-SemiBold.ttf"));
 pub const FONT_INTER_BOLD: &[u8] =
     include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/Inter-Bold.ttf"));
-pub const FONT_JETBRAINS_MONO: &[u8] =
-    include_bytes!(concat!(env!("INTERCONN_FONTS_DIR"), "/JetBrainsMono-Regular.ttf"));
+pub const FONT_JETBRAINS_MONO: &[u8] = include_bytes!(concat!(
+    env!("INTERCONN_FONTS_DIR"),
+    "/JetBrainsMono-Regular.ttf"
+));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonoFontChoice {
@@ -50,7 +52,7 @@ impl MonoFontChoice {
     }
     pub fn font(self) -> Font {
         match self {
-            Self::JetBrainsMono => Font::with_name("JetBrains Mono NL"),
+            Self::JetBrainsMono => Font::with_name("JetBrains Mono"),
             Self::TerminessNerd => Font::with_name("Terminess Nerd Font Mono"),
             Self::CascadiaMono => Font::with_name("Cascadia Mono"),
         }
@@ -63,29 +65,74 @@ impl std::fmt::Display for MonoFontChoice {
     }
 }
 
-pub const fn font_ui(weight: Weight) -> Font {
+// iced constructs widgets synchronously. Limit the font context to this view,
+// including nested helpers, so other windows and tests retain their own defaults.
+thread_local! { static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub fn with_language<T>(zh: bool, view: impl FnOnce() -> T) -> T {
+    CHINESE.with(|flag| {
+        let saved = flag.replace(zh);
+        let result = view();
+        flag.set(saved);
+        result
+    })
+}
+pub fn chinese_font(weight: Weight) -> Font {
     Font {
-        family: Family::Name("Inter"),
+        family: Family::Name("HarmonyOS Sans SC"),
+        weight: match weight {
+            Weight::Black => Weight::Black,
+            Weight::Semibold | Weight::Bold | Weight::ExtraBold => Weight::Bold,
+            Weight::Medium => Weight::Medium,
+            _ => Weight::Normal,
+        },
+        ..Font::DEFAULT
+    }
+}
+pub fn font_ui(weight: Weight) -> Font {
+    if CHINESE.with(|v| v.get()) {
+        return chinese_font(weight);
+    }
+    latin(weight)
+}
+pub fn latin(weight: Weight) -> Font {
+    Font {
+        family: Family::Name("Saira"),
         weight,
         ..Font::DEFAULT
     }
 }
 
-/// Uses `Shaping::Basic` for pure ASCII (fast path for timestamps, IPs, byte counters)
-/// and `Shaping::Advanced` when non-ASCII characters are present so CJK and Emoji
-/// fall back cleanly without tofu boxes.
+pub fn display() -> Font {
+    if CHINESE.with(|v| v.get()) {
+        return chinese_font(Weight::Black);
+    }
+    latin_display()
+}
+pub fn latin_display() -> Font {
+    Font {
+        family: Family::Name("Saira SemiExpanded"),
+        weight: Weight::Bold,
+        stretch: iced::font::Stretch::SemiExpanded,
+        ..Font::DEFAULT
+    }
+}
+
+// Shape Latin as well, so headlines and numbers benefit from kerning.
 pub fn ui_text<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    let fragment = content.into_fragment();
-    let shaping = if fragment.is_ascii() {
-        text::Shaping::Basic
+    let content = content.into_fragment();
+    let font = if content.is_ascii() {
+        latin(Weight::Normal)
     } else {
-        text::Shaping::Advanced
+        font_ui(Weight::Normal)
     };
-    text(fragment).shaping(shaping)
+    text(content).font(font).shaping(text::Shaping::Advanced)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub zh: bool,
+    pub motion: crate::motion::Motion,
+    pub skin: Option<crate::skins::Style>,
     pub dark: bool,
     pub sidebar_bg: Color,
     pub canvas_bg: Color,
@@ -116,6 +163,9 @@ impl Palette {
     pub const fn light() -> Self {
         Self {
             dark: false,
+            motion: crate::motion::Motion::DEFAULT,
+            zh: false,
+            skin: None,
             sidebar_bg: rgb(243, 244, 246),
             canvas_bg: rgb(248, 249, 251),
             card_bg: rgb(255, 255, 255),
@@ -141,6 +191,9 @@ impl Palette {
     pub const fn dark() -> Self {
         Self {
             dark: true,
+            motion: crate::motion::Motion::DEFAULT,
+            zh: false,
+            skin: None,
             sidebar_bg: rgb(17, 24, 39),
             canvas_bg: rgb(15, 23, 42),
             card_bg: rgb(30, 41, 59),
@@ -207,7 +260,7 @@ pub fn card_container(p: Palette) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: p.border,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: p.skin.map_or(10., |s| s.radius).into(),
         },
         shadow: Shadow::default(),
     }
@@ -220,7 +273,7 @@ pub fn danger_card_container(p: Palette) -> impl Fn(&Theme) -> container::Style 
         border: Border {
             color: p.danger,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: p.skin.map_or(10., |s| s.radius).into(),
         },
         ..Default::default()
     }
@@ -240,7 +293,7 @@ pub fn banner_container(p: Palette, kind: BannerKind) -> impl Fn(&Theme) -> cont
             border: Border {
                 color: border,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: p.skin.map_or(8., |s| s.radius).into(),
             },
             ..Default::default()
         }
@@ -284,61 +337,63 @@ pub fn sidebar_nav_btn(
     active: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let bg = if active {
-            if p.dark {
-                p.card_bg
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg, radius) = if let Some(s) = p.skin {
+            let (bg, fg) = if active {
+                (s.selected, s.current)
+            } else if hovered {
+                (s.raised, s.over)
             } else {
-                Color::from_rgb(0.89, 0.90, 0.92)
-            }
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            if p.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-            } else {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.05)
-            }
+                (Color::TRANSPARENT, s.dim)
+            };
+            (bg, fg, s.nav_radius)
+        } else if active {
+            (p.primary, Color::WHITE, 8.)
+        } else if hovered {
+            (p.border, p.text_primary, 8.)
         } else {
-            Color::TRANSPARENT
-        };
-        button::Style {
-            background: Some(bg.into()),
-            text_color: if active {
-                p.text_primary
-            } else {
-                p.text_secondary
-            },
-            border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        }
-    }
-}
-
-pub fn primary_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let (bg, fg) = match status {
-            button::Status::Disabled => (
-                p.border_strong,
-                if p.dark { p.text_muted } else { Color::WHITE },
-            ),
-            button::Status::Hovered | button::Status::Pressed => (p.primary_hover, Color::WHITE),
-            button::Status::Active => (p.primary, Color::WHITE),
+            (Color::TRANSPARENT, p.text_secondary, 8.)
         };
         button::Style {
             background: Some(bg.into()),
             text_color: fg,
             border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: 8.0.into(),
+                radius: radius.into(),
+                ..Default::default()
             },
             ..Default::default()
         }
     }
 }
-
+pub fn primary_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg, r) = if matches!(status, button::Status::Disabled) {
+            (p.card_alt_bg, p.text_muted, p.skin.map_or(8., |s| s.radius))
+        } else if let Some(s) = p.skin {
+            if hover {
+                (s.hover, s.on_action, s.hover_radius)
+            } else {
+                (s.action, s.on_action, s.button_radius)
+            }
+        } else {
+            (
+                if hover { p.primary_hover } else { p.primary },
+                Color::WHITE,
+                8.,
+            )
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: Border {
+                radius: r.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
 pub fn secondary_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (bg, border, fg) = match status {
@@ -354,7 +409,7 @@ pub fn secondary_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::S
             border: Border {
                 color: border,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: p.skin.map_or(8., |s| s.radius).into(),
             },
             ..Default::default()
         }
@@ -365,9 +420,7 @@ pub fn danger_btn(p: Palette, filled: bool) -> impl Fn(&Theme, button::Status) -
     move |_, status| {
         let (bg, border, fg) = match status {
             button::Status::Disabled => (p.card_alt_bg, p.border, p.text_muted),
-            button::Status::Hovered | button::Status::Pressed => {
-                (p.danger, p.danger, Color::WHITE)
-            }
+            button::Status::Hovered | button::Status::Pressed => (p.danger, p.danger, Color::WHITE),
             button::Status::Active => {
                 if filled {
                     (p.danger, p.danger, Color::WHITE)
@@ -382,7 +435,7 @@ pub fn danger_btn(p: Palette, filled: bool) -> impl Fn(&Theme, button::Status) -
             border: Border {
                 color: border,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: p.skin.map_or(8., |s| s.radius).into(),
             },
             ..Default::default()
         }
@@ -432,7 +485,7 @@ pub fn node_card_btn(
             border: Border {
                 color: border,
                 width: if selected { 1.5 } else { 1.0 },
-                radius: 10.0.into(),
+                radius: p.skin.map_or(10., |s| s.radius).into(),
             },
             ..Default::default()
         }
@@ -479,7 +532,7 @@ pub fn input_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_in
                 } else {
                     1.0
                 },
-                radius: 8.0.into(),
+                radius: p.skin.map_or(8., |s| s.radius).into(),
             },
             icon: p.text_muted,
             placeholder: p.text_muted,
@@ -504,7 +557,7 @@ pub fn pick_style(p: Palette) -> impl Fn(&Theme, pick_list::Status) -> pick_list
             border: Border {
                 color: border_color,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: p.skin.map_or(8., |s| s.radius).into(),
             },
         }
     }
@@ -593,40 +646,123 @@ pub fn overlay_scrollable(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> 
     }
 }
 
-/// Programmatic 32x32 modern cobalt-indigo rounded emblem icon for the window/taskbar.
-pub fn app_icon() -> Option<iced::window::Icon> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let dx = (fx - 16.0).abs() - 9.0;
-            let dy = (fy - 16.0).abs() - 9.0;
-            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
-                + dx.max(dy).min(0.0)
-                - 6.0;
-            let idx = ((y * size + x) * 4) as usize;
-            if dist <= 0.5 {
-                let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-                let t = (fx + fy) / 64.0;
-                let mut r = (37.0 + t * 42.0) as u8;
-                let mut g = (99.0 - t * 25.0) as u8;
-                let mut b = (235.0 + t * 10.0).min(255.0) as u8;
-                let in_stem = (fx - 16.0).abs() <= 2.3 && (fy - 16.0).abs() <= 7.5;
-                let in_top_cap = (fx - 16.0).abs() <= 6.2 && (fy - 9.2).abs() <= 1.8;
-                let in_bot_cap = (fx - 16.0).abs() <= 6.2 && (fy - 22.8).abs() <= 1.8;
-                if in_stem || in_top_cap || in_bot_cap {
-                    r = 255;
-                    g = 255;
-                    b = 255;
-                }
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = alpha;
-            }
+pub fn solid(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color.into()),
+        ..Default::default()
+    }
+}
+#[test]
+fn selected_beats_hover_and_press() {
+    for p in [Palette::light(), Palette::dark()] {
+        let theme = p.iced_theme();
+        let s = sidebar_nav_btn(p, true);
+        assert_eq!(
+            s(&theme, button::Status::Active).background,
+            s(&theme, button::Status::Hovered).background
+        );
+        assert_eq!(
+            s(&theme, button::Status::Active).background,
+            s(&theme, button::Status::Pressed).background
+        );
+    }
+}
+
+pub fn badge(label: &'static str, color: Color) -> iced::Element<'static, crate::Message> {
+    use iced::widget::{row, Space};
+    container(
+        row![
+            container(Space::new(6, 6)).style(status_dot(color)),
+            ui_text(label)
+                .size(12)
+                .font(font_ui(Weight::Medium))
+                .color(color)
+        ]
+        .spacing(5)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([2, 7])
+    .style(move |_| container::Style {
+        background: Some(Color { a: 0.075, ..color }.into()),
+        border: Border {
+            radius: 2.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .into()
+}
+pub fn check(
+    p: Palette,
+) -> impl Fn(&Theme, iced::widget::checkbox::Status) -> iced::widget::checkbox::Style {
+    use iced::widget::checkbox::{Status::*, Style};
+    move |_, status| {
+        let checked = matches!(
+            status,
+            Active { is_checked: true }
+                | Hovered { is_checked: true }
+                | Disabled { is_checked: true }
+        );
+        let c = if checked { p.text_primary } else { p.card_bg };
+        Style {
+            background: c.into(),
+            icon_color: p.card_bg,
+            border: Border {
+                radius: 2.0.into(),
+                width: 1.,
+                color: if matches!(status, Hovered { .. }) {
+                    p.primary
+                } else if checked {
+                    c
+                } else {
+                    p.border_strong
+                },
+            },
+            text_color: Some(p.text_primary),
         }
     }
-    iced::window::icon::from_rgba(rgba, size, size).ok()
+}
+
+pub fn slider(
+    p: Palette,
+) -> impl Fn(&Theme, iced::widget::slider::Status) -> iced::widget::slider::Style {
+    use iced::widget::slider::*;
+    move |_, status| Style {
+        rail: Rail {
+            backgrounds: (p.text_primary.into(), p.border.into()),
+            width: 3.,
+            border: Border::default(),
+        },
+        handle: Handle {
+            shape: HandleShape::Rectangle {
+                width: 10,
+                border_radius: 1.0.into(),
+            },
+            background: if status == Status::Active {
+                p.text_primary
+            } else {
+                p.skin.map_or(p.primary, |s| s.signal)
+            }
+            .into(),
+            border_width: 1.,
+            border_color: p.text_primary,
+        },
+    }
+}
+
+#[test]
+fn chinese_titles_use_real_bold_with_scoped_fallback() {
+    with_language(false, || {
+        let original = display();
+        with_language(true, || {
+            assert_eq!(display().family, Family::Name("HarmonyOS Sans SC"));
+            assert_eq!(display().weight, Weight::Black);
+            assert_eq!(font_ui(Weight::Medium).weight, Weight::Medium);
+            assert_eq!(latin_display(), original);
+            assert_eq!(latin(Weight::Bold).family, Family::Name("Saira"));
+            assert_eq!(font_ui(Weight::Semibold).weight, Weight::Bold);
+            assert_eq!(font_ui(Weight::Normal).weight, Weight::Normal);
+        });
+        assert_eq!(display(), original);
+    });
 }

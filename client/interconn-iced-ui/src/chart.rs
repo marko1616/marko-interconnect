@@ -1,5 +1,6 @@
-use crate::model::format_rate_axis;
+use crate::model::{format_rate, format_rate_axis};
 use crate::theme::{font_ui, Palette};
+use iced::alignment::{Horizontal, Vertical};
 use iced::font::Weight;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
@@ -43,7 +44,7 @@ pub fn nice_scale_ceil(peak_bps: f64) -> f64 {
     target
 }
 
-/// Y-axis ceiling for the 60 s window: always one of the clean steps.
+/// Y-axis ceiling for the selected window: always one of the clean steps.
 /// It changes only when the window peak crosses into another step, never
 /// by per-sample interpolation, so old samples are not re-stretched.
 pub fn update_chart_scale(_current: f64, window_peak: f64) -> f64 {
@@ -68,8 +69,67 @@ pub fn sample_rates(
 pub struct ThroughputChart {
     pub down_history: Vec<f64>,
     pub up_history: Vec<f64>,
+    /// Seconds back from the right edge, paired with the rate vectors, oldest first.
+    pub ages: Vec<f64>,
+    pub seconds: u32,
     pub y_scale: f64,
     pub palette: Palette,
+}
+
+// Rates and timestamps travel together after projection. Hover reads a measured
+// sample, never the visually interpolated value between two samples.
+struct Sample {
+    age: f64,
+    rates: [f64; 2],
+    points: [Point; 2],
+}
+
+impl ThroughputChart {
+    fn project(&self, plot: Rectangle) -> Vec<Sample> {
+        let span = f64::from(self.seconds.max(1));
+        let max = self.y_scale.max(4.0 * KB);
+        self.ages
+            .iter()
+            .zip(&self.down_history)
+            .zip(&self.up_history)
+            .filter_map(|((&age, &down), &up)| {
+                if !(0.0..=span).contains(&age) || !down.is_finite() || !up.is_finite() {
+                    return None;
+                }
+                let x = plot.x + plot.width * (1.0 - age / span) as f32;
+                let rates = [down, up];
+                let points = rates.map(|v| {
+                    let ratio = (v / max).clamp(0.0, 1.0) as f32;
+                    Point::new(x, plot.y + 2.0 + (1.0 - ratio) * (plot.height - 4.0))
+                });
+                Some(Sample { age, rates, points })
+            })
+            .collect()
+    }
+}
+
+fn nearest(samples: &[Sample], x: f32) -> Option<&Sample> {
+    let first = samples.first()?.points[0].x;
+    let last = samples.last()?.points[0].x;
+    // Small hit slop for the end markers; the rest of a partial window is empty.
+    if x < first - 4.0 || x > last + 4.0 {
+        return None;
+    }
+    samples.iter().min_by(|a, b| {
+        (a.points[0].x - x)
+            .abs()
+            .total_cmp(&(b.points[0].x - x).abs())
+    })
+}
+
+fn tick(seconds: u32, zh: bool) -> String {
+    match seconds {
+        0 => crate::i18n::pick(zh, "Now", "现在").into(),
+        3600 => crate::i18n::pick(zh, "-1h", "-1 小时").into(),
+        60 => crate::i18n::pick(zh, "-60s", "-60 秒").into(),
+        s if s % 60 == 0 => format!("-{}{}", s / 60, crate::i18n::pick(zh, "m", " 分")),
+        s => format!("-{s}{}", crate::i18n::pick(zh, "s", " 秒")),
+    }
 }
 
 impl<Message, R> canvas::Program<Message, Theme, R> for ThroughputChart
@@ -84,116 +144,217 @@ where
         renderer: &R,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry<R>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let pad_left = 4.0_f32;
-        let pad_right = 72.0_f32;
-        let pad_top = 10.0_f32;
-        let pad_bottom = 8.0_f32;
-        let w = (bounds.width - pad_left - pad_right).max(24.0);
-        let h = (bounds.height - pad_top - pad_bottom).max(24.0);
-
-        // Subtle plot surface so the chart frame is immediately legible even at idle.
-        frame.fill_rectangle(
-            Point::new(pad_left, pad_top),
-            Size::new(w, h),
-            self.palette.card_alt_bg,
-        );
-
-        let max_val = self.y_scale.max(4.0 * KB);
-
-        // Draw crisp 1px horizontal gridlines.
-        let grid_color = if self.palette.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-        } else {
-            Color::from_rgba(0.0, 0.0, 0.0, 0.08)
-        };
-
-        for step in 0..=2 {
-            let ratio = step as f32 / 2.0;
-            let y = pad_top + h * (1.0 - ratio);
-            frame.fill_rectangle(Point::new(pad_left, y), Size::new(w, 1.0), grid_color);
-
-            let label = if step == 0 {
-                "0".to_owned()
-            } else {
-                format_rate_axis(max_val * (ratio as f64))
-            };
-            frame.fill_text(Text {
-                content: label,
-                position: Point::new(pad_left + w + 8.0, (y - 6.5).max(0.0)),
-                color: self.palette.text_secondary,
-                size: 11.0.into(),
-                font: font_ui(Weight::Normal),
-                ..Text::default()
-            });
+        if bounds.width < 145.0 || bounds.height < 55.0 {
+            return vec![];
         }
-
-        let base_y = pad_top + h;
-        let step_x = w / (crate::MAX_HISTORY_SAMPLES - 1) as f32;
-        let points_of = |data: &[f64]| -> Vec<Point> {
-            let start_x = pad_left + w - data.len().saturating_sub(1) as f32 * step_x;
-            data.iter()
-                .enumerate()
-                .map(|(i, &val)| {
-                    let norm = (val / max_val).clamp(0.0, 1.0) as f32;
-                    // Inset by the stroke width so a zero or full-scale line stays visible.
-                    Point::new(start_x + i as f32 * step_x, base_y - 1.5 - norm * (h - 3.0))
-                })
-                .collect()
+        let mut frame = Frame::new(renderer, bounds.size());
+        let plot = Rectangle {
+            x: 72.0,
+            y: 9.0,
+            width: (bounds.width - 78.0).floor(),
+            height: (bounds.height - 33.0).floor(),
         };
-        let curve = |b: &mut canvas::path::Builder, points: &[Point]| {
-            for (i, pt) in points.iter().enumerate() {
-                if i == 0 {
-                    b.move_to(*pt);
-                } else {
-                    let prev = points[i - 1];
-                    let mid_x = (prev.x + pt.x) * 0.5;
-                    b.bezier_curve_to(Point::new(mid_x, prev.y), Point::new(mid_x, pt.y), *pt);
-                }
-            }
+        let right = plot.x + plot.width;
+        let bottom = plot.y + plot.height;
+        let p = self.palette;
+        let colors = [p.primary, p.success];
+        let grid = p.skin.map_or(
+            Color {
+                a: 0.22,
+                ..p.text_secondary
+            },
+            |s| s.grid,
+        );
+        let guide = Stroke {
+            line_dash: canvas::LineDash {
+                segments: &[3.0, 4.0],
+                offset: 0,
+            },
+            ..Stroke::default().with_color(grid)
         };
-        let fill_series = |frame: &mut Frame<R>, points: &[Point], color: Color, alpha: f32| {
-            if points.len() < 2 {
-                return;
-            }
-            let area = Path::new(|b| {
-                curve(b, points);
-                b.line_to(Point::new(points[points.len() - 1].x, base_y));
-                b.line_to(Point::new(points[0].x, base_y));
-                b.close();
-            });
-            frame.fill(&area, Color { a: alpha, ..color });
+        let label = |content, x: f32, y: f32, horizontal_alignment| Text {
+            content,
+            position: Point::new(x.round(), y.round()),
+            color: p.text_secondary,
+            size: 11.0.into(),
+            font: font_ui(Weight::Medium),
+            horizontal_alignment,
+            vertical_alignment: Vertical::Center,
+            shaping: iced::widget::text::Shaping::Advanced,
+            ..Text::default()
         };
-        let stroke_series = |frame: &mut Frame<R>, points: &[Point], color: Color, dashed: bool| {
-            if points.len() >= 2 {
-                let line = Path::new(|b| curve(b, points));
-                let segments: &[f32] = if dashed { &[6.0, 4.0] } else { &[] };
+        let rows = if plot.height >= 80.0 { 4 } else { 2 };
+        for step in 0..=rows {
+            let ratio = step as f64 / rows as f64;
+            let y = bottom - (plot.height * ratio as f32).round();
+            if step == 0 {
+                frame.fill_rectangle(Point::new(plot.x, y), Size::new(plot.width, 1.0), grid);
+            } else {
                 frame.stroke(
-                    &line,
-                    Stroke {
-                        line_dash: canvas::LineDash { segments, offset: 0 },
-                        ..Stroke::default().with_color(color).with_width(2.0)
-                    },
+                    &Path::line(Point::new(plot.x, y + 0.5), Point::new(right, y + 0.5)),
+                    guide,
                 );
             }
-            if let Some(&last) = points.last() {
-                frame.fill(&Path::circle(last, 4.5), Color { a: 0.22, ..color });
-                frame.fill(&Path::circle(last, 2.5), color);
+            let text = if step == 0 {
+                "0".into()
+            } else {
+                format_rate_axis(self.y_scale.max(4.0 * KB) * ratio)
+            };
+            frame.fill_text(label(text, plot.x - 10.0, y, Horizontal::Right));
+        }
+        let cols = if plot.width < 260.0 {
+            1
+        } else if self.seconds == 300 {
+            5
+        } else {
+            4
+        };
+        for i in 0..=cols {
+            let x = plot.x + plot.width * i as f32 / cols as f32;
+            let align = if i == 0 {
+                Horizontal::Left
+            } else if i == cols {
+                Horizontal::Right
+            } else {
+                Horizontal::Center
+            };
+            let age = self.seconds * (cols - i) / cols;
+            let text = if age == 60 && self.seconds == 300 {
+                crate::i18n::pick(p.zh, "-1m", "-1 分").into()
+            } else {
+                tick(age, p.zh)
+            };
+            frame.fill_text(label(text, x, bottom + 16.0, align));
+        }
+
+        let samples = self.project(plot);
+        let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+            return vec![frame.into_geometry()];
+        };
+        let curve = |b: &mut canvas::path::Builder, n: usize| {
+            b.move_to(first.points[n]);
+            for pair in samples.windows(2) {
+                let (a, z) = (pair[0].points[n], pair[1].points[n]);
+                let mid = (a.x + z.x) * 0.5;
+                b.bezier_curve_to(Point::new(mid, a.y), Point::new(mid, z.y), z);
             }
         };
+        // Draw both washes before either trace to keep the lower trace sharp.
+        if samples.len() >= 2 {
+            for (n, color) in colors.into_iter().enumerate() {
+                let area = Path::new(|b| {
+                    curve(b, n);
+                    b.line_to(Point::new(last.points[n].x, bottom));
+                    b.line_to(Point::new(first.points[n].x, bottom));
+                    b.close();
+                });
+                let top = samples.iter().map(|s| s.points[n].y).fold(bottom, f32::min);
+                let wash = p.skin.map_or(0.22, |s| s.wash);
+                let fade = canvas::gradient::Linear::new(
+                    Point::new(plot.x, top),
+                    Point::new(plot.x, bottom),
+                )
+                .add_stop(0.0, Color { a: wash, ..color })
+                .add_stop(1.0, Color { a: 0.0, ..color });
+                frame.fill(&area, fade);
+            }
+            for (n, color) in colors.into_iter().enumerate() {
+                frame.stroke(
+                    &Path::new(|b| curve(b, n)),
+                    Stroke::default()
+                        .with_color(color)
+                        .with_width(p.skin.map_or(2.1, |s| s.line))
+                        .with_line_join(canvas::LineJoin::Round)
+                        .with_line_cap(canvas::LineCap::Round),
+                );
+            }
+        }
 
-        let down = points_of(&self.down_history);
-        let up = points_of(&self.up_history);
-        // Fills first, then lines, so neither series' fill can cover the other line.
-        fill_series(&mut frame, &down, self.palette.primary, 0.14);
-        fill_series(&mut frame, &up, self.palette.success, 0.10);
-        stroke_series(&mut frame, &down, self.palette.primary, false);
-        stroke_series(&mut frame, &up, self.palette.success, true);
-
+        let hovered = cursor
+            .position_in(bounds)
+            .filter(|pos| plot.contains(*pos))
+            .and_then(|pos| nearest(&samples, pos.x));
+        if let Some(sample) = hovered {
+            let x = sample.points[0].x;
+            let stroke = guide.with_color(Color {
+                a: 0.65,
+                ..p.text_secondary
+            });
+            frame.stroke(
+                &Path::line(Point::new(x, plot.y), Point::new(x, bottom)),
+                stroke,
+            );
+            if plot.width >= 320.0 && plot.height >= 72.0 {
+                let w = 146.0;
+                let tx = if x + w + 12.0 < right {
+                    x + 12.0
+                } else {
+                    x - w - 12.0
+                };
+                let ty = plot.y + 3.0;
+                let box_path =
+                    Path::rounded_rectangle(Point::new(tx, ty), Size::new(w, 65.0), 3.0.into());
+                frame.fill(&box_path, p.card_alt_bg);
+                frame.stroke(&box_path, Stroke::default().with_color(grid));
+                let age = if sample.age < 0.5 {
+                    crate::i18n::pick(p.zh, "Now", "现在").into()
+                } else {
+                    format!("-{}:{:02}", sample.age as u32 / 60, sample.age as u32 % 60)
+                };
+                frame.fill_text(label(age, tx + 10.0, ty + 13.0, Horizontal::Left));
+                let series = if p.zh {
+                    ["下载", "上传"]
+                } else {
+                    ["Down", "Up"]
+                };
+                for (i, name) in series.into_iter().enumerate() {
+                    let y = ty + 32.0 + i as f32 * 18.0;
+                    frame.fill_rectangle(
+                        Point::new(tx + 10.0, y - 4.0),
+                        Size::new(3.0, 8.0),
+                        colors[i],
+                    );
+                    frame.fill_text(label(name.to_owned(), tx + 20.0, y, Horizontal::Left));
+                    frame.fill_text(Text {
+                        color: colors[i],
+                        font: font_ui(Weight::Semibold),
+                        ..label(
+                            format_rate(sample.rates[i]),
+                            tx + w - 10.0,
+                            y,
+                            Horizontal::Right,
+                        )
+                    });
+                }
+            }
+        }
+        for (point, color) in hovered.unwrap_or(last).points.into_iter().zip(colors) {
+            frame.fill(&Path::circle(point, 5.0), Color { a: 0.24, ..color });
+            frame.fill(&Path::circle(point, 2.5), color);
+        }
         vec![frame.into_geometry()]
     }
+}
+
+#[test]
+fn hover_tracks_sample_time_and_ignores_empty_window() {
+    let chart = ThroughputChart {
+        palette: Palette::light(),
+        down_history: vec![1.0, 2.0, 3.0, 4.0],
+        up_history: vec![4.0, 3.0, 2.0, 1.0],
+        ages: vec![62.0, 30.0, 6.0, 0.0],
+        seconds: 60,
+        y_scale: 4.0 * KB,
+    };
+    let plot = Rectangle::new(Point::ORIGIN, Size::new(600.0, 120.0));
+    let data = chart.project(plot);
+    assert_eq!(data.len(), 3);
+    assert!(nearest(&data, 0.0).is_none());
+    assert_eq!(data[0].points[0].x, 300.0);
+    assert_eq!(nearest(&data, 543.0).unwrap().rates, [3.0, 2.0]);
+    assert_eq!(nearest(&data, 600.0).unwrap().age, 0.0);
 }
 
 #[cfg(test)]
@@ -234,5 +395,19 @@ mod tests {
     fn axis_formatting_handles_zero_and_megabytes() {
         assert_eq!(format_rate_axis(0.0), "0 B/s");
         assert!(format_rate_axis(2.5 * 1024.0 * 1024.0).contains("MB/s"));
+    }
+}
+
+#[test]
+fn localized_ticks_keep_the_time_scale() {
+    for (age, en, cn) in [
+        (0, "Now", "现在"),
+        (15, "-15s", "-15 秒"),
+        (60, "-60s", "-60 秒"),
+        (120, "-2m", "-2 分"),
+        (3600, "-1h", "-1 小时"),
+    ] {
+        assert_eq!(tick(age, false), en);
+        assert_eq!(tick(age, true), cn);
     }
 }

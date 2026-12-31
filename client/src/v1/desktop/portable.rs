@@ -127,6 +127,18 @@ fn build_recovery_plan(t: &Value) -> Result<RecoveryPlan, String> {
 pub(super) fn inventory(manifest: &str, startup: bool) -> Result<Value, String> {
     eprintln!("MARKO_STAGE:Verifying portable folder components (no credentials read)");
     verify_payload(manifest)?;
+    // A live instance is not a crash. Probe before startup inventory can suggest recovery.
+    // Drop the probe immediately: it never replaces recovery's or the broker's own lock.
+    if startup {
+        let path = home()?.join("data/runtime.lock");
+        let conflict =
+            |e: std::io::Error| super::super::PortableBrokerStage::RuntimeLock.format_error(e);
+        match std::fs::File::open(path) {
+            Ok(file) => fs2::FileExt::try_lock_exclusive(&file).map_err(conflict)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(conflict(e)),
+        }
+    }
     eprintln!("MARKO_STAGE:Reading native adapter, address, and route snapshot (30s limit)");
     let t = topology(&payload("marko-capture.exe")?)?;
     eprintln!("MARKO_STAGE:Checking saved session state and crash recovery journal");

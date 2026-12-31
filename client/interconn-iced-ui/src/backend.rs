@@ -261,7 +261,9 @@ fn describe_broker_exit(code: u32, stderr: &str) -> String {
     }
 }
 
-pub fn is_runtime_lock_error(message: &str) -> bool { message.contains("[ExitCode 25]") }
+pub fn is_runtime_lock_error(message: &str) -> bool {
+    message.contains("[ExitCode 25]") || message.starts_with("[portable-stage:runtime-lock]")
+}
 
 fn lock_context(exe: &Path, message: String) -> String {
     #[cfg(windows)]
@@ -367,7 +369,11 @@ pub fn run_oneshot(
             format!("Backend `{action}` failed: {err_s}")
         });
     }
-    parse_reply(&stdout, "worker stdout")
+    let reply = parse_reply(&stdout, "worker stdout")?;
+    if !service_mode && action == "preflight" && !reply.ok && is_runtime_lock_error(&reply.error) {
+        return Err(lock_context(exe, reply.error));
+    }
+    Ok(reply)
 }
 
 #[cfg(windows)]
@@ -740,4 +746,15 @@ fn new_drafts_use_current_but_legacy_drafts_keep_uplink() {
     assert_eq!(legacy.refresh_interval_secs, 0);
     assert_eq!(legacy.refresh_retry_secs, 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_and_broker_share_conflict_page() {
+    assert!(is_runtime_lock_error(
+        "[portable-stage:runtime-lock] access denied"
+    ));
+    assert!(is_runtime_lock_error("[ExitCode 25] runtime"));
+    assert!(!is_runtime_lock_error(
+        "[portable-stage:recovery-required] receipt damaged"
+    ));
 }

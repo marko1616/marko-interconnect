@@ -44,24 +44,25 @@ impl ForwardState {
 
     fn presentation(self, p: Palette) -> (&'static str, Color, Option<(BannerKind, &'static str)>) {
         use ForwardState::*;
+        let tr = |en, cn| crate::i18n::pick(p.zh, en, cn);
         match self {
-            Stopped => ("Stopped", p.text_muted, None),
-            ProxyOnly => ("Local proxy only · TUN off", p.success, None),
-            Capturing => ("TUN active · Local proxy", p.success, None),
-            Checking => ("Checking Forward status", p.warning, Some((BannerKind::Warning,
-                "Waiting for confirmation. Do not assume traffic is going through TUN."))),
-            Unknown => ("Forward status unknown", p.danger, Some((BannerKind::Danger,
-                "Cannot confirm traffic routing. Check the runtime in Settings and see Logs."))),
-            CaptureUnknown => ("TUN status unknown", p.warning, Some((BannerKind::Warning,
-                "Forward is running, but TUN is not confirmed. Traffic may bypass the proxy."))),
-            Attaching => ("TUN not active · Connecting", p.warning, Some((BannerKind::Warning,
-                "Only the local proxy is running. Traffic may bypass it until TUN connects."))),
-            CaptureFailed => ("TUN failed · Local proxy only", p.danger, Some((BannerKind::Danger,
-                "Apps not configured for the proxy may connect directly. Check Logs or restart TUN."))),
-            CaptureBlocked => ("TUN blocked · Local proxy only", p.danger, Some((BannerKind::Danger,
-                "Adapter release not confirmed. Traffic may bypass the proxy. Stop both roles, then use Settings → Recover."))),
-            ReleasePending => ("Adapter release not confirmed", p.danger, Some((BannerKind::Danger,
-                "Network routes may remain. Stop both roles, then use Settings → Recover before restarting TUN."))),
+            Stopped => (tr("Stopped", "已停止"), p.text_muted, None),
+            ProxyOnly => (tr("Local proxy only · TUN off", "仅本地代理 · TUN 已关闭"), p.success, None),
+            Capturing => (tr("TUN active · Local proxy", "TUN 已接管 · 本地代理"), p.success, None),
+            Checking => (tr("Checking Forward status", "正在检查 Forward 状态"), p.warning, Some((BannerKind::Warning,
+                tr("Waiting for confirmation. Do not assume traffic is going through TUN.", "正在等待确认，暂时无法确定流量是否经过 TUN。")))),
+            Unknown => (tr("Forward status unknown", "Forward 状态未知"), p.danger, Some((BannerKind::Danger,
+                tr("Cannot confirm traffic routing. Check the runtime in Settings and see Logs.", "无法确认流量走向。请在「设置」中检查运行状态，并查看日志。")))),
+            CaptureUnknown => (tr("TUN status unknown", "TUN 状态未知"), p.warning, Some((BannerKind::Warning,
+                tr("Forward is running, but TUN is not confirmed. Traffic may bypass the proxy.", "Forward 正在运行，但尚未确认 TUN 接管。流量可能绕过代理。")))),
+            Attaching => (tr("TUN not active · Connecting", "TUN 尚未接管 · 正在连接"), p.warning, Some((BannerKind::Warning,
+                tr("Only the local proxy is running. Traffic may bypass it until TUN connects.", "当前仅本地代理在运行。TUN 接通前，流量可能绕过代理。")))),
+            CaptureFailed => (tr("TUN failed · Local proxy only", "TUN 启动失败 · 仅本地代理"), p.danger, Some((BannerKind::Danger,
+                tr("Apps not configured for the proxy may connect directly. Check Logs or restart TUN.", "未配置代理的应用可能直连。请查看日志或重启 TUN。")))),
+            CaptureBlocked => (tr("TUN blocked · Local proxy only", "TUN 受阻 · 仅本地代理"), p.danger, Some((BannerKind::Danger,
+                tr("Adapter release not confirmed. Traffic may bypass the proxy. Stop both roles, then use Settings → Recover.", "未确认网卡已释放，流量可能绕过代理。请停止所有运行中的组件，再到「设置」中执行恢复。")))),
+            ReleasePending => (tr("Adapter release not confirmed", "尚未确认网卡已释放"), p.danger, Some((BannerKind::Danger,
+                tr("Network routes may remain. Stop both roles, then use Settings → Recover before restarting TUN.", "网络路由可能仍有残留。请停止所有运行中的组件，在「设置」中执行恢复后再重启 TUN。")))),
         }
     }
 }
@@ -97,7 +98,7 @@ impl InterconnApp {
             && self.capture_phase == "stopped"
         {
             line = line.push(
-                button(text("Restart TUN").size(13))
+                button(text(self.tr("Restart TUN", "重启 TUN")).size(13))
                     .style(theme::secondary_btn(p))
                     .on_press(Message::RestartCapture),
             );
@@ -113,9 +114,9 @@ impl InterconnApp {
             line = line.push(
                 button(
                     text(if self.forward_details_open {
-                        "Hide"
+                        self.tr("Hide", "收起")
                     } else {
-                        "Details"
+                        self.tr("Details", "查看详情")
                     })
                     .size(12),
                 )

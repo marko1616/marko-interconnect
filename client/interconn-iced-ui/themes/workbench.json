@@ -1,0 +1,204 @@
+{
+  "format": "interconn.theme/1",
+  "name": "Endfield · Workbench",
+  "palette": {
+    "shared": {
+      "signal": "#FEEC00",
+      "button": "#FEEC00",
+      "onButton": "#171717",
+      "rail": "#1B1B1B",
+      "railText": "#F3F3F3",
+      "railHint": "#A5A5A5",
+      "railHover": "#303030",
+      "chart": "#202123",
+      "chartText": "#FAFAFA",
+      "chartHint": "#BDBDBD",
+      "chartLine": "#494949",
+      "uplink": "#D6E9EC",
+      "regA": "#E4432A",
+      "regB": "#EEEDE7",
+      "regC": "#FEEC00"
+    },
+    "light": {
+      "ground": "#EAEAE6",
+      "paper": "#FFFFFF",
+      "alt": "#E1E1DC",
+      "ink": "#161717",
+      "muted": "#535452",
+      "line": "#D1D2CF",
+      "edge": "#BDBDBA",
+      "opposite": "#262626",
+      "inverse": "#FFFFFF",
+      "focus": "#755C00",
+      "success": "#08684F",
+      "progress": "#125795",
+      "warning": "#985000",
+      "failure": "#B73023",
+      "elevation": "#0000000D"
+    },
+    "dark": {
+      "ground": "#191A1C",
+      "paper": "#343537",
+      "alt": "#28292B",
+      "ink": "#F8F8F5",
+      "muted": "#C0C0C0",
+      "line": "#424241",
+      "edge": "#565654",
+      "opposite": "#EEEEEB",
+      "inverse": "#161616",
+      "focus": "#FFFA00",
+      "success": "#6CE6BB",
+      "progress": "#87C7FA",
+      "warning": "#FFB45F",
+      "failure": "#FF8776",
+      "elevation": "#00000030"
+    }
+  },
+  "type": {
+    "family": "Saira",
+    "dataWidth": 113,
+    "displayWidth": 115,
+    "heading": 34,
+    "headingWeight": 750,
+    "metric": 26,
+    "eyebrowSpacing": 0.15
+  },
+  "metrics": {"railWidth": 200, "panelGap": 14, "gutter": 24, "density": 0.96},
+  "motion": {
+    "short": {"time": 100, "curve": [0.2, 0, 0, 1]},
+    "reveal": {"time": 120, "curve": [0.2, 0, 0, 1]},
+    "pulse": {"time": 1250, "curve": [0.35, 0, 0.25, 1]}
+  },
+  "components": {
+    "workspace": {
+      "fill": "$ground",
+      "ink": "$ink",
+      "layers": [
+        {
+          "kind": "contours",
+          "ink": "$ink",
+          "opacity": 0.075,
+          "seed": 173,
+          "zoom": 1.2,
+          "spacing": 0.105,
+          "fade": "sides",
+          "width": 780,
+          "height": 225,
+          "anchor": "topRight"
+        }
+      ]
+    },
+    "rail": {"fill": "$alt", "ink": "$ink", "layers": []},
+    "map": {
+      "layers": [
+        {
+          "kind": "contours",
+          "ink": "$muted",
+          "opacity": 0.18,
+          "seed": 428,
+          "zoom": 1.13,
+          "spacing": 0.093,
+          "fade": "vertical",
+          "width": 350,
+          "height": 415,
+          "anchor": "center"
+        }
+      ]
+    },
+    "registration": {"layers": [{"kind": "bands", "ink": ["$regA", "$regB", "$regC"], "ratios": [1, 1, 4]}]},
+    "navItem": {
+      "ink": "$muted",
+      "radius": 2,
+      "motion": "short",
+      "states": {
+        "hover": {"ink": "$ink", "fill": "$paper", "shift": 0},
+        "selected": {"ink": "$chartText", "fill": "$chart", "shift": 0, "indicator": {"width": 5, "ink": "$signal"}}
+      }
+    },
+    "panel": {
+      "ink": "$ink",
+      "fill": "$paper",
+      "stroke": "$line",
+      "radius": 2,
+      "shadow": [0, 4, 16, "$elevation"]
+    },
+    "field": {
+      "ink": "$ink",
+      "fill": "$paper",
+      "radius": 2,
+      "stroke": "$edge",
+      "motion": "short",
+      "states": {"hover": {"stroke": "$muted"}, "focus": {"stroke": "$focus"}}
+    },
+    "secondary": {
+      "fill": "$paper",
+      "ink": "$ink",
+      "radius": 2,
+      "stroke": "$edge",
+      "motion": "short",
+      "states": {"hover": {"fill": "$alt", "stroke": "$muted"}, "pressed": {"scale": 0.98}}
+    },
+    "primary": {
+      "fill": "$button",
+      "ink": "$onButton",
+      "stroke": "$button",
+      "radius": 1,
+      "motion": "short",
+      "mark": {"polygon": [[0, 0], [34, 0], [34, 50], [34, 100], [0, 100]], "width": 11, "height": 15, "offset": 0},
+      "states": {
+        "hover": {
+          "fill": "$signal",
+          "stroke": "$signal",
+          "radius": 1,
+          "mark": {"polygon": [[0, 0], [0, 0], [100, 50], [0, 100], [0, 100]], "offset": 3.5},
+          "labelShift": 6
+        },
+        "pressed": {"scale": 0.97},
+        "disabled": {"fill": "$alt", "ink": "$muted", "stroke": "$line"}
+      }
+    },
+    "confirm": {
+      "fill": "$button",
+      "ink": "$onButton",
+      "radius": 9999,
+      "ring": {"gap": 3, "width": 1, "ink": "$ink"},
+      "motion": "short",
+      "states": {"hover": {"fill": "$signal", "scale": 1.02}, "pressed": {"scale": 0.97}}
+    },
+    "utility": {"radius": 9999, "motion": "short", "states": {"hover": {"turn": 90}}},
+    "telemetry": {"fill": "$chart", "ink": "$chartText", "stroke": "$chart", "radius": 3, "layers": []},
+    "plot": {"lineWidth": 2, "grid": "$chartLine", "series": ["$signal", "$uplink"], "fillOpacity": 0.22},
+    "receipt": {
+      "fill": "$paper",
+      "ink": "$ink",
+      "radius": 2,
+      "stroke": "$line",
+      "accent": "$progress",
+      "railSize": 5,
+      "tint": 0.065,
+      "motion": "reveal",
+      "layers": [{"kind": "hatch", "angle": -45, "pitch": 5, "width": 1, "ink": "$ink", "opacity": 0.045}],
+      "states": {
+        "pending": {"accent": "$progress"},
+        "applied": {"accent": "$success"},
+        "unchanged": {"accent": "$success", "tint": 0.025},
+        "partial": {"accent": "$warning"},
+        "failed": {"accent": "$failure", "tint": 0.085},
+        "restart": {"accent": "$warning"},
+        "unconfirmed": {"accent": "$warning"}
+      }
+    },
+    "availability": {
+      "ink": "$muted",
+      "fill": "$alt",
+      "radius": 2,
+      "states": {
+        "notApplicable": {"ink": "$muted"},
+        "unavailable": {"ink": "$warning"},
+        "stopped": {"ink": "$muted"},
+        "running": {"ink": "$success"},
+        "unknown": {"ink": "$progress"}
+      }
+    }
+  }
+}

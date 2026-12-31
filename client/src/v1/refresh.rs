@@ -62,6 +62,16 @@ impl Trigger {
     }
 }
 
+/// Last completed operator action, independent of the timer's latest result.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct ManualReceipt {
+    trigger: &'static str,
+    last_attempt_ms: u64,
+    outcome: Outcome,
+    revision: String,
+    detail: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct RefreshStatus {
     pub route: RefreshRoute,
@@ -71,6 +81,7 @@ pub(super) struct RefreshStatus {
     pub revision: String,
     pub detail: String,
     pub last_attempt_ms: u64,
+    pub manual: Option<ManualReceipt>,
     pub last_applied_ms: u64,
     pub in_progress: bool,
     #[serde(skip)]
@@ -127,6 +138,7 @@ impl RefreshControl {
                 revision: revision.unwrap_or_default(),
                 detail: String::new(),
                 last_attempt_ms: 0,
+                manual: None,
                 last_applied_ms: 0,
                 in_progress: false,
                 attempt: None,
@@ -250,7 +262,7 @@ impl RefreshControl {
         if let Ok(mut s) = self.status.lock() {
             s.in_progress = true;
             s.last_route = Some(trigger.route(s.route));
-            s.last_attempt_ms = now_ms();
+            s.last_attempt_ms = now_ms().max(s.last_attempt_ms.saturating_add(1));
             s.attempt = Some((target, trigger, Instant::now()));
             super::diagnostics::event("DEBUG", "refresh", "refresh.begin",
                 format!("target={target} trigger={trigger:?} requested_route={:?} interval_s={}", trigger.route(s.route), s.interval_secs));
@@ -263,6 +275,15 @@ impl RefreshControl {
         let mut context = String::new();
         if let Ok(mut s) = self.status.lock() {
             repeated = s.outcome == outcome && s.detail == detail && revision.is_none();
+            let operator = s
+                .attempt
+                .as_ref()
+                .and_then(|(_, trigger, _)| match trigger {
+                    Trigger::Manual => Some("manual"),
+                    Trigger::Current => Some("current"),
+                    Trigger::Direct => Some("direct"),
+                    _ => None,
+                });
             if let Some((target, trigger, started)) = s.attempt.take() {
                 context = format!("target={target} trigger={trigger:?} elapsed_ms={} ", started.elapsed().as_millis());
                 repeated &= trigger == Trigger::Timer;
@@ -272,6 +293,15 @@ impl RefreshControl {
             s.detail = detail.chars().take(512).collect();
             if let Some(r) = revision {
                 s.revision = r.to_owned();
+            }
+            if let Some(trigger) = operator {
+                s.manual = Some(ManualReceipt {
+                    trigger,
+                    last_attempt_ms: s.last_attempt_ms,
+                    outcome,
+                    revision: s.revision.clone(),
+                    detail: s.detail.clone(),
+                });
             }
             if matches!(outcome, Outcome::Applied | Outcome::OfflineFallback) {
                 s.last_applied_ms = now_ms();
@@ -922,4 +952,22 @@ mod tests {
         cache.save(None);
         assert!(cache.acquire(&src, StartMode::Cached).is_err());
     }
+}
+
+#[test]
+fn timer_does_not_rewrite_last_operator_result() {
+    let c = RefreshControl::new(RefreshRoute::Current, 60, Some("v1".into()));
+    c.begin("forward", Trigger::Direct);
+    assert!(c.snapshot().unwrap().manual.is_none());
+    c.record(Outcome::Failed, None, "timeout");
+    c.begin("forward", Trigger::Timer);
+    c.record(Outcome::Applied, Some("v2"), "ok");
+    let status = c.snapshot().unwrap();
+    let manual = status.manual.unwrap();
+    assert_eq!(
+        (manual.trigger, manual.outcome, manual.revision.as_str()),
+        ("direct", Outcome::Failed, "v1")
+    );
+    assert!(manual.last_attempt_ms < status.last_attempt_ms);
+    assert_eq!(status.outcome, Outcome::Applied);
 }

@@ -5,9 +5,10 @@ import re
 import shutil
 import tarfile
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import ZipFile, is_zipfile
 
 from server.contracts import Invalid
 
@@ -27,6 +28,42 @@ FONT_ASSETS = (
         '6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf',
         {
             'fonts/ttf/JetBrainsMono-Regular.ttf': 'JetBrainsMono-Regular.ttf',
+        },
+    ),
+    # Static Saira faces: variable-font axis defaults are renderer-dependent.
+    (
+        'https://fonts.gstatic.com/s/saira/v23/memWYa2wxmKQyPMrZX79wwYZQMhsyuShhKMjjbU9uXuA71rCosg.ttf',
+        '933a6bcc6b58e4d9840f37216ab10fd6cb13e61e4db88fa88680b5e0158cd815',
+        {'Saira-Regular.ttf': 'Saira-Regular.ttf'},
+    ),
+    (
+        'https://fonts.gstatic.com/s/saira/v23/memWYa2wxmKQyPMrZX79wwYZQMhsyuShhKMjjbU9uXuA72jCosg.ttf',
+        '3d953694fa347c62d10f357aa11268809b9bd453334d99a7ed4ea7bacf4f5e7f',
+        {'Saira-Medium.ttf': 'Saira-Medium.ttf'},
+    ),
+    (
+        'https://fonts.gstatic.com/s/saira/v23/memWYa2wxmKQyPMrZX79wwYZQMhsyuShhKMjjbU9uXuA74TFosg.ttf',
+        'f140663807c442d03c4c04ebe695c01d16425ee09fbf132031adeb558330c9fd',
+        {'Saira-SemiBold.ttf': 'Saira-SemiBold.ttf'},
+    ),
+    (
+        'https://fonts.gstatic.com/s/saira/v23/memWYa2wxmKQyPMrZX79wwYZQMhsyuShhKMjjbU9uXuA773Fosg.ttf',
+        '358575c9245022c6ea14323afa79a1d2efa30bcd783c84caae32dba8fb88d230',
+        {'Saira-Bold.ttf': 'Saira-Bold.ttf'},
+    ),
+    (
+        'https://fonts.gstatic.com/s/saira/v23/memWYa2wxmKQyPMrZX79wwYZQMhs4-ShhKMjjbU9uXuA773Fosg.ttf',
+        '551e3954e12e5fad53ece78e7e5c7562f6a6335a929afa665cd72844cf1d49a1',
+        {'Saira-SemiExpandedBold.ttf': 'Saira-SemiExpandedBold.ttf'},
+    ),
+    # Original, unmodified Simplified Chinese faces. Licence: docs/windows-desktop.md.
+    (
+        'https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip',
+        'fb02c86e358cd9aad8d4dfa957ee502381e7ee2e94499a9133add4324b6ce69a',
+        {
+            f'HarmonyOS Sans/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_{weight}.ttf':
+                f'HarmonyOS_Sans_SC_{weight}.ttf'
+            for weight in ('Regular', 'Medium', 'Bold', 'Black')
         },
     ),
 )
@@ -67,28 +104,52 @@ def verified_asset(cache, url, digest, filename=None):
     return path
 
 
+def _font_stamp(fonts_dir, members):
+    """Detect missing, stale or damaged extractions without touching unrelated archives."""
+    stamp = hashlib.sha256()
+    for member, name in members.items():
+        path = fonts_dir / name
+        if not path.is_file() or path.is_symlink():
+            return None
+        stamp.update(f'{member}\0{name}\0'.encode())
+        with path.open('rb') as stream:
+            stamp.update(hashlib.file_digest(stream, 'sha256').digest())
+    return stamp.digest()
+
+
 def ensure_iced_fonts(root):
-    """Download and verify Inter + JetBrains Mono TTFs into client/target/fonts/."""
+    """Download and verify Saira, Inter, JetBrains Mono and HarmonyOS Sans SC."""
     root = Path(root).resolve()
     fonts_dir = root / 'client/target/fonts'
     fonts_dir.mkdir(parents=True, exist_ok=True)
-    expected = [name for _, _, members in FONT_ASSETS for name in members.values()]
-    if all((fonts_dir / name).is_file() and (fonts_dir / name).stat().st_size > 0 for name in expected):
-        return fonts_dir
     cache = root / 'client/target/runtime-downloads'
     for url, digest, members in FONT_ASSETS:
+        stamp = fonts_dir / f'.extracted-{digest}'
+        if not stamp.is_symlink() and stamp.is_file() and stamp.read_bytes() == _font_stamp(fonts_dir, members):
+            continue
         archive = verified_asset(cache, url, digest)
-        with ZipFile(archive) as src:
+        # Only a pinned, single-face TTF or OTF can be supplied outside a ZIP.
+        with (ZipFile(archive) if is_zipfile(archive) else nullcontext()) as src:
+            if src is None and (len(members) != 1 or archive.suffix not in ('.ttf', '.otf')):
+                raise Invalid(f'Expected a font archive or a single TTF/OTF: {archive.name}')
             for member, out_name in members.items():
                 dest = fonts_dir / out_name
                 with tempfile.NamedTemporaryFile(dir=fonts_dir, delete=False) as tmp:
                     tmp_path = Path(tmp.name)
                 try:
-                    with src.open(member) as inp, tmp_path.open('wb') as dst:
+                    source = src.open(member) if src is not None else archive.open('rb')
+                    with source as inp, tmp_path.open('wb') as dst:
                         shutil.copyfileobj(inp, dst)
                     tmp_path.replace(dest)
                 finally:
                     tmp_path.unlink(missing_ok=True)
+        extracted = _font_stamp(fonts_dir, members)
+        if extracted is None:
+            raise Invalid(f'Incomplete font extraction: {archive.name}')
+        with tempfile.TemporaryDirectory(dir=fonts_dir) as tmp:
+            candidate = Path(tmp) / 'stamp'
+            candidate.write_bytes(extracted)
+            candidate.replace(stamp)
     return fonts_dir
 
 

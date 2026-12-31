@@ -1134,3 +1134,40 @@ fn start_and_reload_choices_are_explicit_independent_commands() {
     assert!(cache_age(Some(1), 3_600_001).contains("1 h"));
     assert!(cache_age(Some(100), 10).contains("just now"));
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tunnel {
+    NotApplicable,
+    Blocked,
+    Stopped,
+    Running,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pending,
+    Applied,
+    Unchanged,
+    Partial,
+    Failed,
+    Restart,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub verdict: Verdict,
+    pub detail: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Receipt {
+    pub route: Option<Reload>,
+    pub time: u64,
+    pub since: std::time::Instant,
+    pub roles: [Option<Record>; 2],
+    pub collapsed: bool,
+    pub expanded: bool,
+}

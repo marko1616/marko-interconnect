@@ -1,0 +1,405 @@
+{
+  "format": "interconn.theme/1",
+  "name": "Blueprint",
+  "palette": {
+    "shared": {
+      "signal": "#52DEFF",
+      "button": "#5EDFFF",
+      "onButton": "#071C2F",
+      "rail": "#092640",
+      "railText": "#F1F8FE",
+      "railHint": "#AFCAE1",
+      "railHover": "#163C58",
+      "chart": "#092F50",
+      "chartText": "#FAFAFA",
+      "chartHint": "#BDBDBD",
+      "chartLine": "#205275",
+      "uplink": "#C1EEAD",
+      "regA": "#E4432A",
+      "regB": "#EEEDE7",
+      "regC": "#52DEFF"
+    },
+    "light": {
+      "ground": "#E6F0F7",
+      "paper": "#FAFDFF",
+      "alt": "#E7F1F9",
+      "ink": "#082A49",
+      "muted": "#455F72",
+      "line": "#C2D8E6",
+      "edge": "#9FBBCE",
+      "opposite": "#262626",
+      "inverse": "#FFFFFF",
+      "focus": "#006189",
+      "success": "#08684F",
+      "progress": "#125795",
+      "warning": "#985000",
+      "failure": "#B73023",
+      "elevation": "#0000000D"
+    },
+    "dark": {
+      "ground": "#071829",
+      "paper": "#112C42",
+      "alt": "#1A3851",
+      "ink": "#F0F8FF",
+      "muted": "#BBD3EC",
+      "line": "#254861",
+      "edge": "#426580",
+      "opposite": "#EEEEEB",
+      "inverse": "#161616",
+      "focus": "#6ADDF6",
+      "success": "#6CE6BB",
+      "progress": "#87C7FA",
+      "warning": "#FFB45F",
+      "failure": "#FF8776",
+      "elevation": "#00000030"
+    }
+  },
+  "type": {
+    "family": "Saira",
+    "dataWidth": 112,
+    "displayWidth": 125,
+    "heading": 30,
+    "headingWeight": 750,
+    "metric": 26,
+    "eyebrowSpacing": 0.15
+  },
+  "metrics": {
+    "railWidth": 200,
+    "panelGap": 11,
+    "gutter": 25,
+    "density": 1
+  },
+  "motion": {
+    "short": {
+      "time": 200,
+      "curve": [
+        0.22,
+        1,
+        0.36,
+        1
+      ]
+    },
+    "reveal": {
+      "time": 260,
+      "curve": [
+        0.16,
+        1,
+        0.3,
+        1
+      ]
+    },
+    "pulse": {
+      "time": 1250,
+      "curve": [
+        0.35,
+        0,
+        0.25,
+        1
+      ]
+    }
+  },
+  "components": {
+    "workspace": {
+      "fill": "$ground",
+      "ink": "$ink",
+      "layers": [
+        {
+          "kind": "grid",
+          "ink": "$ink",
+          "pitch": 21,
+          "width": 1,
+          "opacity": 0.06
+        }
+      ]
+    },
+    "rail": {
+      "fill": "$rail",
+      "ink": "$railText",
+      "layers": []
+    },
+    "map": {
+      "layers": [
+        {
+          "kind": "grid",
+          "ink": "$signal",
+          "pitch": 23,
+          "width": 1,
+          "opacity": 0.12
+        }
+      ]
+    },
+    "registration": {
+      "layers": [
+        {
+          "kind": "bands",
+          "ink": [
+            "$regA",
+            "$regB",
+            "$regC"
+          ],
+          "ratios": [
+            1,
+            1,
+            4
+          ]
+        }
+      ]
+    },
+    "navItem": {
+      "ink": "$railHint",
+      "radius": 5,
+      "motion": "short",
+      "states": {
+        "hover": {
+          "ink": "$railText",
+          "fill": "$railHover",
+          "shift": 2
+        },
+        "selected": {
+          "ink": "$onButton",
+          "fill": "$signal",
+          "shift": 0
+        }
+      }
+    },
+    "panel": {
+      "ink": "$ink",
+      "fill": "$paper",
+      "stroke": "$line",
+      "radius": 7,
+      "shadow": [
+        0,
+        4,
+        16,
+        "$elevation"
+      ]
+    },
+    "field": {
+      "ink": "$ink",
+      "fill": "$paper",
+      "radius": 2,
+      "stroke": "$edge",
+      "motion": "short",
+      "states": {
+        "hover": {
+          "stroke": "$muted"
+        },
+        "focus": {
+          "stroke": "$focus"
+        }
+      }
+    },
+    "secondary": {
+      "fill": "$paper",
+      "ink": "$ink",
+      "radius": 2,
+      "stroke": "$edge",
+      "motion": "short",
+      "states": {
+        "hover": {
+          "fill": "$alt",
+          "stroke": "$muted"
+        },
+        "pressed": {
+          "scale": 0.98
+        }
+      }
+    },
+    "primary": {
+      "fill": "$button",
+      "ink": "$onButton",
+      "stroke": "$button",
+      "radius": 7,
+      "motion": "short",
+      "mark": {
+        "polygon": [
+          [
+            0,
+            0
+          ],
+          [
+            34,
+            0
+          ],
+          [
+            34,
+            50
+          ],
+          [
+            34,
+            100
+          ],
+          [
+            0,
+            100
+          ]
+        ],
+        "width": 11,
+        "height": 15,
+        "offset": 0
+      },
+      "states": {
+        "hover": {
+          "fill": "$signal",
+          "stroke": "$signal",
+          "radius": 12,
+          "mark": {
+            "polygon": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                100,
+                50
+              ],
+              [
+                0,
+                100
+              ],
+              [
+                0,
+                100
+              ]
+            ],
+            "offset": 3.5
+          },
+          "labelShift": 6
+        },
+        "pressed": {
+          "scale": 0.97
+        },
+        "disabled": {
+          "fill": "$alt",
+          "ink": "$muted",
+          "stroke": "$line"
+        }
+      }
+    },
+    "confirm": {
+      "fill": "$button",
+      "ink": "$onButton",
+      "radius": 9999,
+      "ring": {
+        "gap": 3,
+        "width": 1,
+        "ink": "$ink"
+      },
+      "motion": "short",
+      "states": {
+        "hover": {
+          "fill": "$signal",
+          "scale": 1.02
+        },
+        "pressed": {
+          "scale": 0.97
+        }
+      }
+    },
+    "utility": {
+      "radius": 9999,
+      "motion": "short",
+      "states": {
+        "hover": {
+          "turn": 90
+        }
+      }
+    },
+    "telemetry": {
+      "fill": "$chart",
+      "ink": "$chartText",
+      "stroke": "$chart",
+      "radius": 3,
+      "layers": [
+        {
+          "kind": "hatch",
+          "angle": -45,
+          "pitch": 6,
+          "width": 1,
+          "ink": "$chartText",
+          "opacity": 0.03
+        }
+      ]
+    },
+    "plot": {
+      "lineWidth": 2,
+      "grid": "$chartLine",
+      "series": [
+        "$signal",
+        "$uplink"
+      ],
+      "fillOpacity": 0.22
+    },
+    "receipt": {
+      "fill": "$paper",
+      "ink": "$ink",
+      "radius": 3,
+      "stroke": "$line",
+      "accent": "$progress",
+      "railSize": 5,
+      "tint": 0.065,
+      "motion": "reveal",
+      "layers": [
+        {
+          "kind": "hatch",
+          "angle": -45,
+          "pitch": 5,
+          "width": 1,
+          "ink": "$ink",
+          "opacity": 0.045
+        }
+      ],
+      "states": {
+        "pending": {
+          "accent": "$progress"
+        },
+        "applied": {
+          "accent": "$success"
+        },
+        "unchanged": {
+          "accent": "$success",
+          "tint": 0.025
+        },
+        "partial": {
+          "accent": "$warning"
+        },
+        "failed": {
+          "accent": "$failure",
+          "tint": 0.085
+        },
+        "restart": {
+          "accent": "$warning"
+        },
+        "unconfirmed": {
+          "accent": "$warning"
+        }
+      }
+    },
+    "availability": {
+      "ink": "$muted",
+      "fill": "$alt",
+      "radius": 2,
+      "states": {
+        "notApplicable": {
+          "ink": "$muted"
+        },
+        "unavailable": {
+          "ink": "$warning"
+        },
+        "stopped": {
+          "ink": "$muted"
+        },
+        "running": {
+          "ink": "$success"
+        },
+        "unknown": {
+          "ink": "$progress"
+        }
+      }
+    }
+  }
+}

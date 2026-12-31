@@ -394,7 +394,7 @@ fn request(req: Request) -> Result<Value, String> {
     match req {
         Request::Status => {
             let fwd_state = status(FORWARD)?;
-            let wg_state = status(WG)?;
+            let wg_state = status(WG);
             let refresh: Option<Value> = if fwd_state == ServiceState::Running {
                 selector(br#"{"op":"refresh_status"}"#)
                     .ok()
@@ -402,7 +402,7 @@ fn request(req: Request) -> Result<Value, String> {
             } else {
                 None
             };
-            let wg_refresh: Option<Value> = if wg_state == ServiceState::Running {
+            let wg_refresh: Option<Value> = if matches!(wg_state, Ok(ServiceState::Running)) {
                 marko_windows_selector_pipe::exchange_wg(b"refresh_status", || service_pid(WG))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok())
@@ -411,7 +411,8 @@ fn request(req: Request) -> Result<Value, String> {
             };
             Ok(json!({
                 "forward": format!("{fwd_state:?}"),
-                "wg": format!("{wg_state:?}"),
+                "wg": wg_state.as_ref().map(|s| format!("{s:?}")).unwrap_or_else(|_| "Unavailable".into()),
+                "wg_status_error": wg_state.as_ref().err(),
                 "wg_configured": i.wg,
                 "preferences": i.preferences,
                 "device": i.device,
@@ -419,7 +420,7 @@ fn request(req: Request) -> Result<Value, String> {
                 "cache_saved_ms": Source::canonical_base(&i.base).ok().and_then(|s| {
                     let store = service_store(s.as_str()).ok()?;
                     let t = store.saved_ms(&i.device, &i.preferences.profile)?;
-                    if i.wg && wg_state != ServiceState::Running {
+                    if i.wg && !matches!(wg_state, Ok(ServiceState::Running)) {
                         Some(t.min(crate::v1::refresh::WgCache { store, device: i.device.clone() }.saved_ms()?))
                     } else { Some(t) }
                 }),
@@ -436,7 +437,7 @@ fn request(req: Request) -> Result<Value, String> {
                 _ => "reload",
             };
             let f_running = status(FORWARD)? == ServiceState::Running;
-            let w_running = status(WG)? == ServiceState::Running;
+            let w_running = op == "reload" && i.wg && status(WG)? == ServiceState::Running;
             if !f_running && !w_running {
                 return Err("Start Forward or WireGuard service before reloading configuration".into());
             }

@@ -116,3 +116,25 @@ Use [IRM-1](modules/README.md) for configuration, matching, ordering and executi
 The DNS history examples below describe the old client. Real IP flows no longer consult previous DNS answers.
 
 The [ICR1 owner record](routing-review-icr1.md) distinguishes definition quality, UB classification and support for retaining the implementation. The [contract review](routing-contract-review.md) includes counterexamples, proposed invariants and acceptance cases for Windows Forward. Neither changes the runtime guarantees above.
+
+### Desktop view and result boundaries
+
+- The portable folder probe precedes startup recovery and drops its lock immediately. Only the existing broker or recovery guard can actually own the directory. A conflict selects a read-only explanation; checking again re-enters the originating flow. Foreground handoff is best effort and targets a visible, older process of the same executable path. It never kills a process or treats a title/PID alone as proof.
+- RefreshControl.begin records a monotonic-per-worker attempt time and trigger. record commits a separate bounded last manual snapshot for Current, Direct or Manual. Timers cannot overwrite it. A UI request starts one pending record per intended participant. Neither a successful enqueue nor a stale or different-path report is success. A matching report after dispatch settles each record. Missing reports become unknown after 60 seconds, not successful. Late reports may resolve them. The worker does not assign a global transaction ID: wall-clock changes, concurrent other controllers on the same route and separately upgraded Windows workers limit correlation. A dual refresh is not atomic.
+- Role evidence: running takes precedence over absent assignment; unassigned is not applicable, a failed service query or pending adapter release is unavailable, a confirmed stopped configured role exposes Start, incomplete evidence is unknown. Runtime transitions never depend on the theme.
+- Theme files are local data. The parser bounds JSON size, numeric drawing parameters and palette references, and resolves both polarities before selection. Theme paths cannot load scripts, fonts, remote content or bitmap art. The shell uses native vector geometry for charts and backgrounds, the baseline status dot and text navigation, and the default window icon. English is the default. Simplified Chinese is an explicit local preference, independent of the two UI themes (Endfield and Original). Only endfield.theme.json can override the Endfield slot; device names, remote labels and raw diagnostics remain data. Theme selection and tuning persist separately from network settings.
+
+- Animation is a view-only projection. Each control stores either a settled value or a timed transition with a monotonic start; reversing starts from the current interpolated value. Page or receipt identity changes start a reveal. Only pending receipts and active transitions request further frames. Reduced motion snaps controls and keeps status text without a looping meter. No animation issues a command or completes a receipt.
+- A session-local paired traffic history holds at most 7,200 samples and one hour. Counter regression, missing samples or a stopped Forward reset history. Both pages share the selected range. The graph retains the highest-rate measured pair per display bucket, not a sum of unrelated peaks. Missing history is empty, not a zero measurement.
+
+### Dashboard launch source
+
+The [dashboard](../client/interconn-iced-ui/src/dashboard.rs) maps status and local drafts to a typed source. The [menu](../client/interconn-iced-ui/src/source_menu.rs) owns only visibility and hover. It sends a Launch choice, never an operation string. The UI rechecks the selected source and readiness at click time. The worker still owns all cache, device and profile validation.
+
+| State or event | Sources / transition |
+| --- | --- |
+| Stopped, matching cache | Selectable, default Cached. Same-target status polls keep the explicit choice. |
+| Stopped, no match | Latest only. A stale Cached click is rejected, never converted into a fetch. |
+| Different profile draft | Hide stale age; default Latest. Explicit Cached is validated after Configure. |
+| Start while busy, locked, unknown or running | No dispatch. Setup uses its existing Latest-only path. |
+| Confirmed running, changed profile or credential edit | Clear the in-memory choice. No launch source is persisted. |
