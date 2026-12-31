@@ -32,3 +32,10 @@ services:
       timeout: 5s
       start_period: 120s
       retries: 3
+
+# Keep the original network when unset. A separate name avoids reusing an
+# existing IPv4-only bridge, even on Compose versions that don't recreate it.
+networks:
+  default:
+    name: "${COMPOSE_PROJECT_NAME}_default${INTERCONN_IPV6:+_ipv6_}${INTERCONN_IPV6:-}"
+    enable_ipv6: ${INTERCONN_IPV6:-false}

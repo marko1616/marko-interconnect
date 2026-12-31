@@ -73,6 +73,32 @@ For SFA (sing-box for Android), use the native phone profile URL, not the Window
 
 If Compose cannot read a damaged project configuration, use `docker ps --filter label=com.docker.compose.service=config`. Check the exact project directory with `docker inspect` before using `docker stop` on that single container ID. Do not stop other projects or remove data. Repair the settings and resume setup as the original user.
 
+## IPv6 node probes
+
+The publisher runs its checks inside the `config` container, not on the host
+or the receiving device. A missing IPv6 route here can remove otherwise healthy
+nodes from every published profile. With INTERCONN_IPV6 unset, the original
+project network and IPv4 behavior are unchanged.
+
+For a Linux Engine with IPv6 bridge support (Engine 27+ for automatic ULA
+allocation), first check host IPv6 and both transport protocols on an isolated
+dual-stack bridge. Verify that the host can forward and masquerade IPv6 without
+losing its default route: enabling forwarding can change router advertisement
+handling. Do not disable packet filtering or switch to host mode. A bridge
+address, a local route or an HTTPS response alone does not prove tunnel health.
+
+After a successful preflight, set `INTERCONN_IPV6=true` in the project .env file.
+This switches to a distinct dual-stack network and keeps the published API
+on 127.0.0.1:8787 only. Remove that setting to return to the original network.
+For either transition, recreate only the publisher with the existing matching
+image (a restart alone does not change network attachment):
+
+    docker compose -f compose.yml up -d --no-deps --force-recreate --no-build --pull never config
+    bash start.sh status
+
+Wait for a fresh publication and verify the actual profile membership before
+relying on IPv6. Keep the separate local proxy running throughout.
+
 ## Safety & Failure Behavior
 
 - Every generated profile is validated against the real `sing-box check` binary before publication.
