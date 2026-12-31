@@ -94,16 +94,22 @@ pub fn load_draft(exe: &Path) -> DraftSettings {
             d.renderer = s.to_owned();
         }
     }
-    if let Some(s) = v["refresh_route"].as_str() {
-        if !s.is_empty() {
-            d.refresh_route = s.to_owned();
-        }
-    }
+    // Existing drafts without a route predate Current; preserve the original uplink default.
+    d.refresh_route = v["refresh_route"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("uplink")
+        .to_owned();
     if let Some(secs) = v["refresh_interval_secs"].as_u64() {
         if secs == 0 || (10..=86_400).contains(&secs) {
             d.refresh_interval_secs = secs;
         }
     }
+    d.refresh_retry_secs = v["refresh_retry_secs"]
+        .as_u64()
+        .filter(|s| (10..=86_400).contains(s))
+        .unwrap_or(0);
+    d.refresh_after_cached_start = v["refresh_after_cached_start"].as_bool().unwrap_or(false);
     d.tun_capture = v["tun_capture"]
         .as_bool()
         .unwrap_or_else(|| v["mode"].as_str() == Some("capture"));
@@ -158,6 +164,8 @@ pub fn save_draft(exe: &Path, draft: &DraftSettings) -> Result<(), String> {
             "renderer": draft.renderer,
             "refresh_route": draft.refresh_route,
             "refresh_interval_secs": draft.refresh_interval_secs,
+            "refresh_retry_secs": draft.refresh_retry_secs,
+            "refresh_after_cached_start": draft.refresh_after_cached_start,
             "mixed": {
                 "listen_addr": draft.mixed.listen_addr.trim(),
                 "port": draft.mixed.port,
@@ -695,4 +703,41 @@ fn dns_trace_is_an_opt_in_envelope_hint_not_a_control_field() {
     let room = 4096 - portable_frame("install", &json!(""), false).unwrap().len();
     assert_eq!(portable_frame("install", &json!("x".repeat(room)), true).unwrap().len(), 4096);
     assert!(portable_frame("install", &json!("x".repeat(room + 1)), true).is_err());
+}
+
+#[test]
+fn reload_settings_round_trip_without_storing_manual_commands() {
+    let dir = std::env::temp_dir().join(format!("interconn-refresh-{}", random_hex_32()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("test.exe");
+    let mut draft = DraftSettings::default();
+    draft.refresh_route = "current_then_direct".into();
+    draft.refresh_retry_secs = 25;
+    draft.refresh_interval_secs = 0;
+    draft.refresh_after_cached_start = true;
+    save_draft(&exe, &draft).unwrap();
+    let read = load_draft(&exe);
+    assert_eq!(read.refresh_route, "current_then_direct");
+    assert_eq!(read.refresh_retry_secs, 25);
+    assert_eq!(read.refresh_interval_secs, 0);
+    assert!(read.refresh_after_cached_start);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn new_drafts_use_current_but_legacy_drafts_keep_uplink() {
+    let dir = std::env::temp_dir().join(format!("interconn-old-refresh-{}", random_hex_32()));
+    let exe = dir.join("test.exe");
+    let fresh = load_draft(&exe);
+    assert_eq!(fresh.refresh_route, "current");
+    assert!(fresh.refresh_after_cached_start);
+    let path = data_file(&exe, "draft.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, br#"{"refresh_interval_secs":0}"#).unwrap();
+    let legacy = load_draft(&exe);
+    assert_eq!(legacy.refresh_route, "uplink");
+    assert!(!legacy.refresh_after_cached_start);
+    assert_eq!(legacy.refresh_interval_secs, 0);
+    assert_eq!(legacy.refresh_retry_secs, 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }

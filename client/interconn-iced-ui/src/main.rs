@@ -21,7 +21,7 @@ use iced::{Alignment, Color, Element, Length, Padding, Size, Subscription, Task,
 use model::{
     format_bytes, format_duration_ms, format_interval_short, format_rate, now_epoch_ms,
     parse_candidates, validate_mixed_inputs, validate_refresh_interval_input, DebugInspectReport, ManualTarget,
-    DraftMixed, DraftSettings, LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState,
+    cache_age, Launch, Reload, DraftMixed, DraftSettings, LogEntry, LogLevel, NavPage, RefreshRouteChoice, RefreshState,
     RendererChoice, SelectorNodes, TrafficFilter, TrafficSnapshot, UplinkCandidate,
     DEFAULT_REFRESH_INTERVAL_SECS,
 };
@@ -67,7 +67,7 @@ enum Message {
     ChangeCredentialsClicked,
     CancelCredentialsEdit,
     // Primary runtime controls
-    StartPrimary,
+    StartPrimary(Launch),
     StopForwardKeepWg,
     StopAll,
     ToggleWg,
@@ -80,7 +80,9 @@ enum Message {
     RefreshRouteSelected(RefreshRouteChoice),
     RefreshIntervalChanged(String),
     RefreshIntervalPreset(u64),
-    ReloadConfig,
+    ReloadConfig(Reload),
+    RefreshRetryChanged(String),
+    RefreshAfterCached(bool),
     ListenIpChanged(String),
     ListenPortChanged(String),
     AllowLanToggled(bool),
@@ -246,6 +248,9 @@ struct InterconnApp {
     tun_capture: bool,
     refresh_route: RefreshRouteChoice,
     refresh_interval: String,
+    refresh_retry: String,
+    refresh_after_cached: bool,
+    cache_saved_ms: Option<u64>,
     forward_refresh: Option<RefreshState>,
     wg_refresh: Option<RefreshState>,
     last_refresh_revision: String,
@@ -256,7 +261,7 @@ struct InterconnApp {
     proxy_user: String,
     proxy_pass: String,
     dirty: bool,
-    resume_after_configure: bool,
+    resume_after_configure: Option<Launch>,
 
     // Nodes / Proxies
     nodes: Option<SelectorNodes>,
@@ -373,6 +378,9 @@ impl InterconnApp {
             tun_capture: draft.tun_capture,
             refresh_route: saved_refresh_route,
             refresh_interval: draft.refresh_interval_secs.to_string(),
+            refresh_retry: draft.refresh_retry_secs.to_string(),
+            refresh_after_cached: draft.refresh_after_cached_start,
+            cache_saved_ms: None,
             forward_refresh: None,
             wg_refresh: None,
             last_refresh_revision: String::new(),
@@ -383,7 +391,7 @@ impl InterconnApp {
             proxy_user: draft.mixed.username.clone(),
             proxy_pass: String::new(),
             dirty: false,
-            resume_after_configure: false,
+            resume_after_configure: None,
 
             nodes: None,
             selected_group: String::new(),
@@ -471,6 +479,15 @@ impl InterconnApp {
             renderer: self.renderer_choice.key().to_owned(),
             refresh_route: self.refresh_route.key().to_owned(),
             refresh_interval_secs,
+            refresh_retry_secs: validate_refresh_interval_input(
+                if self.refresh_retry.trim().is_empty() {
+                    "0"
+                } else {
+                    &self.refresh_retry
+                },
+            )
+            .unwrap_or(0),
+            refresh_after_cached_start: self.refresh_after_cached,
             mixed: DraftMixed {
                 listen_addr: self.listen_addr.clone(),
                 port,
@@ -506,6 +523,9 @@ impl InterconnApp {
             "uplink": uplink.name,
             "refresh_route": self.refresh_route.key(),
             "refresh_interval_secs": refresh_interval_secs,
+            "refresh_retry_secs": validate_refresh_interval_input(if self.refresh_retry.trim().is_empty() { "0" } else { &self.refresh_retry })
+                .map_err(|_| "Retry interval must be 0 or 10–86400 seconds")?,
+            "refresh_after_cached_start": self.refresh_after_cached,
             "mixed": {
                 "listen_addr": addr,
                 "port": port,
@@ -662,7 +682,11 @@ impl InterconnApp {
     }
 
     fn needs_elevation_for(&self, action: &str, op: &str, tun: bool) -> bool {
-        let starts = matches!(action, "install") || matches!(op, "start" | "start_wg" | "configure");
+        let starts = matches!(action, "install")
+            || matches!(
+                op,
+                "start" | "start_latest" | "start_cached" | "start_wg" | "configure"
+            );
         starts && (self.wg_configured || op == "start_wg" || tun)
     }
 
@@ -788,21 +812,33 @@ impl InterconnApp {
                 self.token_input.clear();
                 Task::none()
             }
-            Message::StartPrimary => {
+            Message::StartPrimary(mode) => {
+                if mode == Launch::Cached && (!self.installed || self.connected_preview) {
+                    self.banner = Some((
+                        BannerKind::Warning,
+                        "Setup required".into(),
+                        "Finish setup with Latest Config before using the cache.".into(),
+                    ));
+                    return Task::none();
+                }
                 if self.busy_label.is_some() {
                     return Task::none();
                 }
                 self.banner = None;
                 if self.installed && !self.connected_preview && !self.dirty {
-                    let elev = self.needs_elevation_for("control", "start", self.tun_capture);
-                    self.busy_label = Some(if elev {
-                        "Starting WireGuard & Forward (elevation required)...".into()
-                    } else {
-                        "Starting Forward proxy...".into()
+                    let elev = self.needs_elevation_for("control", mode.op(), self.tun_capture);
+                    self.busy_label = Some(match mode {
+                        Launch::Cached => "Validating cached configuration and starting…".into(),
+                        Launch::Latest => "Fetching latest configuration and starting…".into(),
                     });
-                    self.spawn_portable_or_service("control", json!({"op": "start"}), "changed", elev)
+                    self.spawn_portable_or_service(
+                        "control",
+                        json!({"op": mode.op()}),
+                        "changed",
+                        elev,
+                    )
                 } else if self.installed && !self.connected_preview && self.dirty {
-                    self.resume_after_configure = true;
+                    self.resume_after_configure = Some(mode);
                     return self.update(Message::ApplySettings);
                 } else {
                     let prefs = match self.build_preferences_json() {
@@ -944,12 +980,29 @@ impl InterconnApp {
                 }
                 Task::none()
             }
-            Message::ReloadConfig => {
+            Message::RefreshRetryChanged(value) => {
+                self.refresh_retry = value;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::RefreshAfterCached(enabled) => {
+                self.refresh_after_cached = enabled;
+                self.dirty = self.installed;
+                self.persist_draft();
+                Task::none()
+            }
+            Message::ReloadConfig(route) => {
                 if self.busy_label.is_some() || (!self.forward_running && !self.wg_running) {
                     return Task::none();
                 }
                 self.busy_label = Some("Requesting configuration reload from publisher…".into());
-                self.spawn_portable_or_service("control", json!({"op": "reload"}), "reload", false)
+                self.spawn_portable_or_service(
+                    "control",
+                    json!({"op": route.op()}),
+                    "reload",
+                    false,
+                )
             }
             Message::ListenIpChanged(v) => {
                 self.listen_addr = v;
@@ -1030,11 +1083,15 @@ impl InterconnApp {
                 let prefs = match self.build_preferences_json() {
                     Ok(p) => p,
                     Err(e) => {
+                        self.resume_after_configure = None;
                         self.banner = Some((BannerKind::Warning, "Invalid Configuration".into(), e));
                         return Task::none();
                     }
                 };
                 let mut payload = json!({ "op": "configure", "preferences": prefs });
+                if let Some(mode) = self.resume_after_configure {
+                    payload["start_mode"] = json!(mode.key());
+                }
                 if !self.proxy_pass.trim().is_empty() {
                     payload["proxy_password"] = json!(self.proxy_pass.trim());
                 }
@@ -1437,6 +1494,9 @@ impl InterconnApp {
         if matches!(kind.as_str(), "status" | "changed" | "install" | "capture-debug" | "recover")
             && !matches!(&result, Ok(reply) if reply.ok) {
             self.forward_state = ForwardState::Unknown;
+            if kind == "changed" {
+                self.resume_after_configure = None;
+            }
         }
         if kind == "switch-service" {
             self.switching_mode = false;
@@ -1898,13 +1958,12 @@ impl InterconnApp {
                         self.banner = Some((BannerKind::Info, "Command reply".into(), msg.to_owned()));
                     }
                 }
-                if self.resume_after_configure {
-                    self.resume_after_configure = false;
-                    let elev = self.needs_elevation_for("control", "start", self.tun_capture);
+                if let Some(mode) = self.resume_after_configure.take() {
+                    let elev = self.needs_elevation_for("control", mode.op(), self.tun_capture);
                     self.busy_label = Some("Starting Forward with updated settings...".into());
                     return self.spawn_portable_or_service(
                         "control",
-                        json!({"op": "start"}),
+                        json!({"op": mode.op()}),
                         "changed",
                         elev,
                     );
@@ -1924,6 +1983,7 @@ impl InterconnApp {
         self.installed = true;
         self.forward_running = v["forward"].as_str() == Some("Running");
         self.wg_running = v["wg"].as_str() == Some("Running");
+        self.cache_saved_ms = v["cache_saved_ms"].as_u64();
         self.wg_configured = v["wg_configured"].as_bool().unwrap_or(self.wg_configured);
         if let Some(dev) = v["device"].as_str() {
             if !dev.is_empty() {
@@ -2014,6 +2074,13 @@ impl InterconnApp {
             if let Some(rr) = prefs["refresh_route"].as_str() {
                 self.refresh_route = RefreshRouteChoice::from_key(rr);
             }
+            self.refresh_retry = prefs["refresh_retry_secs"]
+                .as_u64()
+                .unwrap_or(0)
+                .to_string();
+            self.refresh_after_cached = prefs["refresh_after_cached_start"]
+                .as_bool()
+                .unwrap_or(false);
             if let Some(secs) = prefs["refresh_interval_secs"].as_u64() {
                 self.refresh_interval = secs.to_string();
             }
@@ -2800,7 +2867,7 @@ impl InterconnApp {
                             .padding(Padding::from([10, 24]))
                             .style(theme::primary_btn(p));
                         if self.busy_label.is_none() && self.selected_uplink.is_some() {
-                            start_btn = start_btn.on_press(Message::StartPrimary);
+                            start_btn = start_btn.on_press(Message::StartPrimary(Launch::Latest));
                         }
                         start_btn
                     }
@@ -2847,6 +2914,36 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     // PAGE 1: DASHBOARD (Clean Happy Path Control Center)
     // -------------------------------------------------------------------------
+    fn reload_controls(&self, p: Palette, reloading: bool) -> Element<'_, Message> {
+        let btn = |label: &'static str, route| {
+            let b = button(text(label).size(12))
+                .padding(Padding::from([7, 12]))
+                .style(theme::secondary_btn(p));
+            if self.busy_label.is_none() && !reloading && (self.forward_running || self.wg_running)
+            {
+                b.on_press(Message::ReloadConfig(route))
+            } else {
+                b
+            }
+        };
+        if !self.forward_running {
+            return btn("Reload WG", Reload::Legacy).into();
+        }
+        column![
+            btn(
+                if reloading {
+                    "Reloading…"
+                } else {
+                    "Reload via Current Config"
+                },
+                Reload::Current
+            ),
+            btn("Direct Reload", Reload::Direct)
+        ]
+        .spacing(4)
+        .into()
+    }
+
     fn view_dashboard(&self, p: Palette) -> Element<'_, Message> {
         let (state_label, state_color) = self.forward_label(p);
         // State-driven primary CTA (never mix Start with 3 Stops!)
@@ -2857,17 +2954,7 @@ impl InterconnApp {
         let uncertain = !self.service_mode && matches!(self.forward_state,
             ForwardState::Unknown | ForwardState::Checking);
         if !uncertain && (self.forward_running || self.wg_running) {
-            let mut reload_btn = button(text(if reloading {
-                "Reloading…"
-            } else {
-                "Reload Config"
-            }).size(13))
-            .padding(Padding::from([9, 14]))
-            .style(theme::secondary_btn(p));
-            if self.busy_label.is_none() && !reloading {
-                reload_btn = reload_btn.on_press(Message::ReloadConfig);
-            }
-            primary_controls = primary_controls.push(reload_btn);
+            primary_controls = primary_controls.push(self.reload_controls(p, reloading));
         }
         if uncertain {
             let mut stop = button(text("Stop All").size(13))
@@ -2900,13 +2987,31 @@ impl InterconnApp {
                 primary_controls = primary_controls.push(stop_all);
             }
         } else {
-            let mut start_btn = button(text("Start").size(14))
-                .padding(Padding::from([9, 24]))
-                .style(theme::primary_btn(p));
-            if self.busy_label.is_none() {
-                start_btn = start_btn.on_press(Message::StartPrimary);
-            }
-            primary_controls = primary_controls.push(start_btn);
+            let has_cache = self.cache_saved_ms.is_some();
+            let start = |title: &'static str, mode: Launch, primary: bool| {
+                let b = button(text(title).size(13)).padding(Padding::from([9, 14]));
+                let b = if primary {
+                    b.style(theme::primary_btn(p))
+                } else {
+                    b.style(theme::secondary_btn(p))
+                };
+                if self.busy_label.is_none()
+                    && (mode == Launch::Latest
+                        || (self.installed && !self.connected_preview && (has_cache || self.dirty)))
+                {
+                    b.on_press(Message::StartPrimary(mode))
+                } else {
+                    b
+                }
+            };
+            let latest = start("Start with Latest Config", Launch::Latest, !has_cache);
+            let cached = start("Start with Cached Config", Launch::Cached, has_cache);
+            let actions = if has_cache {
+                column![cached, latest]
+            } else {
+                column![latest, cached]
+            };
+            primary_controls = primary_controls.push(actions.spacing(4));
         }
 
         let uplink_short = self
@@ -2944,7 +3049,12 @@ impl InterconnApp {
                                     .unwrap_or_else(|_| "Invalid interval".into());
                                 (
                                     format!(
-                                        "Refresh: {} · {}",
+                                        "{} · Refresh: {} · {}",
+                                        if self.dirty {
+                                            "Cache checked on start".into()
+                                        } else {
+                                            cache_age(self.cache_saved_ms, now_epoch_ms())
+                                        },
                                         self.refresh_route.short_label(),
                                         interval_label
                                     ),
@@ -3201,16 +3311,7 @@ impl InterconnApp {
     // -------------------------------------------------------------------------
     fn view_proxies(&self, p: Palette) -> Element<'_, Message> {
         let reloading = self.forward_refresh.as_ref().is_some_and(|r| r.in_progress);
-        let mut reload_btn = button(text(if reloading {
-            "Reloading…"
-        } else {
-            "Reload Config"
-        }).size(12))
-        .padding(Padding::from([8, 12]))
-        .style(theme::secondary_btn(p));
-        if self.busy_label.is_none() && self.forward_running && !reloading {
-            reload_btn = reload_btn.on_press(Message::ReloadConfig);
-        }
+        let reload_btn = self.reload_controls(p, reloading);
         let header = row![
             text("Proxies").size(20).font(font_ui(Weight::Bold)),
             horizontal_space(),
@@ -3831,7 +3932,7 @@ impl InterconnApp {
                 .align_y(Alignment::Center),
                 row![
                     column![
-                        text("Background Config Refresh Route")
+                        text("Automatic Reload Route")
                             .size(12)
                             .color(p.text_secondary),
                         pick_list(
@@ -3845,10 +3946,16 @@ impl InterconnApp {
                         .style(theme::pick_style(p)),
                         text(match self.refresh_route {
                             RefreshRouteChoice::Uplink => "Pinned to the selected physical uplink via Forward's bound direct outbound (bypasses TUN & FakeIP).",
-                            RefreshRouteChoice::System => "Uses Windows system routing; while TUN is active, publisher HTTPS follows your active proxy policy.",
+                            RefreshRouteChoice::System => "Windows routing, which may bypass your policy when TUN is off.",
+                            RefreshRouteChoice::Current => "Follow the running policy, even with TUN off. Reject stays blocked.",
+                            RefreshRouteChoice::CurrentThenDirect => "Allow direct retry if the selected node cannot connect. Never overrides Reject.",
                         })
                         .size(11)
                         .color(p.text_muted),
+                        checkbox("Reload after cached start", self.refresh_after_cached)
+                            .on_toggle(Message::RefreshAfterCached).text_size(13),
+                        text("Runs in the background once Forward is ready. Manual reload never changes this setting.")
+                            .size(11).color(p.text_muted),
                     ]
                     .spacing(5)
                     .width(Length::FillPortion(3)),
@@ -3873,7 +3980,11 @@ impl InterconnApp {
                             }
                             presets
                         },
-                        text("0 disables periodic refresh (manual Reload still works); non-zero range: 10-86400s. Applies without restarting.")
+                        text("Retry after failure (sec, 0 = normal interval)").size(12).color(p.text_secondary),
+                        text_input("0", &self.refresh_retry)
+                            .on_input(Message::RefreshRetryChanged)
+                            .padding(8).style(theme::input_style(p)),
+                        text("Set Auto-Refresh Interval to 0 to turn off all automatic checks. Nonzero intervals: 10–86400 seconds.")
                             .size(11)
                             .color(p.text_muted),
                     ]

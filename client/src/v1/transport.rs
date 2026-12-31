@@ -199,7 +199,7 @@ impl Source {
                 .build(),
         ));
     }
-    pub fn new(base: &str, key: String) -> Result<Self, &'static str> {
+    pub(super) fn canonical_base(base: &str) -> Result<Url, &'static str> {
         let mut base = Url::parse(base).map_err(|_| "invalid API URL")?;
         if base.scheme() != "https"
             || base.host().is_none()
@@ -210,9 +210,6 @@ impl Source {
         {
             return Err("HTTPS API base required");
         }
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid bearer token");
-        }
         let path = base.path().trim_end_matches('/');
         let path = if path.ends_with("/v1") {
             format!("{path}/")
@@ -220,11 +217,21 @@ impl Source {
             format!("{path}/v1/")
         };
         base.set_path(&path);
+        Ok(base)
+    }
+    pub fn new(base: &str, key: String) -> Result<Self, &'static str> {
+        let base = Self::canonical_base(base)?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid bearer token");
+        }
         Ok(Self {
             base,
             key,
             transport: std::sync::Arc::new(SystemTransport::new(Duration::from_secs(60))),
         })
+    }
+    pub(super) fn publisher(&self) -> &str {
+        self.base.as_str()
     }
     /// The same publisher and credential reached through another transport.
     pub(super) fn via(&self, transport: std::sync::Arc<dyn Transport>) -> Self {

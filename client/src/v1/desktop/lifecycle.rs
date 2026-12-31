@@ -111,6 +111,8 @@ mod tests {
             mixed: super::super::MixedListenerConfig::default(),
             refresh_route: Default::default(),
             refresh_interval_secs: super::super::DEFAULT_REFRESH_INTERVAL_SECS,
+            refresh_retry_secs: 0,
+            refresh_after_cached_start: false,
         }
     }
     #[test]

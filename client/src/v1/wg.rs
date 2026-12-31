@@ -353,6 +353,7 @@ pub(super) enum WgCommand {
 
 /// Keeps one engine aligned with the publisher's WireGuard projection.
 pub(super) struct WgSupervisor {
+    pub cache: Option<refresh::WgCache>,
     pub engine: WgEngine,
     pub spec: WgSpec,
     pub config: Value,
@@ -393,17 +394,15 @@ impl WgSupervisor {
                 }
                 Err(mpsc::TryRecvError::Disconnected) | Err(mpsc::TryRecvError::Empty) => (),
             }
-            let manual = self
-                .control
-                .wait_slice(Duration::from_millis(100), stop)
-                .is_some_and(|t| t == refresh::Trigger::Manual);
-            let timer_due = self
-                .control
-                .interval()
-                .is_some_and(|period| last_check.elapsed() >= period);
-            if manual || timer_due {
+            let Some(trigger) = self.control.wait_slice(Duration::from_millis(100), stop) else { break };
+            if trigger != refresh::Trigger::Timer
+                || self
+                    .control
+                    .interval()
+                    .is_some_and(|period| last_check.elapsed() >= period)
+            {
+                self.refresh(trigger);
                 last_check = Instant::now();
-                self.refresh(if manual { refresh::Trigger::Manual } else { refresh::Trigger::Timer });
             }
         }
         Ok(())
@@ -430,10 +429,11 @@ impl WgSupervisor {
 
     fn refresh(&mut self, trigger: refresh::Trigger) {
         self.control.begin("wg", trigger);
-        let source = match refresh::source_for(&self.source, self.control.route(), &self.link) {
+        let route = trigger.route(self.control.route());
+        let source = match refresh::source_for(&self.source, route, &self.link) {
             Ok(s) => s,
             // Without a running Forward there is no TUN to bypass; the OS route is the uplink path.
-            Err(e) if self.control.route() == RefreshRoute::Uplink => {
+            Err(e) if route == RefreshRoute::Uplink && trigger != refresh::Trigger::Direct && self.link.read().is_ok_and(|l| l.is_none()) => {
                 super::diagnostics::event("DEBUG", "wg", "refresh.system_fallback",
                     format!("requested=uplink effective=system reason={e}"));
                 self.source.duplicate()
@@ -443,6 +443,9 @@ impl WgSupervisor {
         let config = match source.wireguard_detail() {
             Ok(WireGuard::Configured(c)) => c.config().clone(),
             Ok(WireGuard::NotConfigured) => {
+                if let Some(cache) = &self.cache {
+                    cache.save(None);
+                }
                 return self.control.record(
                     Outcome::RestartRequired,
                     None,
@@ -464,6 +467,11 @@ impl WgSupervisor {
             (self.publish_receipt)(bytes);
             Ok::<_, String>(Some(result))
         })();
+        if matches!(applied, Ok(Some(_))) {
+            if let Some(cache) = &self.cache {
+                cache.save(Some(&self.config));
+            }
+        }
         match applied {
             Ok(None) => self.control.record(Outcome::Unchanged, None, "WireGuard projection unchanged"),
             Ok(Some(r)) => self.control.record(
@@ -624,6 +632,7 @@ mod tests {
         let published = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let pub_clone = Arc::clone(&published);
         let mut sup = WgSupervisor {
+            cache: None,
             engine,
             spec,
             config: initial.clone(),

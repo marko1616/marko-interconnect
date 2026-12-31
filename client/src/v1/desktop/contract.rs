@@ -38,6 +38,19 @@ pub enum RefreshRoute {
     Uplink,
     /// OS routing; with TUN capture on this is policy-routed through Forward.
     System,
+    /// Plan the publisher connection with the current Forward snapshot, even without TUN.
+    Current,
+    /// Automatic only: explicit permission for a second, uplink-bound attempt.
+    CurrentThenDirect,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartMode {
+    #[default]
+    Legacy,
+    Latest,
+    Cached,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,6 +71,11 @@ pub struct Preferences {
     /// non-zero must be `10..=86400`; default `60`).
     #[serde(default = "super::default_refresh_interval")]
     pub refresh_interval_secs: u64,
+    #[serde(default)]
+    pub refresh_after_cached_start: bool,
+    /// 0 keeps the normal interval after failure.
+    #[serde(default)]
+    pub refresh_retry_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +84,8 @@ pub enum Request {
     Status,
     Topology,
     Start,
+    StartLatest,
+    StartCached,
     StopForward,
     StartWg,
     StopWg,
@@ -73,6 +93,8 @@ pub enum Request {
     RestartCapture,
     SetCaptureRetries { retries: u8 },
     Configure {
+        #[serde(default)]
+        start_mode: StartMode,
         preferences: Preferences,
         #[serde(default)]
         proxy_password: Option<String>,
@@ -85,6 +107,8 @@ pub enum Request {
     ProxyAccess,
     /// Refresh the profile (and WireGuard config) now instead of at the next period.
     Reload,
+    ReloadCurrent,
+    ReloadDirect,
 }
 
 pub struct Credentials {

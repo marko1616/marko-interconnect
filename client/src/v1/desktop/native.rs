@@ -6,6 +6,7 @@ mod portable;
 mod transaction;
 use super::{contract::Installation, Credentials, Mode, Preferences, Request, VerifiedPreferences};
 use crate::v1::{Source, WireGuard};
+use super::StartMode;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use installer::{install, uninstall};
 use serde_json::{json, Value};
@@ -145,6 +146,9 @@ fn stop_service(name: &str) -> Result<(), String> {
     Ok(())
 }
 fn start_service(name: &str) -> Result<(), String> {
+    start_service_mode(name, StartMode::Legacy)
+}
+fn start_service_mode(name: &str, mode: StartMode) -> Result<(), String> {
     let s = scm()?
         .open_service(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)
         .map_err(error)?;
@@ -154,7 +158,12 @@ fn start_service(name: &str) -> Result<(), String> {
     if let Ok(r) = root() {
         let _ = std::fs::write(r.join("public").join(format!("{name}.error")), "");
     }
-    s.start::<&str>(&[]).map_err(error)?;
+    let args: &[&str] = match mode {
+        StartMode::Latest => &["latest"],
+        StartMode::Cached => &["cached"],
+        StartMode::Legacy => &[],
+    };
+    s.start(args).map_err(error)?;
     let until = Instant::now() + Duration::from_secs(85);
     loop {
         match s.query_status().map_err(error)?.current_state {
@@ -189,18 +198,31 @@ fn binding(i: &Installation) -> Result<crate::v1::egress::Binding, &'static str>
         &i.preferences.uplink,
     )
 }
+fn service_store(publisher: &str) -> Result<Arc<crate::v1::refresh::SealedFileStore>, String> {
+    Ok(Arc::new(
+        crate::v1::refresh::SealedFileStore::new(root()?.join("private/profile-cache"), crypto)
+            .scoped(publisher),
+    ))
+}
+
 pub fn service_run(
     wg: bool,
+    mode: StartMode,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let i = load().map_err(|_| "protected installation could not be read")?;
     let source = source(&i).map_err(|_| "device credential unavailable")?;
+    let store = service_store(source.publisher()).map_err(|_| "protected cache unavailable")?;
     if wg {
-        if source.catalog()?.device_id != i.device {
-            return Err("API device mismatch");
-        }
-        match source.wireguard()? {
+        let cache = crate::v1::refresh::WgCache {
+            store,
+            device: i.device.clone(),
+        };
+        match cache.acquire(&source, mode).map_err(|msg| {
+            crate::v1::diagnostics::path_note(&msg);
+            "WireGuard profile unavailable; try Start with Latest Config"
+        })? {
             WireGuard::NotConfigured => Ok(()),
             WireGuard::Configured(c) => {
                 let b = Arc::new(binding(&i)?);
@@ -238,6 +260,10 @@ pub fn service_run(
                     i.preferences.refresh_interval_secs,
                     Some(crate::v1::wg::revision(&config)),
                 );
+                control.set_retry(i.preferences.refresh_retry_secs);
+                if mode != StartMode::Cached {
+                    cache.save(Some(&config));
+                }
                 let control_pipe = Arc::clone(&control);
                 let (_tx, inbox) = std::sync::mpsc::channel();
                 let fam_b = Arc::clone(&b);
@@ -245,6 +271,7 @@ pub fn service_run(
                 let pub_receipt = Arc::clone(&receipt);
                 let monitor: Box<dyn std::any::Any + Send> = Box::new(Arc::clone(&b).observe_uplink("WG"));
                 crate::v1::wg::WgSupervisor {
+                    cache: Some(cache),
                     engine,
                     spec,
                     config,
@@ -291,16 +318,14 @@ pub fn service_run(
     } else {
         let exe = bin("sing-box.exe").map_err(|_| "protected core unavailable")?;
         let observed = binding(&i)?;
-        let store: Arc<dyn crate::v1::refresh::ProfileStore> = Arc::new(
-            crate::v1::refresh::SealedFileStore::new(
-                root().map_err(|_| "protected root unavailable")?.join("private/profile-cache"),
-                crypto,
-            ),
-        );
-        let (pair, origin) = crate::v1::refresh::fetch_or_cached(&source, &i.device, &i.preferences.profile, Some(store.as_ref()))
+        let (pair, origin) = crate::v1::refresh::start_profile(mode, &source, &i.device, &i.preferences.profile, store.as_ref())
             .map_err(|e| {
                 crate::v1::diagnostics::path_note(&e);
-                "profile unavailable from the publisher and no verified offline copy is cached"
+                match mode {
+                    StartMode::Latest => "latest profile unavailable from publisher",
+                    StartMode::Cached => "no valid cached profile; start with latest config first",
+                    _ => "profile unavailable from the publisher and no verified offline copy is cached",
+                }
             })?;
         let pair = pair.with_egress_families(observed.name(), observed.families())?;
         let b = if i.preferences.tun_enabled() {
@@ -316,11 +341,20 @@ pub fn service_run(
             i.preferences.refresh_interval_secs,
             Some(origin.revision().to_owned()),
         );
+        control.set_retry(i.preferences.refresh_retry_secs);
+        if mode == StartMode::Cached && i.preferences.refresh_after_cached_start {
+            control.after_cached_start();
+        }
         if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
             control.record(crate::v1::refresh::Outcome::OfflineFallback, None, reason.clone());
         }
-        let refresh = crate::v1::forward::Refresh::new(source, i.device, i.preferences.profile, control)
-            .with_store(Some(store));
+        let refresh = crate::v1::forward::Refresh::new(
+            source,
+            i.device.clone(),
+            i.preferences.profile.clone(),
+            control,
+        )
+        .with_store(Some(store.clone()));
         crate::v1::forward::supervise_bound(
             pair,
             &exe,
@@ -330,7 +364,10 @@ pub fn service_run(
             helper.as_deref(),
             Some(refresh),
             stop,
-            ready,
+            || {
+                origin.persist_ready(store.as_ref(), &i.device, &i.preferences.profile);
+                ready()
+            },
             b,
         )
     }
@@ -379,20 +416,39 @@ fn request(req: Request) -> Result<Value, String> {
                 "preferences": i.preferences,
                 "device": i.device,
                 "port": i.port,
+                "cache_saved_ms": Source::canonical_base(&i.base).ok().and_then(|s| {
+                    let store = service_store(s.as_str()).ok()?;
+                    let t = store.saved_ms(&i.device, &i.preferences.profile)?;
+                    if i.wg && wg_state != ServiceState::Running {
+                        Some(t.min(crate::v1::refresh::WgCache { store, device: i.device.clone() }.saved_ms()?))
+                    } else { Some(t) }
+                }),
                 "refresh": refresh,
                 "wg_refresh": wg_refresh,
                 "forward_error": last_failure(FORWARD),
                 "wg_error": last_failure(WG),
             }))
         }
-        Request::Reload => {
+        Request::Reload | Request::ReloadCurrent | Request::ReloadDirect => {
+            let op = match req {
+                Request::ReloadCurrent => "reload_current",
+                Request::ReloadDirect => "reload_direct",
+                _ => "reload",
+            };
             let f_running = status(FORWARD)? == ServiceState::Running;
             let w_running = status(WG)? == ServiceState::Running;
             if !f_running && !w_running {
                 return Err("Start Forward or WireGuard service before reloading configuration".into());
             }
-            if f_running && selector(br#"{"op":"reload"}"#)? != b"ok" {
+            if op != "reload" && !f_running {
+                return Err("Start Forward before choosing a refresh route".into());
+            }
+            if f_running && selector(json!({"op": op}).to_string().as_bytes())? != b"ok" {
                 return Err("Forward configuration reload was rejected".into());
+            }
+            // Separate SCM workers cannot share Forward's private selection.
+            if op != "reload" {
+                return Ok(json!(format!("{op} requested for Forward service only")));
             }
             if w_running
                 && marko_windows_selector_pipe::exchange_wg(b"reload", || service_pid(WG))
@@ -413,6 +469,7 @@ fn request(req: Request) -> Result<Value, String> {
         Request::StopForward => {
             super::lifecycle::stop(
                 &mut NativeControl {
+                    mode: StartMode::Legacy,
                     installation: &mut i,
                 },
                 false,
@@ -424,6 +481,7 @@ fn request(req: Request) -> Result<Value, String> {
         Request::StopAll | Request::StopWg => {
             super::lifecycle::stop(
                 &mut NativeControl {
+                    mode: StartMode::Legacy,
                     installation: &mut i,
                 },
                 true,
@@ -437,17 +495,27 @@ fn request(req: Request) -> Result<Value, String> {
             start_service(WG)?;
             Ok(json!("WireGuard core is ready"))
         }
-        Request::Start => {
+        Request::Start | Request::StartCached | Request::StartLatest => {
+            let mode = match req {
+                Request::StartCached => StartMode::Cached,
+                Request::StartLatest => StartMode::Latest,
+                _ => StartMode::Legacy,
+            };
             let wg = i.wg;
             super::lifecycle::start(
                 &mut NativeControl {
+                    mode,
                     installation: &mut i,
                 },
                 wg,
             )?;
             Ok(json!("Local Windows services are ready (no kill switch)"))
         }
-        Request::Configure { preferences, .. } => {
+        Request::Configure {
+            preferences,
+            start_mode,
+            ..
+        } => {
             let t = topology(&bin("marko-capture.exe")?)?;
             let v = VerifiedPreferences::validate(preferences, &candidates(&t)).map_err(error)?;
             let families = t["candidates"]
@@ -461,9 +529,25 @@ fn request(req: Request) -> Result<Value, String> {
                     )
                     .map_err(|e| e)
                 })?;
-            let pair = source(&i)?
-                .ready_pair(&i.device, &v.0.profile)
-                .map_err(error)?
+            let src = source(&i)?;
+            let pair = if start_mode == StartMode::Cached {
+                if status(FORWARD)? == ServiceState::Running || status(WG)? == ServiceState::Running
+                {
+                    return Err(
+                        "Stop running services before applying cached startup settings".into(),
+                    );
+                }
+                crate::v1::refresh::start_profile(
+                    start_mode,
+                    &src,
+                    &i.device,
+                    &v.0.profile,
+                    service_store(src.publisher())?.as_ref(),
+                )?
+                .0
+            } else {
+                src.ready_pair(&i.device, &v.0.profile).map_err(error)?
+            }
                 .with_egress_families(&v.0.uplink, families)
                 .map_err(error)?;
             crate::v1::path_probe::before_change(&pair, &bin("sing-box.exe")?)?;
@@ -472,6 +556,7 @@ fn request(req: Request) -> Result<Value, String> {
             let old = i.preferences.clone();
             super::lifecycle::configure(
                 &mut NativeControl {
+                    mode: StartMode::Legacy,
                     installation: &mut i,
                 },
                 old,
@@ -841,6 +926,7 @@ pub fn entry(manifest: &str) -> Result<(), String> {
     Ok(())
 }
 struct NativeControl<'a> {
+    mode: StartMode,
     installation: &'a mut Installation,
 }
 impl super::contract::ControlBackend for NativeControl<'_> {
@@ -855,13 +941,13 @@ impl super::contract::ControlBackend for NativeControl<'_> {
                 save(self.installation)?;
             }
         }
-        start_service(FORWARD)
+        start_service_mode(FORWARD, self.mode)
     }
     fn stop_forward(&mut self) -> Result<(), String> {
         stop_service(FORWARD)
     }
     fn start_wg(&mut self) -> Result<(), String> {
-        start_service(WG)
+        start_service_mode(WG, self.mode)
     }
     fn stop_wg(&mut self) -> Result<(), String> {
         stop_service(WG)

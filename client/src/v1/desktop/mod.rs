@@ -10,7 +10,7 @@ mod json_boundary;
 pub(super) mod probe;
 pub use contract::{
     Credentials, MixedListenerConfig, Mode, ObservedProcess, PortableBrokerStage, Preferences,
-    ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, RefreshRoute, Request, RuntimeState,
+    ProcessReceipt, RecoveryItem, RecoveryItemKind, RecoveryPlan, RefreshRoute, Request, RuntimeState, StartMode,
     VerifiedMixedListener, VerifiedPreferences,
 };
 
@@ -119,6 +119,8 @@ impl Preferences {
     pub fn normalized(mut self, default_user: &str) -> Result<Self, &'static str> {
         let v = VerifiedMixedListener::validate(&self.mixed, default_user)?;
         self.refresh_interval_secs = validate_refresh_interval_secs(self.refresh_interval_secs)?;
+        validate_refresh_interval_secs(self.refresh_retry_secs)
+            .map_err(|_| "Retry interval must be 0 or 10–86400 seconds")?;
         let tun = self.tun_enabled();
         self.tun_capture = Some(tun);
         self.mode = if tun { Mode::Capture } else { Mode::Proxy };
@@ -500,11 +502,12 @@ pub fn parse_request(raw: &[u8]) -> Result<Request, &'static str> {
     let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid JSON")?;
     let object = value.as_object().ok_or("object required")?;
     let allowed: &[&str] = match value["op"].as_str() {
-        Some("configure") => &["op", "preferences", "proxy_password"],
+        Some("configure") => &["op", "preferences", "proxy_password", "start_mode"],
         Some("select") => &["op", "group", "member"],
         Some("set_capture_retries") => &["op", "retries"],
         Some(
-            "status" | "topology" | "start" | "stop_forward" | "start_wg" | "stop_wg" | "stop_all"
+            "status" | "topology" | "start" | "start_cached" | "start_latest" | "reload_current"
+            | "reload_direct" | "stop_forward" | "start_wg" | "stop_wg" | "stop_all"
             | "restart_capture" | "nodes" | "proxy_access" | "reload",
         ) => &["op"],
         _ => return Err("unknown control operation"),
@@ -555,6 +558,8 @@ mod tests {
             mixed: MixedListenerConfig::default(),
             refresh_route: Default::default(),
             refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
+            refresh_retry_secs: 0,
+            refresh_after_cached_start: false,
         };
         assert!(VerifiedPreferences::validate(p, &["vEthernet (Bridge)".into()]).is_err());
     }
@@ -723,6 +728,8 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
                 mixed: MixedListenerConfig::default(),
                 refresh_route: Default::default(),
                 refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
+                refresh_retry_secs: 0,
+                refresh_after_cached_start: false,
             },
             &candidates
         )
@@ -737,6 +744,8 @@ fn multiple_trusted_usable_candidates_allow_explicit_choice_not_tunnel() {
             mixed: MixedListenerConfig::default(),
             refresh_route: Default::default(),
             refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
+            refresh_retry_secs: 0,
+            refresh_after_cached_start: false,
         },
         &candidates
     )
@@ -1106,4 +1115,30 @@ fn foreign_wg_and_identically_named_process_are_not_recovery_targets() {
             expected
         );
     }
+}
+
+#[test]
+fn explicit_commands_are_closed_and_retry_settings_are_validated() {
+    for op in [
+        "start_latest",
+        "start_cached",
+        "reload_current",
+        "reload_direct",
+    ] {
+        let cmd = serde_json::json!({"op":op});
+        assert!(parse_request(cmd.to_string().as_bytes()).is_ok());
+        let invalid = serde_json::json!({"op":op,"route":"system"});
+        assert!(parse_request(invalid.to_string().as_bytes()).is_err());
+    }
+    let mut p = serde_json::json!({"profile":"global-full","mode":"proxy","uplink":"Ethernet",
+        "refresh_route":"current_then_direct","refresh_retry_secs":10,"refresh_after_cached_start":true});
+    assert!(serde_json::from_value::<Preferences>(p.clone())
+        .unwrap()
+        .normalized("tester")
+        .is_ok());
+    p["refresh_retry_secs"] = serde_json::json!(9);
+    assert!(serde_json::from_value::<Preferences>(p)
+        .unwrap()
+        .normalized("tester")
+        .is_err());
 }

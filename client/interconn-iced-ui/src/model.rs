@@ -506,10 +506,14 @@ pub enum RefreshRouteChoice {
     #[default]
     Uplink,
     System,
+    Current,
+    CurrentThenDirect,
 }
 
 impl RefreshRouteChoice {
-    pub const ALL: [RefreshRouteChoice; 2] = [
+    pub const ALL: [RefreshRouteChoice; 4] = [
+        Self::Current,
+        Self::CurrentThenDirect,
         RefreshRouteChoice::Uplink,
         RefreshRouteChoice::System,
     ];
@@ -518,12 +522,16 @@ impl RefreshRouteChoice {
         match self {
             Self::Uplink => "uplink",
             Self::System => "system",
+            Self::Current => "current",
+            Self::CurrentThenDirect => "current_then_direct",
         }
     }
 
     pub fn from_key(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "system" => Self::System,
+            "current" => Self::Current,
+            "current_then_direct" => Self::CurrentThenDirect,
             _ => Self::Uplink,
         }
     }
@@ -532,6 +540,8 @@ impl RefreshRouteChoice {
         match self {
             Self::Uplink => "Uplink (Bypass TUN)",
             Self::System => "System / Policy (Via TUN)",
+            Self::Current => "Current config",
+            Self::CurrentThenDirect => "Current → Direct",
         }
     }
 }
@@ -540,8 +550,60 @@ impl std::fmt::Display for RefreshRouteChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Uplink => f.write_str("Pinned to Uplink (Bypass TUN)"),
-            Self::System => f.write_str("System / Policy Routed (Via TUN)"),
+            Self::System => f.write_str("System routing (legacy)"),
+            Self::Current => f.write_str("Via Current Config"),
+            Self::CurrentThenDirect => f.write_str("Current → Direct on node failure"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Latest,
+    Cached,
+}
+
+impl Launch {
+    pub fn op(self) -> &'static str {
+        match self {
+            Self::Latest => "start_latest",
+            Self::Cached => "start_cached",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Cached => "cached",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reload {
+    Current,
+    Direct,
+    Legacy,
+}
+impl Reload {
+    pub fn op(self) -> &'static str {
+        match self {
+            Self::Current => "reload_current",
+            Self::Direct => "reload_direct",
+            Self::Legacy => "reload",
+        }
+    }
+}
+
+pub fn cache_age(saved: Option<u64>, now: u64) -> String {
+    match saved {
+        None => "No matching cache · start with latest config first".into(),
+        Some(t) => match now.saturating_sub(t) / 60_000 {
+            0 => "Cache saved just now".into(),
+            n if n < 60 => format!("Cache saved {n} min ago"),
+            n if n < 1440 => format!("Cache saved {} h ago", n / 60),
+            n => format!("Cache saved {} d ago", n / 1440),
+        },
     }
 }
 
@@ -579,6 +641,7 @@ pub fn format_interval_short(secs: u64) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshState {
     pub route: String,
+    pub last_route: Option<String>,
     pub interval_secs: u64,
     pub outcome: String,
     pub revision: String,
@@ -592,6 +655,10 @@ impl RefreshState {
     pub fn parse(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         Some(Self {
+            last_route: obj
+                .get("last_route")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             route: obj
                 .get("route")
                 .and_then(Value::as_str)
@@ -642,6 +709,12 @@ impl RefreshState {
             parts.push(format!("rev {}", self.revision));
         }
         parts.push(self.outcome_label().to_owned());
+        if let Some(route) = self.last_route.as_deref().filter(|r| *r != self.route) {
+            parts.push(format!(
+                "Last: {}",
+                RefreshRouteChoice::from_key(route).short_label()
+            ));
+        }
         parts.push(RefreshRouteChoice::from_key(&self.route).short_label().to_owned());
         parts.push(format_interval_short(self.interval_secs));
         let ts = if self.last_attempt_ms > 0 {
@@ -676,6 +749,10 @@ pub struct DraftSettings {
     pub refresh_route: String,
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: u64,
+    #[serde(default)]
+    pub refresh_retry_secs: u64,
+    #[serde(default)]
+    pub refresh_after_cached_start: bool,
     #[serde(default)]
     pub mixed: DraftMixed,
 }
@@ -729,7 +806,9 @@ impl Default for DraftSettings {
             tun_capture: false,
             mono_font: "jetbrains".into(),
             renderer: "auto".into(),
-            refresh_route: "uplink".into(),
+            refresh_route: "current".into(),
+            refresh_retry_secs: 0,
+            refresh_after_cached_start: true,
             refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
             mixed: DraftMixed::default(),
         }
@@ -1017,7 +1096,7 @@ fn gui_filter_does_not_discard_diagnostic_evidence() {
 /// command sent to the backend and the one used for Retry.
 pub fn action_label(action: &str, payload: &Value) -> String {
     if action == "control" {
-        if let Some(op @ ("start" | "start_wg" | "stop_forward" | "stop_wg" | "stop_all"
+        if let Some(op @ ("start" | "start_latest" | "start_cached" | "reload_current" | "reload_direct" | "start_wg" | "stop_forward" | "stop_wg" | "stop_all"
             | "restart_capture" | "set_capture_retries" | "configure" | "reload" | "select"))
             = payload["op"].as_str()
         {
@@ -1032,4 +1111,26 @@ fn control_label_does_not_echo_unknown_operations_or_arguments() {
     let request = serde_json::json!({"op":"configure","proxy_password":"hidden"});
     assert_eq!(action_label("control",&request),"control.configure");
     assert_eq!(action_label("control",&serde_json::json!({"op":"secret"})),"control");
+}
+
+#[test]
+fn start_and_reload_choices_are_explicit_independent_commands() {
+    for (op, expected) in [
+        (Launch::Cached.op(), "start_cached"),
+        (Launch::Latest.op(), "start_latest"),
+        (Reload::Current.op(), "reload_current"),
+        (Reload::Direct.op(), "reload_direct"),
+        (Reload::Legacy.op(), "reload"),
+    ] {
+        assert_eq!(op, expected);
+        assert_eq!(
+            action_label("control", &serde_json::json!({"op":op})),
+            format!("control.{op}")
+        );
+    }
+    assert_eq!(Launch::Cached.key(), "cached");
+    assert_eq!(Launch::Latest.key(), "latest");
+    assert!(cache_age(None, 0).contains("No matching"));
+    assert!(cache_age(Some(1), 3_600_001).contains("1 h"));
+    assert!(cache_age(Some(100), 10).contains("just now"));
 }

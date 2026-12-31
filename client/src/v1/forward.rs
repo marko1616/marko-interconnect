@@ -1015,8 +1015,6 @@ pub(super) fn supervise_bound_with_options(
         format!("mixed_port={} auth={} capture={} elapsed_ms={}", listen.get(), auth_enabled,
             if capture.is_some() { "running" } else if capture_exe.is_some() { "unavailable" } else { "disabled" },
             started.elapsed().as_millis()));
-    ready()?;
-    eprintln!("v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}", listen.get());
     let (publish, changes) = std::sync::mpsc::sync_channel::<Candidate>(1);
     let _link_guard = if let Some(r) = &refresh {
         *r.link.write().map_err(|_| "Forward core state unavailable")? = Some(state.clone());
@@ -1024,6 +1022,11 @@ pub(super) fn supervise_bound_with_options(
     } else {
         None
     };
+    ready()?;
+    eprintln!(
+        "v1 mixed HTTP/SOCKS5 listener ready on {bind_ip}:{}",
+        listen.get()
+    );
     let refresh = refresh.map(|r| {
         let supervisor = std::thread::current();
         let worker = RefreshWorker {
@@ -1067,7 +1070,13 @@ pub(super) fn supervise_bound_with_options(
             return Err("forward core exited");
         }
         if let Ok(candidate) = changes.try_recv() {
-            let Candidate { pair, staged, documents, revision } = candidate;
+            let Candidate {
+                pair,
+                staged,
+                documents,
+                revision,
+                completion: _completion,
+            } = candidate;
             let next_retry = retry_pair.is_some().then(|| pair.clone());
             let applied = match staged {
                 Some((mut candidate_core, _, candidate_dial)) => {
@@ -1230,6 +1239,8 @@ impl Refresh {
 /// A verified refresh result waiting for the supervisor to switch to it.
 #[cfg(any(windows, test))]
 struct Candidate {
+    // Dropped only after the supervisor has committed or rejected the candidate.
+    completion: Option<std::sync::mpsc::Sender<()>>,
     pair: Pair,
     staged: Option<(Running, SocketAddr, Dial)>,
     documents: super::Documents,
@@ -1258,27 +1269,39 @@ impl RefreshWorker {
         use super::refresh::Outcome;
         while let Some(trigger) = self.control.wait_next(stop) {
             self.control.begin("forward", trigger);
-            match self.candidate() {
+            match self.candidate_via(trigger.route(self.control.route())) {
                 Ok(None) => self.control.record(
                     Outcome::Unchanged,
                     None,
                     format!("{trigger:?} check: publisher revision unchanged"),
                 ),
-                Ok(Some(candidate)) => {
+                Ok(Some(mut candidate)) => {
+                    let (done, finished) = std::sync::mpsc::channel();
+                    candidate.completion = Some(done);
                     if stop.load(Ordering::Relaxed) || publish.send(candidate).is_err() {
                         return;
                     }
                     supervisor.unpark();
+                    // Do not fetch again using a snapshot whose replacement is pending.
+                    let _ = finished.recv();
                 }
                 Err((outcome, detail)) => self.control.record(outcome, None, detail),
             }
         }
     }
 
+    #[cfg(test)]
     fn candidate(&self) -> Result<Option<Candidate>, (super::refresh::Outcome, String)> {
+        self.candidate_via(self.control.route())
+    }
+
+    fn candidate_via(
+        &self,
+        route: super::refresh::RefreshRoute,
+    ) -> Result<Option<Candidate>, (super::refresh::Outcome, String)> {
         use super::refresh::Outcome;
         let failed = |e: String| (Outcome::Failed, e);
-        let source = super::refresh::source_for(&self.source, self.control.route(), &self.link).map_err(failed)?;
+        let source = super::refresh::source_for(&self.source, route, &self.link).map_err(failed)?;
         let (pair, documents) = source.ready_documents(&self.device, &self.profile).map_err(failed)?;
         let revision = documents.revision();
         if revision == self.control.revision() {
@@ -1318,7 +1341,13 @@ impl RefreshWorker {
             }
             Some(staged)
         };
-        Ok(Some(Candidate { pair, staged, documents, revision }))
+        Ok(Some(Candidate {
+            pair,
+            staged,
+            documents,
+            revision,
+            completion: None,
+        }))
     }
 }
 
@@ -2387,6 +2416,129 @@ mod tests {
             serde_json::to_vec(&policy).unwrap(),
             serde_json::to_vec(&dial).unwrap(),
         )
+    }
+
+    #[test]
+    fn cache_start_never_uses_api_and_latest_never_falls_back() {
+        use super::super::{
+            desktop::StartMode,
+            refresh::{start_profile, Origin, ProfileStore, SealedFileStore},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl super::super::transport::Transport for Count {
+            fn get(
+                &self,
+                _: &url::Url,
+                _: &str,
+                _: u64,
+            ) -> Result<Vec<u8>, super::super::transport::FetchError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err("test offline".into())
+            }
+        }
+        let (_, policy, dial) = doc_fixture(&[], None);
+        let docs = super::super::Documents { policy, dial };
+        let spy = Arc::new(Count(AtomicUsize::new(0)));
+        let src = super::super::Source::new("https://publisher.invalid", "test".into())
+            .unwrap()
+            .via(spy.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let store = SealedFileStore::new(dir.path().to_owned(), |b, _| Ok(b.to_owned()))
+            .scoped(src.publisher());
+        let start = |m| start_profile(m, &src, "test", "global-full", &store);
+        assert!(start(StartMode::Cached).is_err());
+        store.save("test", "global-full", &docs).unwrap();
+        assert!(matches!(
+            start(StartMode::Cached),
+            Ok((_, Origin::ExplicitCache { .. }))
+        ));
+        assert_eq!(spy.0.load(Ordering::Relaxed), 0);
+        assert!(start(StartMode::Latest).is_err());
+        assert_eq!(spy.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            start(StartMode::Legacy),
+            Ok((_, Origin::OfflineCache { .. }))
+        ));
+        let bad = super::super::Documents {
+            policy: b"{}".to_vec(),
+            dial: docs.dial,
+        };
+        store.save("test", "global-full", &bad).unwrap();
+        assert!(start(StartMode::Cached).is_err());
+        assert_eq!(spy.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reload_uses_the_selected_core_user_and_reject_never_falls_through() {
+        use super::super::{
+            refresh::{core_link, source_for, RefreshRoute},
+            selection::Selection,
+            Source,
+        };
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().try_into().unwrap();
+        let (_, policy, dial) = doc_fixture(&[], None);
+        let mut p: serde_json::Value = serde_json::from_slice(&policy).unwrap();
+        let parse = |p: &serde_json::Value| Pair::parse(&p.to_string().into_bytes(), &dial, "test", "global-full")
+            .unwrap().with_egress("test-uplink").unwrap();
+        let initial = parse(&p);
+        let dialer = Arc::new(initial.prepare_dial(port).unwrap());
+        let state = Arc::new(Selection::new(initial, dialer.clone()).unwrap());
+        let link = core_link();
+        *link.write().unwrap() = Some(state.clone());
+        let source = Source::new("https://192.0.2.9", "test".into()).unwrap();
+        let check = |route, expected: Vec<&str>| {
+            let request = source_for(&source, route, &link).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::thread::scope(|threads| {
+                let client = threads.spawn(move || request.catalog_detail());
+                for node in expected {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((stream,_)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < end =>
+                                std::thread::sleep(std::time::Duration::from_millis(2)),
+                            Err(e) => panic!("missing expected core connection: {e}"),
+                        }
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    assert_eq!(read_n::<3>(&mut socket).unwrap(), [5, 1, 2]);
+                    socket.write_all(&[5, 2]).unwrap();
+                    let [1, n] = read_n::<2>(&mut socket).unwrap() else {
+                        panic!("bad SOCKS auth")
+                    };
+                    let mut name = vec![0; n as usize];
+                    socket.read_exact(&mut name).unwrap();
+                    assert!(name == dialer.credentials(node).unwrap().0.as_bytes());
+                    let [n] = read_n::<1>(&mut socket).unwrap();
+                    socket.read_exact(&mut vec![0; n as usize]).unwrap();
+                    socket.write_all(&[1, 0]).unwrap();
+                    let _ = read_n::<10>(&mut socket).unwrap();
+                    // Simulated node unavailable; no publisher or TLS credentials used.
+                    socket.write_all(&[5, 1, 0, 1]).unwrap();
+                }
+                assert!(client.join().unwrap().is_err());
+            });
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
+        let node = "a".repeat(64);
+        check(RefreshRoute::Current, vec![&node]);
+        check(RefreshRoute::Uplink, vec!["direct"]);
+        check(RefreshRoute::CurrentThenDirect, vec![&node, "direct"]);
+        p["final"] = serde_json::json!("reject");
+        state.refresh(parse(&p)).unwrap();
+        check(RefreshRoute::Current, vec![]);
+        check(RefreshRoute::CurrentThenDirect, vec![]);
+        check(RefreshRoute::Uplink, vec!["direct"]);
     }
 
     // A new read through a retained worker handle is not reuse of an old snapshot.

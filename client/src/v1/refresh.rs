@@ -4,10 +4,12 @@
 //! * [`RefreshRoute`] chooses the path of the publisher HTTPS request:
 //!   `uplink` pins it to the selected physical uplink through Forward's bound
 //!   direct outbound (bypassing TUN capture and the FakeIP resolver), `system`
-//!   leaves it to the OS route table (so with TUN on it follows proxy policy).
+//!   leaves it to the OS route table. `current` uses a live Forward snapshot;
+//!   `current_then_direct` allows a second attempt after a proxy connect failure.
 //! * [`RefreshControl`] is the trigger + status shared by the refresh worker,
 //!   the broker and the selector pipe (`reload`, `refresh_status`).
 //! * [`ProfileStore`] persists the last verified documents, sealed by DPAPI.
+use super::desktop::StartMode;
 use super::{
     forward::{self, Host, Target},
     http1,
@@ -45,11 +47,25 @@ pub(super) enum Outcome {
 pub(super) enum Trigger {
     Timer,
     Manual,
+    Current,
+    Direct,
+    CachedStart,
+}
+
+impl Trigger {
+    pub(super) fn route(self, default: RefreshRoute) -> RefreshRoute {
+        match self {
+            Self::Current => RefreshRoute::Current,
+            Self::Direct => RefreshRoute::Uplink,
+            _ => default,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct RefreshStatus {
     pub route: RefreshRoute,
+    pub last_route: Option<RefreshRoute>,
     pub interval_secs: u64,
     pub outcome: Outcome,
     pub revision: String,
@@ -62,8 +78,20 @@ pub(super) struct RefreshStatus {
 }
 
 struct WakeState {
-    manual: bool,
+    requests: std::collections::VecDeque<Trigger>,
+    retry_secs: u64,
+    failed: bool,
     interval_secs: u64,
+}
+
+impl WakeState {
+    fn period(&self) -> u64 {
+        if self.failed && self.interval_secs != 0 && self.retry_secs != 0 {
+            self.retry_secs
+        } else {
+            self.interval_secs
+        }
+    }
 }
 
 pub(super) struct RefreshControl {
@@ -82,12 +110,15 @@ impl RefreshControl {
     pub(super) fn new(route: RefreshRoute, interval_secs: u64, revision: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             wake: Mutex::new(WakeState {
-                manual: false,
+                requests: Default::default(),
+                retry_secs: 0,
+                failed: false,
                 interval_secs,
             }),
             signal: Condvar::new(),
             status: Mutex::new(RefreshStatus {
                 route,
+                last_route: None,
                 interval_secs,
                 outcome: Outcome::Idle,
                 revision: revision.unwrap_or_default(),
@@ -98,24 +129,6 @@ impl RefreshControl {
                 attempt: None,
             }),
         })
-    }
-
-    /// Re-arms the control for a new runtime (route preference, interval, starting revision).
-    pub(super) fn reset(&self, route: RefreshRoute, interval_secs: u64, revision: Option<String>) {
-        if let Ok(mut s) = self.status.lock() {
-            s.route = route;
-            s.interval_secs = interval_secs;
-            s.revision = revision.unwrap_or_default();
-            s.outcome = Outcome::Idle;
-            s.detail.clear();
-            s.attempt = None;
-            s.in_progress = false;
-        }
-        if let Ok(mut w) = self.wake.lock() {
-            w.manual = false;
-            w.interval_secs = interval_secs;
-            self.signal.notify_all();
-        }
     }
 
     /// Updates the refresh route used by subsequent periodic/manual checks without restarting.
@@ -133,21 +146,49 @@ impl RefreshControl {
         }
         if let Ok(mut w) = self.wake.lock() {
             w.interval_secs = interval_secs;
+            if interval_secs == 0 {
+                w.requests.retain(|t| *t != Trigger::CachedStart);
+            }
+            self.signal.notify_all();
+        }
+    }
+
+    pub(super) fn set_retry(&self, secs: u64) {
+        if let Ok(mut w) = self.wake.lock() {
+            w.retry_secs = secs;
             self.signal.notify_all();
         }
     }
 
     /// Current periodic interval, or `None` when set to manual-only (`0`).
     pub(super) fn interval(&self) -> Option<Duration> {
-        let secs = self.wake.lock().map(|w| w.interval_secs).unwrap_or(DEFAULT_PERIOD_SECS);
+        let secs = self
+            .wake
+            .lock()
+            .map(|w| w.period())
+            .unwrap_or(DEFAULT_PERIOD_SECS);
         (secs > 0).then(|| Duration::from_secs(secs))
     }
 
     /// Manual Reload: wake the worker now instead of at the next period.
     pub(super) fn request(&self) {
-        if let Ok(mut wake) = self.wake.lock() {
-            wake.manual = true;
-            self.signal.notify_all();
+        self.enqueue(Trigger::Manual);
+    }
+
+    pub(super) fn after_cached_start(&self) {
+        self.enqueue(Trigger::CachedStart);
+    }
+
+    /// Coalesce repeated clicks only for the same route, never discard another route.
+    pub(super) fn enqueue(&self, trigger: Trigger) {
+        if let Ok(mut w) = self.wake.lock() {
+            if trigger == Trigger::CachedStart && w.interval_secs == 0 {
+                return;
+            }
+            if !w.requests.contains(&trigger) {
+                w.requests.push_back(trigger);
+                self.signal.notify_all();
+            }
         }
     }
 
@@ -161,13 +202,13 @@ impl RefreshControl {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if std::mem::take(&mut wake.manual) {
-                return Some(Trigger::Manual);
+            if let Some(request) = wake.requests.pop_front() {
+                return Some(request);
             }
             let slice = if wake.interval_secs == 0 {
                 Duration::from_millis(500)
             } else {
-                let period = Duration::from_secs(wake.interval_secs);
+                let period = Duration::from_secs(wake.period());
                 let elapsed = started.elapsed();
                 if elapsed >= period {
                     return Some(Trigger::Timer);
@@ -187,8 +228,8 @@ impl RefreshControl {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if std::mem::take(&mut wake.manual) {
-                return Some(Trigger::Manual);
+            if let Some(request) = wake.requests.pop_front() {
+                return Some(request);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -205,10 +246,11 @@ impl RefreshControl {
     pub(super) fn begin(&self, target: &'static str, trigger: Trigger) {
         if let Ok(mut s) = self.status.lock() {
             s.in_progress = true;
+            s.last_route = Some(trigger.route(s.route));
             s.last_attempt_ms = now_ms();
             s.attempt = Some((target, trigger, Instant::now()));
             super::diagnostics::event("DEBUG", "refresh", "refresh.begin",
-                format!("target={target} trigger={trigger:?} requested_route={:?} interval_s={}", s.route, s.interval_secs));
+                format!("target={target} trigger={trigger:?} requested_route={:?} interval_s={}", trigger.route(s.route), s.interval_secs));
         }
     }
 
@@ -231,6 +273,9 @@ impl RefreshControl {
             if matches!(outcome, Outcome::Applied | Outcome::OfflineFallback) {
                 s.last_applied_ms = now_ms();
             }
+        }
+        if let Ok(mut w) = self.wake.lock() {
+            w.failed = outcome == Outcome::Failed;
         }
         if repeated {
             return; // the same failure every period is not news
@@ -269,9 +314,19 @@ impl RefreshControl {
         #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
         enum Op {
             Reload {},
+            ReloadCurrent {},
+            ReloadDirect {},
             RefreshStatus {},
         }
         match serde_json::from_slice::<Op>(request).ok()? {
+            Op::ReloadCurrent {} => {
+                self.enqueue(Trigger::Current);
+                Some(b"ok".to_vec())
+            }
+            Op::ReloadDirect {} => {
+                self.enqueue(Trigger::Direct);
+                Some(b"ok".to_vec())
+            }
             Op::Reload {} => {
                 self.request();
                 Some(b"ok".to_vec())
@@ -291,11 +346,13 @@ pub(super) trait ProfileStore: Send + Sync {
 /// (current user for portable, machine for the protected service install).
 pub(super) struct SealedFileStore {
     dir: PathBuf,
+    publisher: String,
     crypto: fn(&[u8], bool) -> Result<Vec<u8>, String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Sealed {
+    publisher: String,
     device: String,
     profile: String,
     policy: String,
@@ -305,28 +362,50 @@ struct Sealed {
 
 impl SealedFileStore {
     pub(super) fn new(dir: PathBuf, crypto: fn(&[u8], bool) -> Result<Vec<u8>, String>) -> Self {
-        Self { dir, crypto }
+        Self {
+            dir,
+            crypto,
+            publisher: String::new(),
+        }
+    }
+    pub(super) fn scoped(mut self, publisher: &str) -> Self {
+        self.publisher = publisher.to_owned();
+        self
+    }
+    fn read(&self, device: &str, profile: &str) -> Option<Sealed> {
+        let sealed = std::fs::read(self.path(device, profile)).ok()?;
+        let plain = (self.crypto)(&sealed, false).ok()?;
+        let s: Sealed = serde_json::from_slice(&plain).ok()?;
+        (s.publisher == self.publisher && s.device == device && s.profile == profile).then_some(s)
+    }
+    pub(super) fn saved_ms(&self, device: &str, profile: &str) -> Option<u64> {
+        // Polling desktop status must not decrypt or parse large profiles.
+        let m = std::fs::metadata(self.path(device, profile)).ok()?;
+        if !m.is_file() || m.len() == 0 {
+            return None;
+        }
+        m.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64)
     }
     fn path(&self, device: &str, profile: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
         let mut id = String::with_capacity(16);
-        for b in &Sha256::digest(device.as_bytes())[..8] {
+        for b in &Sha256::digest(format!("{}\0{device}", self.publisher).as_bytes())[..16] {
             let _ = write!(&mut id, "{b:02x}");
         }
-        self.dir.join(format!("{id}-{profile}.bin"))
+        let variant = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        self.dir.join(format!("{id}-{}.bin", &variant[..16]))
     }
 }
 
 impl ProfileStore for SealedFileStore {
     fn load(&self, device: &str, profile: &str) -> Option<Documents> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let sealed = std::fs::read(self.path(device, profile)).ok()?;
-        let plain = (self.crypto)(&sealed, false).ok()?;
-        let s: Sealed = serde_json::from_slice(&plain).ok()?;
-        if s.device != device || s.profile != profile {
-            return None;
-        }
+        let s = self.read(device, profile)?;
         Some(Documents {
             policy: STANDARD.decode(s.policy).ok()?,
             dial: STANDARD.decode(s.dial).ok()?,
@@ -336,6 +415,7 @@ impl ProfileStore for SealedFileStore {
         use base64::{engine::general_purpose::STANDARD, Engine};
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let plain = serde_json::to_vec(&Sealed {
+            publisher: self.publisher.clone(),
             device: device.into(),
             profile: profile.into(),
             policy: STANDARD.encode(&documents.policy),
@@ -345,30 +425,137 @@ impl ProfileStore for SealedFileStore {
         .map_err(|e| e.to_string())?;
         let sealed = (self.crypto)(&plain, true)?;
         let path = self.path(device, profile);
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, sealed).map_err(|e| e.to_string())?;
-        std::fs::rename(&temp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            e.to_string()
-        })
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir).map_err(|e| e.to_string())?;
+        temp.write_all(&sealed).map_err(|e| e.to_string())?;
+        temp.persist(path)
+            .map(|_| ())
+            .map_err(|e| e.error.to_string())
     }
 }
 
 /// Where a startup profile came from.
 pub(super) enum Origin {
-    Publisher { revision: String },
+    Publisher { revision: String, documents: Documents },
+    ExplicitCache { revision: String },
     OfflineCache { revision: String, reason: String },
 }
 
 impl Origin {
+    /// Consume the pending download only after the runtime is ready.
+    pub(super) fn persist_ready(self, store: &dyn ProfileStore, device: &str, profile: &str) {
+        if let Self::Publisher { documents, .. } = self {
+            if let Err(e) = store.save(device, profile, &documents) {
+                super::diagnostics::event("WARN", "refresh", "cache.save_failed", e);
+            }
+        }
+    }
+
     pub(super) fn revision(&self) -> &str {
         match self {
-            Self::Publisher { revision } | Self::OfflineCache { revision, .. } => revision,
+            Self::Publisher { revision, .. }
+            | Self::ExplicitCache { revision }
+            | Self::OfflineCache { revision, .. } => revision,
         }
     }
 }
 
-/// Startup fetch: the publisher first (saving what it returns), the last
+/// Explicit commands never change sources on failure. Only the legacy command
+/// retains network-first fallback. Cache bytes must cross the normal Pair parser.
+pub(super) fn start_profile(
+    mode: StartMode,
+    source: &Source,
+    device: &str,
+    profile: &str,
+    store: &dyn ProfileStore,
+) -> Result<(Pair, Origin), String> {
+    match mode {
+        StartMode::Legacy => fetch_or_cached(source, device, profile, Some(store)),
+        StartMode::Cached => {
+            let docs = store
+                .load(device, profile)
+                .ok_or("No matching cached profile. Use Start with Latest Config first.")?;
+            let pair = docs.pair(device, profile)
+                .map_err(|e| format!("Invalid cached profile: {e}. Use Start with Latest Config."))?;
+            Ok((pair, Origin::ExplicitCache { revision: docs.revision() }))
+        }
+        StartMode::Latest => {
+            let (pair, docs) = source.ready_documents(device, profile)?;
+            Ok((
+                pair,
+                Origin::Publisher {
+                    revision: docs.revision(),
+                    documents: docs,
+                },
+            ))
+        }
+    }
+}
+
+/// WG is device-wide, independent of Forward variants. Never persist raw WG bytes
+/// outside the caller's DPAPI envelope. A missing cached peer isn't "WG disabled".
+pub(super) struct WgCache {
+    pub store: Arc<SealedFileStore>,
+    pub device: String,
+}
+
+impl WgCache {
+    const SLOT: &'static str = "_wireguard";
+    pub(super) fn saved_ms(&self) -> Option<u64> {
+        self.store.saved_ms(&self.device, Self::SLOT)
+    }
+    pub(super) fn acquire(
+        &self,
+        source: &Source,
+        mode: StartMode,
+    ) -> Result<super::WireGuard, String> {
+        if mode == StartMode::Cached {
+            let docs = self
+                .store
+                .load(&self.device, Self::SLOT)
+                .ok_or("No cached WireGuard profile. Start with Latest Config first.")?;
+            return match super::WireGuard::parse(&docs.policy) {
+                Ok(w @ super::WireGuard::Configured(_)) if docs.dial.is_empty() => Ok(w),
+                _ => Err("Invalid or revoked WireGuard cache. Start with Latest Config.".into()),
+            };
+        }
+        if source.catalog_detail()?.device_id != self.device {
+            return Err("API device mismatch".into());
+        }
+        let wg = source.wireguard_detail()?;
+        if matches!(wg, super::WireGuard::NotConfigured) {
+            self.save(None);
+        }
+        Ok(wg)
+    }
+    pub(super) fn save(&self, config: Option<&serde_json::Value>) {
+        let Some(c) = config else {
+            // Invalidate a previously saved peer without keeping its credentials.
+            let path = self.store.path(&self.device, Self::SLOT);
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    super::diagnostics::event(
+                        "WARN",
+                        "refresh",
+                        "wg.cache_invalidate_failed",
+                        e.to_string(),
+                    );
+                }
+            }
+            return;
+        };
+        let value = serde_json::json!({"configured": true, "sing_box_config": c});
+        let docs = Documents {
+            policy: value.to_string().into_bytes(),
+            dial: Vec::new(),
+        };
+        if let Err(e) = self.store.save(&self.device, Self::SLOT, &docs) {
+            super::diagnostics::event("WARN", "refresh", "wg.cache_save_failed", e);
+        }
+    }
+}
+
+/// Legacy startup: try the publisher first, then use the last
 /// verified cache only when the publisher is unreachable or not ready.
 pub(super) fn fetch_or_cached(
     source: &Source,
@@ -378,13 +565,7 @@ pub(super) fn fetch_or_cached(
 ) -> Result<(Pair, Origin), String> {
     match source.ready_documents(device, profile) {
         Ok((pair, docs)) => {
-            let revision = docs.revision();
-            if let Some(store) = store {
-                if let Err(e) = store.save(device, profile, &docs) {
-                    super::diagnostics::event("WARN", "refresh", "cache.save_failed", e);
-                }
-            }
-            Ok((pair, Origin::Publisher { revision }))
+            Ok((pair, Origin::Publisher { revision: docs.revision(), documents: docs }))
         }
         Err(reason) => {
             let docs = store
@@ -412,22 +593,47 @@ pub(super) fn core_link() -> CoreLink {
     Arc::new(RwLock::new(None))
 }
 
-/// HTTPS to the publisher through Forward's `direct` outbound, which sing-box
-/// binds to the selected uplink and resolves with the bootstrap DoH. It never
-/// touches the OS resolver (which TUN would answer with FakeIPs) or the TUN route.
+/// Fetch via the selected uplink or a consistent pair of policy and dialer.
+/// Neither path delegates publisher name resolution to the OS or TUN.
 pub(super) struct BoundHttps {
     dial: Arc<Dial>,
     tls: Arc<rustls::ClientConfig>,
+    path: PublisherPath,
+}
+
+enum PublisherPath {
+    Direct,
+    Current {
+        policy: Box<super::Policy>,
+        dns: Arc<super::dns::DnsRuntime>,
+        allow_connect_fallback: bool,
+    },
 }
 
 impl BoundHttps {
-    pub(super) fn from_link(link: &CoreLink) -> Result<Self, &'static str> {
-        let dial = link
+    fn from_link(link: &CoreLink, route: RefreshRoute) -> Result<Self, &'static str> {
+        let selection = link
             .read()
             .map_err(|_| "Forward core state unavailable")?
             .clone()
-            .ok_or("Forward is not running")?
-            .dial()?;
+            .ok_or("Forward is not running")?;
+        let (path, dial) = match route {
+            RefreshRoute::Uplink => (PublisherPath::Direct, selection.dial()?),
+            RefreshRoute::Current | RefreshRoute::CurrentThenDirect => {
+                let (policy, dial) = selection
+                    .acquire()
+                    .map_err(|_| "Forward snapshot unavailable")?;
+                (
+                    PublisherPath::Current {
+                        policy: Box::new(policy),
+                        dns: Arc::new(super::dns::DnsRuntime::new()),
+                        allow_connect_fallback: route == RefreshRoute::CurrentThenDirect,
+                    },
+                    dial,
+                )
+            }
+            RefreshRoute::System => return Err("System routing does not use the Forward core"),
+        };
         if dial.credentials("direct").is_none() {
             return Err("Forward has no uplink-bound direct outbound");
         }
@@ -437,12 +643,25 @@ impl BoundHttps {
         let tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Self { dial, tls: Arc::new(tls) })
+        Ok(Self {
+            dial,
+            tls: Arc::new(tls),
+            path,
+        })
     }
 }
 
 impl Transport for BoundHttps {
-    fn route(&self) -> &'static str { "uplink" }
+    fn route(&self) -> &'static str {
+        match self.path {
+            PublisherPath::Direct => "uplink",
+            PublisherPath::Current {
+                allow_connect_fallback: true,
+                ..
+            } => "current_then_direct",
+            PublisherPath::Current { .. } => "current",
+        }
+    }
     fn get(&self, url: &Url, bearer: &str, limit: u64) -> Result<Vec<u8>, FetchError> {
         let host = url.host_str().ok_or("invalid endpoint")?.to_owned();
         let port = url.port_or_known_default().unwrap_or(443);
@@ -453,8 +672,44 @@ impl Transport for BoundHttps {
             },
             port,
         };
-        let stream = forward::connect((Route::Direct, target), &self.dial, self.dial.endpoint())
-            .map_err(|e| FetchError::Request("uplink-bound connection failed", report::io_reason("uplink direct via core", &e)))?;
+        let direct = || forward::connect((Route::Direct, target.clone()), &self.dial, self.dial.endpoint());
+        let stream = match &self.path {
+            PublisherPath::Direct => direct(),
+            PublisherPath::Current {
+                policy,
+                dns,
+                allow_connect_fallback,
+            } => {
+                let plan = super::flow::plan_resolved(
+                    policy, &self.dial, self.dial.endpoint(), dns, target.clone(), Default::default(),
+                ).map_err(|e| FetchError::Request("Publisher routing failed", report::io_reason("current policy DNS/plan", &e)))?;
+                if matches!(plan.route, Route::Reject) {
+                    return Err(
+                        "Current policy rejected the publisher. Choose Direct Reload explicitly."
+                            .into(),
+                    );
+                }
+                let may_retry = *allow_connect_fallback
+                    && matches!(&plan.route, Route::Node(id) if id != "owned-wg");
+                match forward::connect(
+                    (plan.route, plan.dial_target),
+                    &self.dial,
+                    self.dial.endpoint(),
+                ) {
+                    Err(e) if may_retry && e.kind() != std::io::ErrorKind::PermissionDenied => {
+                        super::diagnostics::event(
+                            "WARN",
+                            "refresh",
+                            "refresh.direct_fallback",
+                            "Current node could not connect; retrying via the selected uplink"
+                                .into(),
+                        );
+                        direct()
+                    }
+                    result => result,
+                }
+            }
+        }.map_err(|e| FetchError::Request("Publisher connection failed", report::io_reason(self.route(), &e)))?;
         let timeout = Some(Duration::from_secs(60));
         stream.set_read_timeout(timeout).map_err(|e| FetchError::Request("API request failed", report::io_reason("set read timeout", &e)))?;
         stream.set_write_timeout(timeout).map_err(|e| FetchError::Request("API request failed", report::io_reason("set write timeout", &e)))?;
@@ -475,7 +730,10 @@ impl Transport for BoundHttps {
             .map_err(|e| FetchError::Request("API request failed", report::io_reason("write HTTPS request", &e)))?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let response = http1::read_response(&mut tls, limit, None).map_err(|e| {
-            FetchError::Body("API response read failed", report::io_reason("API response read failed over the uplink", &e))
+            FetchError::Body(
+                "API response read failed",
+                report::io_reason("API response read failed over Forward", &e),
+            )
         })?;
         match response.status {
             200 => Ok(response.body),
@@ -488,9 +746,9 @@ impl Transport for BoundHttps {
 pub(super) fn source_for(source: &Source, route: RefreshRoute, link: &CoreLink) -> Result<Source, String> {
     match route {
         RefreshRoute::System => Ok(source.duplicate()),
-        RefreshRoute::Uplink => BoundHttps::from_link(link)
+        route => BoundHttps::from_link(link, route)
             .map(|t| source.via(Arc::new(t)))
-            .map_err(|e| format!("uplink-bound refresh unavailable: {e}")),
+            .map_err(|e| format!("{} refresh unavailable: {e}", if route == RefreshRoute::Uplink { "uplink-bound" } else { "current-policy" })),
     }
 }
 
@@ -595,5 +853,70 @@ mod tests {
         let err = source_for(&source, RefreshRoute::Uplink, &link).err().unwrap();
         assert!(err.contains("Forward is not running"), "{err}");
         assert!(source_for(&source, RefreshRoute::System, &link).is_ok());
+    }
+    #[test]
+    fn route_queue_is_per_request_and_automatic_work_is_optional() {
+        let c = RefreshControl::new(RefreshRoute::System, 0, None);
+        let stop = AtomicBool::new(false);
+        c.set_retry(15);
+        c.after_cached_start();
+        c.record(Outcome::Failed, None, "down");
+        assert_eq!(c.interval(), None);
+        assert_eq!(c.wait_slice(Duration::ZERO, &stop), Some(Trigger::Timer));
+        for op in ["reload_current", "reload_current", "reload_direct"] {
+            assert_eq!(
+                c.dispatch(serde_json::json!({"op":op}).to_string().as_bytes())
+                    .unwrap(),
+                b"ok"
+            );
+        }
+        c.set_route(RefreshRoute::CurrentThenDirect);
+        let first = c.wait_slice(Duration::ZERO, &stop).unwrap();
+        assert_eq!(first.route(c.route()), RefreshRoute::Current);
+        let second = c.wait_slice(Duration::ZERO, &stop).unwrap();
+        assert_eq!(second.route(c.route()), RefreshRoute::Uplink);
+        assert_eq!(c.route(), RefreshRoute::CurrentThenDirect);
+        assert_eq!(c.wait_slice(Duration::ZERO, &stop), Some(Trigger::Timer));
+        c.set_interval(120);
+        assert_eq!(c.interval(), Some(Duration::from_secs(15)));
+        c.record(Outcome::Unchanged, None, "ok");
+        assert_eq!(c.interval(), Some(Duration::from_secs(120)));
+        c.after_cached_start();
+        assert_eq!(c.wait_next(&stop), Some(Trigger::CachedStart));
+        c.after_cached_start();
+        c.set_interval(0);
+        assert_eq!(c.wait_slice(Duration::ZERO, &stop), Some(Trigger::Timer));
+    }
+
+    #[test]
+    fn cache_is_scoped_and_wg_can_be_loaded_without_a_publisher() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Source::new("https://example.invalid/alpha", "test".into()).unwrap();
+        let other = Source::new("https://example.invalid/beta", "test".into()).unwrap();
+        let store = |s: &Source| Arc::new(SealedFileStore::new(dir.path().to_owned(), xor).scoped(s.publisher()));
+        let cache = WgCache { store: store(&src), device: "dev".into() };
+        let cfg = serde_json::json!({"outbounds":[{"type":"direct","tag":"direct"}],
+            "endpoints":[{"name":"wg0","type":"wireguard","system":true}]});
+        assert!(cache.acquire(&src, StartMode::Cached).is_err());
+        cache.save(Some(&cfg));
+        assert!(cache.saved_ms().is_some());
+        assert!(matches!(
+            cache.acquire(&src, StartMode::Cached),
+            Ok(super::super::WireGuard::Configured(_))
+        ));
+        let wrong = WgCache {
+            store: store(&other),
+            device: "dev".into(),
+        };
+        assert!(wrong.acquire(&other, StartMode::Cached).is_err());
+        // Moving a sealed file to the correct filename does not change its origin.
+        std::fs::copy(
+            cache.store.path("dev", WgCache::SLOT),
+            wrong.store.path("dev", WgCache::SLOT),
+        )
+        .unwrap();
+        assert!(wrong.acquire(&other, StartMode::Cached).is_err());
+        cache.save(None);
+        assert!(cache.acquire(&src, StartMode::Cached).is_err());
     }
 }

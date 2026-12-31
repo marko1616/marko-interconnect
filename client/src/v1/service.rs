@@ -36,14 +36,14 @@ pub fn dispatch_service(wg: bool) -> Result<(), &'static str> {
     .map_err(|_| "Windows service dispatcher failed")
 }
 
-fn forward_main(_: Vec<OsString>) {
-    service_main(false);
+fn forward_main(args: Vec<OsString>) {
+    service_main(false, args);
 }
-fn wg_main(_: Vec<OsString>) {
-    service_main(true);
+fn wg_main(args: Vec<OsString>) {
+    service_main(true, args);
 }
 
-fn service_main(wg: bool) {
+fn service_main(wg: bool, scm_args: Vec<OsString>) {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     let Ok(status) = service_control_handler::register(
@@ -94,7 +94,14 @@ fn service_main(wg: bool) {
             .nth(1)
             .is_some_and(|m| m.starts_with("v1-desktop-"))
         {
-            return super::desktop::service_run(wg, stop, || publish(ServiceState::Running, false));
+            use super::desktop::StartMode;
+            let mode = match scm_args.get(1).map(|a| a.to_str()) {
+                None => StartMode::Legacy,
+                Some(Some("cached")) => StartMode::Cached,
+                Some(Some("latest")) => StartMode::Latest,
+                _ => return Err("invalid desktop service start mode"),
+            };
+            return super::desktop::service_run(wg, mode, stop, || publish(ServiceState::Running, false));
         }
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         let ready = || publish(ServiceState::Running, false);

@@ -15,6 +15,8 @@ use super::super::recovery::Inspection;
 use marko_windows_selector_pipe::UserFiles;
 use std::sync::{mpsc, Mutex};
 use crate::v1::diagnostics;
+use crate::v1::desktop::StartMode;
+use crate::v1::refresh::{self, SealedFileStore, WgCache};
 
 fn home() -> Result<PathBuf, String> {
     Ok(std::env::current_exe()
@@ -1187,7 +1189,7 @@ struct Broker {
     live: Arc<Mutex<LiveReceipts>>,
     storage: Option<Value>,
     capture_control: Arc<crate::v1::capture::CaptureControl>,
-    /// Forward profile refresh trigger/status; survives Forward restarts.
+    /// Each runtime owns a fresh queue: late replies cannot mark a successor failed.
     refresh: Arc<crate::v1::refresh::RefreshControl>,
     /// WireGuard projection refresh trigger/status.
     wg_refresh: Arc<crate::v1::refresh::RefreshControl>,
@@ -1195,11 +1197,11 @@ struct Broker {
     core_link: crate::v1::refresh::CoreLink,
     wg_commands: Option<mpsc::Sender<crate::v1::wg::WgCommand>>,
 }
-fn profile_store() -> Result<Arc<dyn crate::v1::refresh::ProfileStore>, String> {
+fn profile_store(publisher: &str) -> Result<Arc<SealedFileStore>, String> {
     Ok(Arc::new(crate::v1::refresh::SealedFileStore::new(
         home()?.join("data/profile-cache"),
         user_crypto,
-    )))
+    ).scoped(publisher)))
 }
 impl Broker {
     fn stop_forward(&mut self) -> Result<(), String> {
@@ -1275,6 +1277,9 @@ impl Broker {
         Ok(())
     }
     fn start_wg(&mut self) -> Result<(), String> {
+        self.start_wg_mode(StartMode::Legacy)
+    }
+    fn start_wg_mode(&mut self, mode: StartMode) -> Result<(), String> {
         if self.wg.as_ref().is_some_and(Owned::running) {
             return Ok(());
         }
@@ -1285,12 +1290,18 @@ impl Broker {
             return Ok(());
         }
         self.require_admin()?;
-        diagnostics::event("INFO","wg","startup.begin","Checking publisher catalog and WireGuard profile via system route".into());
+        diagnostics::event(
+            "INFO",
+            "wg",
+            "startup.begin",
+            format!("WireGuard profile source: {mode:?}"),
+        );
         let source = source(i)?;
-        if source.catalog_detail().map_err(|e| format!("fetch catalog: {e}"))?.device_id != i.device {
-            return Err("API device mismatch".into());
-        }
-        let WireGuard::Configured(c) = source.wireguard_detail().map_err(|e| format!("fetch WG profile: {e}"))? else {
+        let cache = WgCache {
+            store: profile_store(source.publisher())?,
+            device: i.device.clone(),
+        };
+        let WireGuard::Configured(c) = cache.acquire(&source, mode)? else {
             diagnostics::event("INFO","wg","startup.skipped","Publisher has no WireGuard profile for this device".into());
             return Ok(());
         };
@@ -1309,12 +1320,13 @@ impl Broker {
         let live = self.live.clone();
         let helper = payload("marko-capture.exe")?;
         let receipts = self.receipts.clone();
-        let control = self.wg_refresh.clone();
-        control.reset(
+        let control = refresh::RefreshControl::new(
             i.preferences.refresh_route,
             i.preferences.refresh_interval_secs,
             Some(crate::v1::wg::revision(&config)),
         );
+        control.set_retry(i.preferences.refresh_retry_secs);
+        self.wg_refresh = control.clone();
         let link = self.core_link.clone();
         let (commands, inbox) = mpsc::channel();
         self.wg_commands = Some(commands);
@@ -1354,12 +1366,16 @@ impl Broker {
                 let _ = receipts.write(&l);
             }
             *shared.lock().map_err(|_| "WG receipt unavailable")? = Some(receipt);
+            if mode != StartMode::Cached {
+                cache.save(Some(&config));
+            }
             ready.send(Ok(())).map_err(|_| "UI closed")?;
             let families_binding = Arc::clone(&b);
             let receipt_binding = Arc::clone(&b);
             let monitor = Box::new(Arc::clone(&b).observe_uplink("WG"));
             let publish = shared.clone();
             crate::v1::wg::WgSupervisor {
+                cache: Some(cache),
                 engine,
                 spec,
                 uplink: b.wg_uplink(),
@@ -1407,9 +1423,13 @@ impl Broker {
             .map_err(|_| "WireGuard did not confirm the uplink change".to_string())?
     }
     fn start_forward(&mut self) -> Result<(), String> {
-        self.start_forward_selected(Default::default())
+        self.start_forward_selected(StartMode::Legacy, Default::default())
     }
-    fn start_forward_selected(&mut self, choices: std::collections::BTreeMap<String, crate::v1::Member>) -> Result<(), String> {
+    fn start_forward_selected(
+        &mut self,
+        mode: StartMode,
+        choices: std::collections::BTreeMap<String, crate::v1::Member>,
+    ) -> Result<(), String> {
         if self.forward.as_ref().is_some_and(Owned::running) {
             return Ok(());
         }
@@ -1457,15 +1477,25 @@ impl Broker {
         diagnostics::event("INFO", "forward", "startup.begin",
             format!("mixed_port={active_port} auth={} tun_requested={capture} uplink_ifindex={} refresh_route={:?} interval_s={}",
                 mixed.auth_required(), b.wg_uplink().index, i.preferences.refresh_route, i.preferences.refresh_interval_secs));
-        let store = profile_store()?;
-        let (pair, origin) = crate::v1::refresh::fetch_or_cached(
+        let store = profile_store(source.publisher())?;
+        let (pair, origin) = refresh::start_profile(
+            mode,
             &source,
             &i.device,
             &i.preferences.profile,
-            Some(store.as_ref()),
+            store.as_ref(),
         )?;
-        diagnostics::event("INFO", "forward", "profile.loaded", format!("origin={} revision={}",
-            if matches!(&origin, crate::v1::refresh::Origin::Publisher { .. }) { "publisher" } else { "offline_cache" }, origin.revision()));
+        let label = match &origin {
+            refresh::Origin::Publisher { .. } => "publisher",
+            refresh::Origin::ExplicitCache { .. } => "cached",
+            refresh::Origin::OfflineCache { .. } => "offline_cache",
+        };
+        diagnostics::event(
+            "INFO",
+            "forward",
+            "profile.loaded",
+            format!("origin={label} revision={}", origin.revision()),
+        );
         let mut pair = pair
             .with_egress_families(b.name(), b.families())
             .map_err(error)?;
@@ -1476,13 +1506,14 @@ impl Broker {
         pair.wg_check = Some(b.portable_wg_check(self.network.clone(), self.wg_receipt.clone()));
         let device = i.device.clone();
         let profile = i.preferences.profile.clone();
-        self.refresh.reset(
+        let generation = refresh::RefreshControl::new(
             i.preferences.refresh_route,
             i.preferences.refresh_interval_secs,
             Some(origin.revision().to_owned()),
         );
+        generation.set_retry(i.preferences.refresh_retry_secs);
         if let crate::v1::refresh::Origin::OfflineCache { reason, .. } = &origin {
-            self.refresh.record(
+            generation.record(
                 crate::v1::refresh::Outcome::OfflineFallback,
                 None,
                 reason.clone(),
@@ -1490,11 +1521,11 @@ impl Broker {
         }
         let refresh = crate::v1::forward::Refresh::new(
             source,
-            device,
-            profile,
-            self.refresh.clone(),
+            device.clone(),
+            profile.clone(),
+            generation.clone(),
         )
-        .with_store(Some(store))
+        .with_store(Some(store.clone()))
         .with_link(self.core_link.clone());
         let port = std::num::NonZeroU16::new(active_port).ok_or("invalid portable port")?;
         let auth = if mixed.auth_required() {
@@ -1503,6 +1534,7 @@ impl Broker {
         } else {
             None
         };
+        self.refresh = generation;
         let nonce = self.nonce.clone();
         let sid = self.sid.clone();
         let helper = payload("marko-capture.exe")?;
@@ -1543,7 +1575,10 @@ impl Broker {
                 },
                 Some(refresh),
                 stop,
-                || ready.send(Ok(())).map_err(|_| "UI closed"),
+                || {
+                    origin.persist_ready(store.as_ref(), &device, &profile);
+                    ready.send(Ok(())).map_err(|_| "UI closed")
+                },
                 if capture { Some(b) } else { None },
                 Some(capture_control),
                 move |core_pid, cap_pid, adapter| {
@@ -1559,10 +1594,11 @@ impl Broker {
         })?);
         Ok(())
     }
-    fn start(&mut self) -> Result<(), String> {
+    fn start_mode(&mut self, mode: StartMode) -> Result<(), String> {
         let existing = self.wg.as_ref().is_some_and(Owned::running);
-        self.start_wg().map_err(|e| format!("WireGuard startup: {e}"))?;
-        if let Err(e) = self.start_forward() {
+        self.start_wg_mode(mode)
+            .map_err(|e| format!("WireGuard startup: {e}"))?;
+        if let Err(e) = self.start_forward_selected(mode, Default::default()) {
             if !existing {
                 if self.wg.is_some() {
                     diagnostics::event("WARN", "wg", "startup.rollback", "Forward failed; stopping newly started WireGuard".into());
@@ -1570,6 +1606,12 @@ impl Broker {
                 self.stop_wg().map_err(|stop| format!("Forward startup: {e}; WG rollback: {stop}"))?;
             }
             return Err(format!("Forward startup: {e}"));
+        }
+        if mode == StartMode::Cached && self.i()?.preferences.refresh_after_cached_start {
+            self.refresh.after_cached_start();
+            if self.wg.is_some() {
+                self.wg_refresh.after_cached_start();
+            }
         }
         Ok(())
     }
@@ -1594,6 +1636,8 @@ impl Broker {
                 "mixed": i.preferences.mixed,
                 "refresh_route": i.preferences.refresh_route,
                 "refresh_interval_secs": i.preferences.refresh_interval_secs,
+                "refresh_retry_secs": i.preferences.refresh_retry_secs,
+                "refresh_after_cached_start": i.preferences.refresh_after_cached_start,
                 "base": i.base
             }
         }));
@@ -1676,7 +1720,9 @@ impl Broker {
         self.stop_all()?;
         let old = self.installation.replace(i);
         let old_guid = std::mem::replace(&mut self.guid, guid);
-        let result = self.start().and_then(|_| self.persist());
+        let result = self
+            .start_mode(StartMode::Latest)
+            .and_then(|_| self.persist());
         if let Err(e) = result {
             let cleanup = self.stop_all();
             self.installation = old;
@@ -1737,6 +1783,20 @@ impl Broker {
                 let f_running = self.forward.as_ref().is_some_and(Owned::running);
                 let w_running = self.wg.as_ref().is_some_and(Owned::running) && self.network.wireguard_ready();
                 let tun_enabled = i.preferences.tun_enabled();
+                let cache_saved_ms = (|| {
+                    let store =
+                        profile_store(Source::canonical_base(&i.base).ok()?.as_str()).ok()?;
+                    let f = store.saved_ms(&i.device, &i.preferences.profile)?;
+                    if i.wg && !w_running {
+                        let wg = WgCache {
+                            store,
+                            device: i.device.clone(),
+                        };
+                        Some(f.min(wg.saved_ms()?))
+                    } else {
+                        Some(f)
+                    }
+                })();
                 let mut capture_status = self.capture_control.status();
                 let (tun_running, capture_adapter) = self
                     .live
@@ -1761,6 +1821,7 @@ impl Broker {
                     "forward": if f_running { "Running" } else { "Stopped" },
                     "wg": if w_running { "Running" } else { "Stopped" },
                     "wg_configured": i.wg,
+                    "cache_saved_ms": cache_saved_ms,
                     "device": i.device,
                     "preferences": i.preferences,
                     "port": i.port,
@@ -1803,17 +1864,25 @@ impl Broker {
                 self.capture_control.set_limit(limit);
                 Ok(json!("Capture retry limit updated for this portable session"))
             }
-            Request::Reload => {
+            Request::Reload | Request::ReloadCurrent | Request::ReloadDirect => {
+                let trigger = match req {
+                    Request::ReloadCurrent => refresh::Trigger::Current,
+                    Request::ReloadDirect => refresh::Trigger::Direct,
+                    _ => refresh::Trigger::Manual,
+                };
                 let f_running = self.forward.as_ref().is_some_and(Owned::running);
                 let w_running = self.wg.as_ref().is_some_and(Owned::running);
                 if !f_running && !w_running {
                     return Err("Start Forward or WireGuard before reloading configuration".into());
                 }
+                if !f_running && trigger != refresh::Trigger::Manual {
+                    return Err("Start Forward first to use an explicit refresh path".into());
+                }
                 if f_running {
-                    self.refresh.request();
+                    self.refresh.enqueue(trigger);
                 }
                 if w_running {
-                    self.wg_refresh.request();
+                    self.wg_refresh.enqueue(trigger);
                 }
                 let scope = match (f_running, w_running) {
                     (true, true) => "Forward and WireGuard",
@@ -1821,11 +1890,17 @@ impl Broker {
                     (false, true) => "WireGuard",
                     (false, false) => unreachable!(),
                 };
-                Ok(json!(format!("Configuration reload requested for {scope}")))
+                Ok(json!(format!(
+                    "Configuration reload requested for {scope} ({trigger:?})"
+                )))
             }
             Request::Topology => topology(&payload("marko-capture.exe")?),
-            Request::Start => {
-                self.start()?;
+            Request::Start | Request::StartLatest | Request::StartCached => {
+                self.start_mode(match req {
+                    Request::StartCached => StartMode::Cached,
+                    Request::StartLatest => StartMode::Latest,
+                    _ => StartMode::Legacy,
+                })?;
                 self.forward_reply()
             }
             Request::StartWg => {
@@ -1848,6 +1923,7 @@ impl Broker {
                 self.stop_reply("Portable instance stopped")
             }
             Request::Configure {
+                start_mode,
                 preferences,
                 proxy_password,
             } => {
@@ -1890,11 +1966,16 @@ impl Broker {
                         let inst = self.installation.as_mut().unwrap();
                         inst.preferences.refresh_route = preferences.refresh_route;
                         inst.preferences.refresh_interval_secs = preferences.refresh_interval_secs;
+                        inst.preferences.refresh_after_cached_start =
+                            preferences.refresh_after_cached_start;
+                        inst.preferences.refresh_retry_secs = preferences.refresh_retry_secs;
                     }
                     self.refresh.set_route(preferences.refresh_route);
                     self.refresh.set_interval(preferences.refresh_interval_secs);
+                    self.refresh.set_retry(preferences.refresh_retry_secs);
                     self.wg_refresh.set_route(preferences.refresh_route);
                     self.wg_refresh.set_interval(preferences.refresh_interval_secs);
+                    self.wg_refresh.set_retry(preferences.refresh_retry_secs);
                     self.persist()?;
                     diagnostics::event("INFO", "refresh", "settings.applied",
                         format!("route={:?} interval_s={} restart=false", preferences.refresh_route, preferences.refresh_interval_secs));
@@ -1904,15 +1985,32 @@ impl Broker {
                 let base_source = source(i)?;
                 let fetch_source = if was_f && old.uplink == preferences.uplink && old_guid == guid {
                     crate::v1::refresh::source_for(&base_source, preferences.refresh_route, &self.core_link)
-                        .unwrap_or_else(|_| base_source.duplicate())
+                        .map_err(|e| format!("Could not validate settings via selected route: {e}"))?
                 } else {
                     base_source.duplicate()
                 };
-                let pair = fetch_source
-                    .ready_pair_detail(&i.device, &preferences.profile)
-                    .map_err(error)?
-                    .with_egress_families(&preferences.uplink, families)
-                    .map_err(error)?;
+                let pair = if start_mode == StartMode::Cached {
+                    if was_f || (was_w && (old.uplink != preferences.uplink || old_guid != guid)) {
+                        return Err(
+                            "Stop running roles before changing the cached startup configuration"
+                                .into(),
+                        );
+                    }
+                    refresh::start_profile(
+                        start_mode,
+                        &base_source,
+                        &i.device,
+                        &preferences.profile,
+                        profile_store(base_source.publisher())?.as_ref(),
+                    )?
+                    .0
+                } else {
+                    fetch_source
+                        .ready_pair_detail(&i.device, &preferences.profile)
+                        .map_err(error)?
+                }
+                .with_egress_families(&preferences.uplink, families)
+                .map_err(error)?;
                 crate::v1::path_probe::before_change(&pair, &payload("sing-box.exe")?)?;
                 if preferences.tun_enabled() {
                     self.require_admin()?
@@ -1935,6 +2033,7 @@ impl Broker {
                     if was_w {
                         self.wg_refresh.set_route(preferences.refresh_route);
                         self.wg_refresh.set_interval(preferences.refresh_interval_secs);
+                        self.wg_refresh.set_retry(preferences.refresh_retry_secs);
                         if changed {
                             self.rebind_wg()?;
                             wg_rebound = true;
@@ -1959,6 +2058,7 @@ impl Broker {
                         if was_w {
                             self.wg_refresh.set_route(old.refresh_route);
                             self.wg_refresh.set_interval(old.refresh_interval_secs);
+                            self.wg_refresh.set_retry(old.refresh_retry_secs);
                             if wg_rebound {
                                 if self.rebind_wg().is_err() {
                                     self.stop_wg()?;
@@ -2087,6 +2187,7 @@ impl Broker {
         }
         if wanted.forward {
             self.start_forward_selected(
+                StartMode::Legacy,
                 serde_json::from_value(input["choices"].clone()).map_err(error)?,
             )?;
         }

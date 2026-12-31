@@ -75,7 +75,11 @@ impl Intent {
             return Ok(());
         }
         if action == Some("install")
-            || (action == Some("control") && matches!(op, Some("start" | "start_wg" | "configure")))
+            || (action == Some("control")
+                && matches!(
+                    op,
+                    Some("start" | "start_latest" | "start_cached" | "start_wg" | "configure")
+                ))
         {
             let mut roles: Roles = serde_json::from_value(response["roles"].clone())
                 .map_err(|_| "Invalid role commitment")?;
