@@ -106,7 +106,12 @@ class FlowTests(unittest.TestCase):
         base = ["docker", "--host", "unix:///run/docker.sock"]
         project = base + ["compose", "--project-directory", str(self.root), "-f", str(self.root / "compose.yml")]
         self.enterContext(patch.dict(os.environ, {}, clear=True))
-        self.enterContext(patch.object(os, "getuid", return_value=1000))
+        # Never patch the shared os module: read_private checks the real file owner.
+        # Only root-run tests need a non-root caller for the publisher CLI.
+        if os.getuid() == 0:
+            caller = Mock(wraps=os, environ=os.environ)
+            caller.getuid.return_value = 1000
+            self.enterContext(patch.object(ipv6, "os", caller))
         self.enterContext(patch.object(sys.stdin, "isatty", return_value=True))
         self.enterContext(patch.object(sys.stdout, "isatty", return_value=True))
         self.enterContext(patch.object(ipv6, "docker_commands", return_value=(base, project, False)))
