@@ -2,7 +2,7 @@
 
 English | [中文](README_zh.md)
 
-**Interconn** is a personal proxy profile publisher and portable Windows desktop client built around **sing-box 1.14.2**. Use [marko1616/marko-interconnect](https://github.com/marko1616/marko-interconnect) for new checkouts. Older local folders may still be named `singbox-config-service`.
+**Interconn** is a personal proxy profile publisher and portable Windows desktop client built around **sing-box 1.14.12**. Use [marko1616/marko-interconnect](https://github.com/marko1616/marko-interconnect) for new checkouts. Older local folders may still be named `singbox-config-service`.
 
 - **Config Publisher (`server/` + `cli.py`)**: Runs on Linux via Docker Compose behind your HTTPS reverse proxy. Pulls one or more HTTPS node subscriptions, probes node health, and serves per-device profiles for Android (SFA) and Windows.
 - **Windows Portable Client (`client/` + `client/interconn-iced-ui/`)**: Green, zero-install desktop app (`interconn-client.exe`) with a GPU-accelerated `iced` UI. Stores everything inside its own `data/` folder, runs a local HTTP/SOCKS5 proxy (`127.0.0.1:10808`) alongside optional TUN system capture (Wintun + per-connection process names), and runs WireGuard independently on the same Wintun adapter as capture.

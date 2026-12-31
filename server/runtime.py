@@ -35,7 +35,7 @@ def main():
         return 0
     # Refuse a different major/minor/patch rather than validate against the wrong core.
     version = checked([CORE, 'version']).stdout.splitlines()[0].decode()
-    require(version == 'sing-box version 1.14.2', 'core_version')
+    require(version == 'sing-box version 1.14.12', 'core_version')
     LOG.info('starting: %s with %s', SETTINGS_PATH, version)
     p = Publisher(SETTINGS_PATH, SNAPSHOT_PATH,
                   rule_assets=RuleAssets(Path(SNAPSHOT_PATH).parent / "rule-assets"))

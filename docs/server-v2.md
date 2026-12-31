@@ -1,6 +1,6 @@
 # Server Configuration Guide (v2)
 
-The server (`python -m server`) pulls HTTPS node subscriptions, probes node health with **sing-box 1.14.2**, compiles per-device routing policies, and listens on `0.0.0.0:8787` inside the container. [Compose](../compose.yml) publishes it on the host at `127.0.0.1:8787` only. Use Linux x86-64 and Docker Compose v2.
+The server (`python -m server`) pulls HTTPS node subscriptions, probes node health with **sing-box 1.14.12**, compiles per-device routing policies, and listens on `0.0.0.0:8787` inside the container. [Compose](../compose.yml) publishes it on the host at `127.0.0.1:8787` only. Use Linux x86-64 and Docker Compose v2.
 
 Reference files:
 - JSON Schema: [`server/schema/config-v2.json`](../server/schema/config-v2.json)
@@ -57,6 +57,8 @@ bash start.sh setup
 Paste your domain and subscription. Input for the subscription is hidden. Type `:back`, `:save` (private draft) or `:quit` at an input prompt. Confirm the file preview. New settings are v2 in `private-config/settings.json` with a separate private secrets file and independent phone and Windows keys. Existing settings are reused. When prompted, check the current service first; if ready, you can go straight to pairing without a restart. Otherwise confirm the render, Docker build and service start. Wait for **Ready**. Check the same domain in a browser at `/healthz`: look for `"ready": true` and `"stale": false`. If local status succeeds but the browser fails, check DNS, HTTPS and proxy forwarding.
 
 Select **windows** to copy the connection string into the desktop client; for **phone** import the URL into SFA. Use `bash start.sh pair` to show it again in a private terminal. The pairing data comes from rendered settings, so publish changes before sharing. Treat the entire line as a secret.
+
+For SFA (sing-box for Android), use the native phone profile URL, not the Windows pairing string. Match the app’s embedded core to **1.14.12** and refresh the remote profile after the publisher has successfully refreshed. This update changes the core pin, not the pairing URL or settings schema. The publisher checks profiles with the Linux core; Android VPN permission, routing and device connectivity still require an on-device check.
 
 ## Resume or diagnose
 

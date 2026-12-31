@@ -3718,7 +3718,7 @@ impl InterconnApp {
     }
 
     // -------------------------------------------------------------------------
-    // PAGE 4: LOGS (sing-box 1.14.2 Style Clean Searchable Colored Log Card)
+    // PAGE 4: LOGS (sing-box Style Clean Searchable Colored Log Card)
     // -------------------------------------------------------------------------
     fn view_logs(&self, p: Palette) -> Element<'_, Message> {
         let header = row![

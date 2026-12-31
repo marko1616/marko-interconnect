@@ -15,7 +15,7 @@ python3 -m unittest discover -s server/tests -t .
 ```
 
 For integration tests use a Linux environment with curl, OpenSSL, sing-box
-1.14.2 and sing-box-sub. If the last two are not in `/usr/local/bin`, set
+1.14.12 and sing-box-sub. If the last two are not in `/usr/local/bin`, set
 `SING_BOX` and `SING_BOX_SUB` to the respective executable paths. The HTTP rule download test needs
 `server/data/geoip-foreign.srs` (a generated file excluded from Git). On a
 fresh checkout, build it once from the pinned GeoIP database before running

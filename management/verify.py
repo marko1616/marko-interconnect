@@ -21,11 +21,11 @@ from .assets import (
 )
 
 PY = sys.executable
-CORE = "sing-box-1.14.2-linux-amd64"
+CORE = "sing-box-1.14.12-linux-amd64"
 BINARIES = {
     "SING_BOX": (
-        f"https://github.com/SagerNet/sing-box/releases/download/v1.14.2/{CORE}.tar.gz",
-        "a684484d7477d1437282ee411f4d131d0340aaad60a7868841ebd5d87dd8a0c6",
+        f"https://github.com/SagerNet/sing-box/releases/download/v1.14.12/{CORE}.tar.gz",
+        "46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a",
         CORE + "/sing-box",
     ),
     "SING_BOX_SUB": (

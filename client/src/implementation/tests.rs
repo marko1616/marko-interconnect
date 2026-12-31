@@ -273,7 +273,7 @@ fn real_core_stage_activate_supervise_stop() {
     let temp = tempfile::tempdir().unwrap();
     let mut s = settings(temp.path());
     s.document.sing_box = std::env::var_os("SING_BOX")
-        .expect("SING_BOX 1.14.2")
+        .expect("SING_BOX 1.14.12")
         .into();
     let core = CheckedCore::inspect(&s).unwrap();
     let store = LockedStore::acquire(&s).unwrap();

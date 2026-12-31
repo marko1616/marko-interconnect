@@ -95,7 +95,7 @@ The [Mixed tests](../client/src/v1/forward/udp_tests.rs) exercise one-way bursts
 
 ### 5. Python Server (`server/`)
 - Uses explicit module imports with an acyclic dependency graph.
-- Immutable published artifacts hold JSON bytes; every candidate batch is checked against the real pinned `sing-box 1.14.2` binary before replacing the active generation.
+- Immutable published artifacts hold JSON bytes; every candidate batch is checked against the real pinned `sing-box 1.14.12` binary before replacing the active generation.
 
 ## Running Tests
 

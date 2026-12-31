@@ -134,7 +134,7 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(s_contracts.Invalid): projection.proxy_options(query)
 
     def test_real_core_normal_fallback_empty_whitelist(self):
-        self.assertTrue(Path(s_constants.CORE).is_file(), 'real 1.14.2 core required')
+        self.assertTrue(Path(s_constants.CORE).is_file(), 'real 1.14.12 core required')
         for backup in (False, True):
             for empty in (False, True):
                 s = settings()

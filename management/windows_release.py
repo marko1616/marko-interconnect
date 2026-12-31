@@ -14,10 +14,10 @@ from .assets import ensure_iced_fonts, ensure_patched_winit, verified_asset as _
 from .client_build import TARGETS, build_capture, build_clients
 from .release_paths import check_release_paths, configure_release
 
-CORE = 'sing-box-1.14.2-windows-amd64'
+CORE = 'sing-box-1.14.12-windows-amd64'
 ASSETS = (
-    ('https://github.com/SagerNet/sing-box/releases/download/v1.14.2/' + CORE + '.zip',
-     'c2d8bfff918755808781dfdeeb8581b6c91eb3a243d9a7b55483cfc0c0684d32',
+    ('https://github.com/SagerNet/sing-box/releases/download/v1.14.12/' + CORE + '.zip',
+     '9ac21f14aa2b5e7c9f93109959403fcdbce16932af774e134c34f0ee0da89a47',
      {CORE + '/' + n: n for n in ('sing-box.exe', 'libcronet.dll')} |
      {CORE + '/LICENSE': 'licenses/sing-box.txt'}),
     ('https://www.wintun.net/builds/wintun-0.14.1.zip',

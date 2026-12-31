@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs::File, marker::PhantomData, path::PathBuf, process::Child};
 
-pub const CORE_VERSION: &str = "1.14.2";
+pub const CORE_VERSION: &str = "1.14.12";
 pub(super) const LIMIT: u64 = 8 * 1024 * 1024;
 pub type Result<T> = std::result::Result<T, ClientError>;
 
